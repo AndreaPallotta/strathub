@@ -4,12 +4,14 @@ pub mod error;
 pub mod fees;
 pub mod ledger;
 pub mod simulator;
+pub mod strategy;
 pub mod types;
 
 pub use error::CoreError;
 pub use fees::{FeeSchedule, LiquidityRole};
 pub use ledger::{AccountLedger, Position, PositionKey, SettlementEvent, SettlementRecord};
 pub use simulator::ExecutionSimulator;
+pub use strategy::{DrawdownKillSwitch, ParamSpec, Strategy, StrategyContext, StrategyParams};
 pub use types::{
     Fill, FillSlice, OrderBook, OrderIntent, OrderSide, Outcome, Price, PriceLevel, Venue,
 };
