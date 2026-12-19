@@ -1,0 +1,13 @@
+[package]
+name = "strathub-feeds"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+strathub-core = { path = "../strathub-core" }
+
+[lints]
+workspace = true
