@@ -2,10 +2,12 @@
 
 pub mod error;
 pub mod fees;
+pub mod ledger;
 pub mod types;
 
 pub use error::CoreError;
 pub use fees::{FeeSchedule, LiquidityRole};
+pub use ledger::{AccountLedger, Position, PositionKey, SettlementEvent, SettlementRecord};
 pub use types::{
     Fill, FillSlice, OrderBook, OrderIntent, OrderSide, Outcome, Price, PriceLevel, Venue,
 };
