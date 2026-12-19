@@ -4,6 +4,7 @@ pub mod error;
 pub mod kalshi;
 pub mod pairs;
 pub mod polymarket;
+pub mod recorder;
 pub mod retry;
 pub mod types;
 
@@ -17,6 +18,10 @@ pub use polymarket::{
     build_clob_ws_subscribe_payload, parse_clob_orderbook, parse_clob_price_history,
     parse_clob_ws_message, parse_gamma_markets, PolymarketClient, PolymarketWsFeed,
     POLYMARKET_CLOB_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
+};
+pub use recorder::{
+    candles_to_events, event_timestamp_ms, fetch_kalshi_history, fetch_polymarket_history,
+    record_feed, DatasetWriter, RecordedEvent,
 };
 pub use retry::{get_text_with_retry, RetryPolicy};
 pub use types::{check_staleness, CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick};
