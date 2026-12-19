@@ -1,0 +1,66 @@
+# Nightwatch Invariants Configuration
+# Commit this file to Git. Analyzers always load it from base_sha.
+
+[commit]
+warn_lines = 350
+max_changed_lines = 600
+warn_files = 12
+max_changed_files = 20
+exclude_globs = [
+  "Cargo.lock",
+  "package-lock.json",
+  "ui/package-lock.json",
+  "src-tauri/Cargo.lock",
+  "images/**",
+  "data/**",
+]
+
+[tracker]
+mode = "github_gitlab"
+require_issue_ref = true
+
+[scope]
+protected_paths = [".github/workflows/**"]
+
+[rules]
+enable_orphan_exports = true
+
+# Enabled in Issue #1 once the Cargo workspace builds:
+[probes]
+# setup_command = ""
+setup_timeout_secs = 180
+test_command = ""
+timeout_secs = 180
+enable_mutation = true
+max_mutants = 8
+exclude_globs = ["ui/**"]
+
+[[decisions]]
+id = "ADR-001"
+summary = "Headless Rust workspace + thin React/Vite web UI (v3)"
+rationale = "Separate core trading/backtesting daemon from desktop UI packaging so simulations, live paper trading, and backtests run deterministically headless in CLI, server, or CI."
+recorded_at = "2026-12-19T00:00:00Z"
+
+[[decisions]]
+id = "ADR-002"
+summary = "Option A: Native Rust Strategy trait + optional out-of-process Python SDK worker"
+rationale = "Avoid PyO3 GIL coupling and silent Rust fallback hacks; fast deterministic backtesting runs natively in Rust while external Python scripts communicate explicitly over stdio JSON-RPC."
+recorded_at = "2026-12-19T00:00:00Z"
+
+[[decisions]]
+id = "ADR-003"
+summary = "Zero stubbed backtests, optimizers, feeds, or metrics"
+rationale = "All backtests and grid/walk-forward optimizations must execute real Strategy implementations against recorded/historical market ticks and compute true PnL/drawdown/Sharpe."
+recorded_at = "2026-12-19T00:00:00Z"
+
+[[decisions]]
+id = "ADR-004"
+summary = "Exact binary prediction-market accounting & leak-free exposure release"
+rationale = "Support YES/NO binary contract sides ($0..$1), orderbook-depth fills, venue fee curves, binary expiration settlement, and accurate exposure release on partial or full closes."
+recorded_at = "2026-12-19T00:00:00Z"
+
+[[decisions]]
+id = "ADR-005"
+summary = "Real public Kalshi/Polymarket data feeds, local recorder, and live paper trading"
+rationale = "Verify strategies against real public orderbooks/histories via recorded offline replays and live public WebSocket paper trading with zero capital at risk."
+recorded_at = "2026-12-19T00:00:00Z"
