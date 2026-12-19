@@ -11,9 +11,12 @@ name = "strathub"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
+clap = { workspace = true }
 strathub-core = { path = "../strathub-core" }
 strathub-feeds = { path = "../strathub-feeds" }
 strathub-engine = { path = "../strathub-engine" }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

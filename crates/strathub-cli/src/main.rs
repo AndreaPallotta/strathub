@@ -1,4 +1,95 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
+use strathub_core::Outcome;
+use strathub_feeds::{
+    fetch_kalshi_history, fetch_polymarket_history, load_recorded_events, record_feed, FeedEvent,
+    KalshiClient, KalshiPollingFeed, PolymarketClient, PolymarketWsFeed, RetryPolicy,
+    KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "strathub", about = "StratHub v3 prediction-market CLI", version = strathub_core::VERSION)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliVenue {
+    Kalshi,
+    Polymarket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliOutcome {
+    Yes,
+    No,
+}
+
+impl From<CliOutcome> for Outcome {
+    fn from(value: CliOutcome) -> Self {
+        match value {
+            CliOutcome::Yes => Outcome::Yes,
+            CliOutcome::No => Outcome::No,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Show version and workspace crate info
+    Version,
+    /// Download historical market snapshots/candlesticks into NDJSON or .ndjson.gz
+    Fetch {
+        #[arg(long, value_enum)]
+        venue: CliVenue,
+        #[arg(long)]
+        market: String,
+        #[arg(long)]
+        series: Option<String>,
+        #[arg(long)]
+        token_id: Option<String>,
+        #[arg(long, default_value = "1d")]
+        interval: String,
+        #[arg(long, default_value_t = 0)]
+        start_ts: i64,
+        #[arg(long, default_value_t = 0)]
+        end_ts: i64,
+        #[arg(long, default_value_t = 60)]
+        period_mins: u32,
+        #[arg(long, value_enum)]
+        settled: Option<CliOutcome>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Stream live public orderbook updates into an NDJSON or .ndjson.gz dataset
+    Record {
+        #[arg(long, value_enum)]
+        venue: CliVenue,
+        #[arg(long, value_delimiter = ',', required = true)]
+        markets: Vec<String>,
+        #[arg(long, default_value_t = 1_000)]
+        interval_ms: u64,
+        #[arg(long)]
+        max_events: Option<usize>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        ws_url: Option<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Inspect a recorded NDJSON or .ndjson.gz dataset
+    InspectDataset {
+        /// Path to recorded dataset file
+        path: PathBuf,
+    },
+}
 
 fn format_version() -> String {
     let summary = strathub_engine::engine_summary();
@@ -15,43 +106,149 @@ fn format_version() -> String {
     )
 }
 
-fn format_help() -> String {
-    let venues = strathub_feeds::SUPPORTED_VENUES.join(", ");
-    format!(
-        "StratHub {} CLI\n\
-         \n\
-         Usage:\n\
-           strathub <command>\n\
-         \n\
-         Planned commands:\n\
-           fetch      Download historical market snapshots and settlements\n\
-           record     Record live public orderbook updates to disk\n\
-           backtest   Run an event-driven backtest on recorded data\n\
-           optimize   Run grid and walk-forward parameter optimization\n\
-           serve      Start the headless strathub-engine HTTP/WS daemon\n\
-         \n\
-         Flags:\n\
-           --help, help         Show this help message\n\
-           --version, version   Show version and workspace info\n\
-         \n\
-         Supported venues: {venues}",
-        strathub_core::VERSION,
-    )
+fn format_dataset_summary(path: &std::path::Path) -> Result<String, String> {
+    let events = load_recorded_events(path).map_err(|e| e.to_string())?;
+    let count = events.len();
+    let (start_ms, end_ms) = match (events.first(), events.last()) {
+        (Some(f), Some(l)) => (f.timestamp_ms, l.timestamp_ms),
+        _ => (0, 0),
+    };
+    let mut venues = BTreeSet::new();
+    let mut books = 0usize;
+    let mut trades = 0usize;
+    let mut settlements = 0usize;
+    for rec in &events {
+        match &rec.event {
+            FeedEvent::OrderBookSnapshot(b) => {
+                venues.insert(b.venue.as_str());
+                books += 1;
+            }
+            FeedEvent::TradeTick(t) => {
+                venues.insert(t.venue.as_str());
+                trades += 1;
+            }
+            FeedEvent::Settlement(s) => {
+                venues.insert(s.venue.as_str());
+                settlements += 1;
+            }
+        }
+    }
+    let venue_list: Vec<&str> = venues.into_iter().collect();
+    Ok(format!(
+        "dataset: {}\nevents: {count} (books={books}, trades={trades}, settlements={settlements})\nvenues: {}\ntime_range_ms: {start_ms}..={end_ms}",
+        path.display(),
+        venue_list.join(", "),
+    ))
 }
 
-fn run_args(args: &[String]) -> Result<String, String> {
-    match args.first().map(String::as_str) {
-        None | Some("--help") | Some("-h") | Some("help") => Ok(format_help()),
-        Some("--version") | Some("-V") | Some("version") => Ok(format_version()),
-        Some(cmd) => Err(format!(
-            "unknown command '{cmd}'. Run 'strathub --help' for usage."
-        )),
+async fn run_cli(cli: Cli) -> Result<String, String> {
+    match cli.command {
+        None | Some(Command::Version) => Ok(format_version()),
+        Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
+        Some(Command::Fetch {
+            venue,
+            market,
+            series,
+            token_id,
+            interval,
+            start_ts,
+            end_ts,
+            period_mins,
+            settled,
+            base_url,
+            output,
+        }) => {
+            let outcome = settled.map(Into::into);
+            let retry = RetryPolicy::default();
+            let count = match venue {
+                CliVenue::Kalshi => {
+                    let url = base_url.unwrap_or_else(|| KALSHI_DEFAULT_BASE_URL.to_string());
+                    let client =
+                        KalshiClient::with_base_url(url, retry).map_err(|e| e.to_string())?;
+                    let series_ticker = series.as_deref().unwrap_or(&market);
+                    let end = if end_ts > 0 {
+                        end_ts
+                    } else {
+                        chrono::Utc::now().timestamp()
+                    };
+                    let start = if start_ts > 0 {
+                        start_ts
+                    } else {
+                        end.saturating_sub(86_400)
+                    };
+                    fetch_kalshi_history(
+                        &client,
+                        series_ticker,
+                        &market,
+                        start,
+                        end,
+                        period_mins,
+                        outcome,
+                        &output,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+                CliVenue::Polymarket => {
+                    let url = base_url.unwrap_or_else(|| POLYMARKET_CLOB_URL.to_string());
+                    let client = PolymarketClient::with_urls(POLYMARKET_GAMMA_URL, url, retry)
+                        .map_err(|e| e.to_string())?;
+                    let tok = token_id
+                        .ok_or_else(|| "--token-id is required for polymarket fetch".to_string())?;
+                    fetch_polymarket_history(&client, &market, &tok, &interval, outcome, &output)
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            Ok(format!("wrote {count} event(s) to {}", output.display()))
+        }
+        Some(Command::Record {
+            venue,
+            markets,
+            interval_ms,
+            max_events,
+            base_url,
+            ws_url,
+            output,
+        }) => {
+            let count = match venue {
+                CliVenue::Kalshi => {
+                    let url = base_url.unwrap_or_else(|| KALSHI_DEFAULT_BASE_URL.to_string());
+                    let client = KalshiClient::with_base_url(url, RetryPolicy::default())
+                        .map_err(|e| e.to_string())?;
+                    let mut feed = KalshiPollingFeed::new(
+                        client,
+                        markets,
+                        Duration::from_millis(interval_ms),
+                        max_events,
+                    );
+                    record_feed(&mut feed, &output, max_events)
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+                CliVenue::Polymarket => {
+                    let url = ws_url.unwrap_or_else(|| POLYMARKET_WS_URL.to_string());
+                    let mut token_map = HashMap::new();
+                    for tok in markets {
+                        token_map.insert(tok.clone(), (tok, Outcome::Yes));
+                    }
+                    let mut feed = PolymarketWsFeed::connect(&url, token_map)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    record_feed(&mut feed, &output, max_events)
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            Ok(format!("recorded {count} event(s) to {}", output.display()))
+        }
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run_args(&args) {
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli).await {
         Ok(output) => {
             println!("{output}");
             ExitCode::SUCCESS
@@ -66,38 +263,104 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|item| (*item).to_string()).collect()
-    }
+    use std::path::Path;
 
     #[test]
-    fn version_command_outputs_workspace_info() {
-        let out = run_args(&s(&["--version"])).expect("version should succeed");
-        assert!(out.contains(strathub_core::VERSION));
-        assert!(out.contains("strathub-core="));
-        assert!(out.contains("strathub-feeds="));
-        assert!(out.contains("strathub-engine="));
-        assert!(out.contains("kalshi"));
-        assert!(out.contains("polymarket"));
+    fn parses_fetch_record_and_version_commands() {
+        let ver = Cli::try_parse_from(["strathub", "version"]).unwrap();
+        assert!(matches!(ver.command, Some(Command::Version)));
+
+        let fetch = Cli::try_parse_from([
+            "strathub",
+            "fetch",
+            "--venue",
+            "kalshi",
+            "--market",
+            "KXFED-25DEC",
+            "--settled",
+            "yes",
+            "--output",
+            "out.ndjson.gz",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fetch.command,
+            Some(Command::Fetch {
+                venue: CliVenue::Kalshi,
+                settled: Some(CliOutcome::Yes),
+                ..
+            })
+        ));
+
+        let rec = Cli::try_parse_from([
+            "strathub",
+            "record",
+            "--venue",
+            "polymarket",
+            "--markets",
+            "100001,100002",
+            "--max-events",
+            "10",
+            "--output",
+            "live.ndjson.gz",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rec.command,
+            Some(Command::Record {
+                venue: CliVenue::Polymarket,
+                max_events: Some(10),
+                ..
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["strathub", "bogus"]).is_err());
     }
 
-    #[test]
-    fn help_and_empty_args_show_usage() {
-        let help = run_args(&s(&["--help"])).expect("help should succeed");
-        let empty = run_args(&s(&[])).expect("empty args should succeed");
-        assert_eq!(help, empty);
-        assert!(help.contains("fetch"));
-        assert!(help.contains("record"));
-        assert!(help.contains("backtest"));
-        assert!(help.contains("optimize"));
-        assert!(help.contains("serve"));
-    }
+    #[tokio::test]
+    async fn inspect_dataset_reads_checked_in_sample() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/samples/fed_rate_2025_sample.ndjson");
+        let out = run_cli(Cli {
+            command: Some(Command::InspectDataset { path: sample }),
+        })
+        .await
+        .unwrap();
+        assert!(out.contains("events: 19"));
+        assert!(out.contains("books=14"));
+        assert!(out.contains("trades=3"));
+        assert!(out.contains("settlements=2"));
+        assert!(out.contains("venues: kalshi, polymarket"));
 
-    #[test]
-    fn unknown_command_returns_error() {
-        let err = run_args(&s(&["bogus"])).expect_err("unknown command should fail");
-        assert!(err.contains("bogus"));
-        assert!(err.contains("--help"));
+        let ver = run_cli(Cli {
+            command: Some(Command::Version),
+        })
+        .await
+        .unwrap();
+        let default_ver = run_cli(Cli { command: None }).await.unwrap();
+        assert_eq!(ver, default_ver);
+        assert!(ver.contains(strathub_core::VERSION));
+        assert!(ver.contains("strathub-core="));
+        assert!(ver.contains("strathub-feeds="));
+        assert!(ver.contains("strathub-engine="));
+
+        let err = run_cli(Cli {
+            command: Some(Command::Fetch {
+                venue: CliVenue::Polymarket,
+                market: "512345".to_string(),
+                series: None,
+                token_id: None,
+                interval: "1d".to_string(),
+                start_ts: 0,
+                end_ts: 0,
+                period_mins: 60,
+                settled: None,
+                base_url: None,
+                output: PathBuf::from("unused.ndjson"),
+            }),
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("--token-id"));
     }
 }
