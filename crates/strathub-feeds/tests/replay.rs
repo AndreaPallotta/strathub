@@ -208,6 +208,13 @@ async fn fetch_history_helpers_write_replayable_gzip_with_settlement() {
     .unwrap();
     assert_eq!(k_count, 3); // 2 candles + 1 settlement
     let k_events = load_recorded_events(&k_out).unwrap();
+    match &k_events[0].event {
+        FeedEvent::OrderBookSnapshot(b) => {
+            assert!((b.best_bid().unwrap().price.value() - 0.43).abs() < 1e-12);
+            assert!((b.best_ask().unwrap().price.value() - 0.46).abs() < 1e-12);
+        }
+        other => panic!("expected OrderBookSnapshot, got {other:?}"),
+    }
     assert!(matches!(
         k_events.last().unwrap().event,
         FeedEvent::Settlement(_)
@@ -228,6 +235,13 @@ async fn fetch_history_helpers_write_replayable_gzip_with_settlement() {
     .unwrap();
     assert_eq!(p_count, 4); // 3 history points + 1 settlement
     let p_events = load_recorded_events(&p_out).unwrap();
+    match &p_events[0].event {
+        FeedEvent::OrderBookSnapshot(b) => {
+            assert!((b.best_bid().unwrap().price.value() - 0.43).abs() < 1e-12);
+            assert!((b.best_ask().unwrap().price.value() - 0.45).abs() < 1e-12);
+        }
+        other => panic!("expected OrderBookSnapshot, got {other:?}"),
+    }
     assert!(matches!(
         p_events.last().unwrap().event,
         FeedEvent::Settlement(_)

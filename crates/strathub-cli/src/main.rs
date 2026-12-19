@@ -315,6 +315,15 @@ mod tests {
         ));
 
         assert!(Cli::try_parse_from(["strathub", "bogus"]).is_err());
+        assert!(Cli::try_parse_from([
+            "strathub",
+            "record",
+            "--venue",
+            "kalshi",
+            "--output",
+            "live.ndjson.gz",
+        ])
+        .is_err());
     }
 
     #[tokio::test]
@@ -362,5 +371,53 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("--token-id"));
+    }
+
+    #[tokio::test]
+    async fn fetch_kalshi_passes_explicit_time_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"candlesticks":[{"end_period_ts":150,"yes_bid":{"close":40},"yes_ask":{"close":42},"price":{"close":41},"volume":50}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            req
+        });
+
+        let out_path =
+            std::env::temp_dir().join(format!("strathub_cli_fetch_{}.ndjson", std::process::id()));
+        let msg = run_cli(Cli {
+            command: Some(Command::Fetch {
+                venue: CliVenue::Kalshi,
+                market: "KXTEST".to_string(),
+                series: Some("KXSERIES".to_string()),
+                token_id: None,
+                interval: "1d".to_string(),
+                start_ts: 100,
+                end_ts: 200,
+                period_mins: 60,
+                settled: Some(CliOutcome::Yes),
+                base_url: Some(format!("http://{addr}")),
+                output: out_path.clone(),
+            }),
+        })
+        .await
+        .unwrap();
+        let req = server.await.unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        assert!(msg.contains("wrote 2 event(s)"));
+        assert!(req.contains("start_ts=100"));
+        assert!(req.contains("end_ts=200"));
     }
 }
