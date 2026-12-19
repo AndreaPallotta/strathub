@@ -1,0 +1,9 @@
+{
+  "market": "0xsparse",
+  "asset_id": "100002",
+  "timestamp": "1765808525123",
+  "bids": [
+    { "price": "0.52", "size": "30" }
+  ],
+  "asks": []
+}

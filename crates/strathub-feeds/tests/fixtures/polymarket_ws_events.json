@@ -1,0 +1,22 @@
+[
+  {
+    "event_type": "book",
+    "asset_id": "100001",
+    "timestamp": "1765808526000",
+    "bids": [{ "price": "0.44", "size": "100" }],
+    "asks": [{ "price": "0.47", "size": "80" }]
+  },
+  {
+    "event_type": "last_trade_price",
+    "asset_id": "100001",
+    "timestamp": "1765808527500",
+    "price": "0.46",
+    "size": "15",
+    "side": "BUY"
+  },
+  {
+    "event_type": "tick_size_change",
+    "asset_id": "100001",
+    "new_tick_size": "0.01"
+  }
+]

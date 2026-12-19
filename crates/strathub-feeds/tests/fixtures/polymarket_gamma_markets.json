@@ -1,0 +1,32 @@
+[
+  {
+    "id": "512345",
+    "question": "Will the Fed keep rates above 4.25% in December 2026?",
+    "active": true,
+    "closed": false,
+    "endDate": "2026-12-18T19:00:00Z",
+    "outcomes": "[\"Yes\", \"No\"]",
+    "clobTokenIds": "[\"100001\", \"100002\"]",
+    "outcomePrices": "[\"0.45\", \"0.55\"]"
+  },
+  {
+    "id": "512346",
+    "question": "Was US CPI YoY above 3.0% in Nov 2026?",
+    "active": false,
+    "closed": true,
+    "endDate": "2026-12-12T13:30:00Z",
+    "outcomes": ["Yes", "No"],
+    "clobTokenIds": ["200001", "200002"],
+    "outcomePrices": ["1.0", "0.0"]
+  },
+  {
+    "id": "512347",
+    "question": "Was US Q3 2026 real GDP growth above 4.0%?",
+    "active": false,
+    "closed": true,
+    "endDate": "2026-10-30T12:30:00Z",
+    "outcomes": "[\"Yes\", \"No\"]",
+    "clobTokenIds": "[\"300001\", \"300002\"]",
+    "outcomePrices": "[\"0.0\", \"1.0\"]"
+  }
+]
