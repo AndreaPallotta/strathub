@@ -1,5 +1,13 @@
 //! Core domain models, simulation, strategy traits, and backtesting for StratHub v3.
 
+pub mod error;
+pub mod types;
+
+pub use error::CoreError;
+pub use types::{
+    Fill, FillSlice, OrderBook, OrderIntent, OrderSide, Outcome, Price, PriceLevel, Venue,
+};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Static metadata identifying a StratHub workspace crate.
