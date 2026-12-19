@@ -130,6 +130,7 @@ fn cross_venue_arb_respects_fees_slippage_caps_expiry_and_kill_switch() {
 
     // Room left under max_position (15) is 5 contracts.
     let c2 = ctx(sim.ledger(), 100_000, false, k_fee, p_fee);
+    assert!(c2.strategy_exposure("arb1") > 0.0);
     let scaled = strat.on_tick(&c2, &k_arb);
     assert_eq!(scaled.len(), 2);
     assert!((scaled[0].quantity - 5.0).abs() < 1e-9);
