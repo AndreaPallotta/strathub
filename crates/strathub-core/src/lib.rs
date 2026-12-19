@@ -1,9 +1,11 @@
 //! Core domain models, simulation, strategy traits, and backtesting for StratHub v3.
 
 pub mod error;
+pub mod fees;
 pub mod types;
 
 pub use error::CoreError;
+pub use fees::{FeeSchedule, LiquidityRole};
 pub use types::{
     Fill, FillSlice, OrderBook, OrderIntent, OrderSide, Outcome, Price, PriceLevel, Venue,
 };
