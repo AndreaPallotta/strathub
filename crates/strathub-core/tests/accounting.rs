@@ -93,8 +93,16 @@ fn orderbook_sorting_crossed_rejection_and_complement_parity() {
 fn multi_level_depth_slippage_partial_fills_and_limit_prices() {
     let mut sim = ExecutionSimulator::new(1_000.0, 500.0)
         .unwrap()
-        .with_venue_fee(Venue::Polymarket, FeeSchedule::Zero);
-    assert_eq!(sim.fee_schedule(Venue::Polymarket), FeeSchedule::Zero);
+        .with_venue_fee(Venue::Polymarket, FeeSchedule::flat_bps(0.0, 0.0).unwrap());
+    assert_eq!(
+        sim.fee_schedule(Venue::Polymarket),
+        FeeSchedule::FlatBps {
+            maker_bps: 0.0,
+            taker_bps: 0.0
+        }
+    );
+    let kalshi_custom = FeeSchedule::binary_variance(0.0175, 0.07, true).unwrap();
+    assert_eq!(sim.fee_schedule(Venue::Kalshi), kalshi_custom);
 
     let ob = book(
         Venue::Polymarket,
@@ -409,7 +417,10 @@ fn binary_settlement_resolves_yes_and_no_and_blocks_post_settlement() {
     assert!((sim.ledger().cash_usd() - 99.50).abs() < 1e-9);
     assert!(sim.ledger().equity_usd() > 99.0);
     assert_eq!(sim.ledger().all_positions().len(), 2);
-    assert_eq!(sim.ledger().positions_for_strategy("bull").len(), 1);
+    let bull_positions = sim.ledger().positions_for_strategy("bull");
+    assert_eq!(bull_positions.len(), 1);
+    assert_eq!(bull_positions[0].key.strategy_id, "bull");
+    assert_eq!(bull_positions[0].key.outcome, Outcome::Yes);
 
     // Duplicate settlement & post-settlement trades are rejected.
     assert!(matches!(
