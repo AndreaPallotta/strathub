@@ -29,7 +29,7 @@ enable_orphan_exports = true
 [probes]
 # setup_command = ""
 setup_timeout_secs = 180
-test_command = ""
+test_command = "cargo test --workspace"
 timeout_secs = 180
 enable_mutation = true
 max_mutants = 8
