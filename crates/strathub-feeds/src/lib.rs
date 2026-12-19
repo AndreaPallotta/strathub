@@ -1,11 +1,16 @@
 //! Public prediction-market feed adapters, recorder, and replay store for StratHub v3.
 
 pub mod error;
+pub mod kalshi;
 pub mod pairs;
 pub mod retry;
 pub mod types;
 
 pub use error::FeedError;
+pub use kalshi::{
+    parse_candlesticks_response, parse_markets_response, parse_orderbook_response,
+    parse_trades_response, KalshiClient, KalshiPollingFeed, KALSHI_DEFAULT_BASE_URL,
+};
 pub use pairs::{MarketPair, PairRegistry};
 pub use retry::{get_text_with_retry, RetryPolicy};
 pub use types::{check_staleness, CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick};
