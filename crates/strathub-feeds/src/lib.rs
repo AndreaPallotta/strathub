@@ -3,6 +3,7 @@
 pub mod error;
 pub mod kalshi;
 pub mod pairs;
+pub mod polymarket;
 pub mod retry;
 pub mod types;
 
@@ -12,6 +13,11 @@ pub use kalshi::{
     parse_trades_response, KalshiClient, KalshiPollingFeed, KALSHI_DEFAULT_BASE_URL,
 };
 pub use pairs::{MarketPair, PairRegistry};
+pub use polymarket::{
+    build_clob_ws_subscribe_payload, parse_clob_orderbook, parse_clob_price_history,
+    parse_clob_ws_message, parse_gamma_markets, PolymarketClient, PolymarketWsFeed,
+    POLYMARKET_CLOB_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
+};
 pub use retry::{get_text_with_retry, RetryPolicy};
 pub use types::{check_staleness, CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick};
 

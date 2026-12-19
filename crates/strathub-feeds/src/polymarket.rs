@@ -1,0 +1,458 @@
+use crate::error::FeedError;
+use crate::retry::{get_text_with_retry, RetryPolicy};
+use crate::types::{CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick};
+use async_trait::async_trait;
+use chrono::DateTime;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+use strathub_core::{OrderBook, OrderSide, Outcome, Price, PriceLevel, Venue};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+/// Public Polymarket Gamma metadata API base URL.
+pub const POLYMARKET_GAMMA_URL: &str = "https://gamma-api.polymarket.com";
+/// Public Polymarket CLOB orderbook & price history REST base URL.
+pub const POLYMARKET_CLOB_URL: &str = "https://clob.polymarket.com";
+/// Public Polymarket CLOB market WebSocket endpoint.
+pub const POLYMARKET_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+
+fn parse_string_or_array(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::String(raw)) => serde_json::from_str::<Vec<Value>>(raw)
+            .ok()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn normalize_timestamp_ms(raw: i64) -> i64 {
+    if raw > 0 && raw < 10_000_000_000 {
+        raw.saturating_mul(1_000)
+    } else {
+        raw
+    }
+}
+
+fn parse_timestamp_value(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(n)) => normalize_timestamp_ms(n.as_i64().unwrap_or(0)),
+        Some(Value::String(s)) => s
+            .parse::<i64>()
+            .map(normalize_timestamp_ms)
+            .or_else(|_| DateTime::parse_from_rfc3339(s).map(|dt| dt.timestamp_millis()))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn parse_f64_value(value: &Value) -> Result<f64, FeedError> {
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| FeedError::InvalidPayload(format!("invalid number {n}"))),
+        Value::String(s) => s
+            .parse::<f64>()
+            .map_err(|_| FeedError::InvalidPayload(format!("invalid numeric string '{s}'"))),
+        other => Err(FeedError::InvalidPayload(format!(
+            "expected number or numeric string, got {other}"
+        ))),
+    }
+}
+
+#[derive(Deserialize)]
+struct GammaMarketRaw {
+    id: String,
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    closed: bool,
+    #[serde(default, rename = "endDate")]
+    end_date: Option<String>,
+    #[serde(default)]
+    outcomes: Option<Value>,
+    #[serde(default, rename = "clobTokenIds")]
+    clob_token_ids: Option<Value>,
+    #[serde(default, rename = "outcomePrices")]
+    outcome_prices: Option<Value>,
+}
+
+/// Parses a Polymarket Gamma `/markets` array into normalized [`MarketMetadata`].
+pub fn parse_gamma_markets(json: &str) -> Result<Vec<MarketMetadata>, FeedError> {
+    let raw: Vec<GammaMarketRaw> =
+        serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
+    Ok(raw
+        .into_iter()
+        .map(|m| {
+            let outcomes = parse_string_or_array(m.outcomes.as_ref());
+            let token_ids = parse_string_or_array(m.clob_token_ids.as_ref());
+            let prices: Vec<f64> = parse_string_or_array(m.outcome_prices.as_ref())
+                .iter()
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+
+            let settled_outcome = if m.closed {
+                let yes_idx = outcomes
+                    .iter()
+                    .position(|o| o.eq_ignore_ascii_case("yes"))
+                    .unwrap_or(0);
+                let no_idx = outcomes
+                    .iter()
+                    .position(|o| o.eq_ignore_ascii_case("no"))
+                    .unwrap_or(1);
+                if prices.get(yes_idx).is_some_and(|&p| p >= 0.99) {
+                    Some(Outcome::Yes)
+                } else if prices.get(no_idx).is_some_and(|&p| p >= 0.99) {
+                    Some(Outcome::No)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let status = if m.closed {
+                "closed"
+            } else if m.active {
+                "active"
+            } else {
+                "inactive"
+            };
+            let close_time_ms = m
+                .end_date
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis());
+
+            MarketMetadata {
+                venue: Venue::Polymarket,
+                market_id: m.id,
+                title: m.question,
+                status: status.to_string(),
+                yes_token_id: token_ids.first().cloned(),
+                no_token_id: token_ids.get(1).cloned(),
+                close_time_ms,
+                settled_outcome,
+            }
+        })
+        .collect())
+}
+
+fn parse_clob_levels(value: Option<&Value>) -> Result<Vec<PriceLevel>, FeedError> {
+    let mut levels = Vec::new();
+    let Some(Value::Array(items)) = value else {
+        return Ok(levels);
+    };
+    for item in items {
+        let price_val = item
+            .get("price")
+            .ok_or_else(|| FeedError::InvalidPayload("level missing 'price'".to_string()))?;
+        let size_val = item
+            .get("size")
+            .ok_or_else(|| FeedError::InvalidPayload("level missing 'size'".to_string()))?;
+        let price = Price::new(parse_f64_value(price_val)?)?;
+        let size = parse_f64_value(size_val)?;
+        if size.is_finite() && size > 0.0 {
+            levels.push(PriceLevel::new(price, size)?);
+        }
+    }
+    Ok(levels)
+}
+
+/// Parses a Polymarket CLOB `/book` JSON payload into a normalized [`OrderBook`].
+pub fn parse_clob_orderbook(
+    market_id: &str,
+    outcome: Outcome,
+    json: &str,
+) -> Result<OrderBook, FeedError> {
+    let v: Value = serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
+    let bids = parse_clob_levels(v.get("bids"))?;
+    let asks = parse_clob_levels(v.get("asks"))?;
+    let timestamp_ms = parse_timestamp_value(v.get("timestamp"));
+    Ok(OrderBook::new(
+        Venue::Polymarket,
+        market_id,
+        outcome,
+        timestamp_ms,
+        bids,
+        asks,
+    )?)
+}
+
+#[derive(Deserialize)]
+struct PriceHistoryResponse {
+    #[serde(default)]
+    history: Vec<PriceHistoryPoint>,
+}
+
+#[derive(Deserialize)]
+struct PriceHistoryPoint {
+    t: i64,
+    p: f64,
+}
+
+/// Parses a Polymarket CLOB `/prices-history` response into [`CandlePoint`] records.
+pub fn parse_clob_price_history(
+    market_id: &str,
+    json: &str,
+) -> Result<Vec<CandlePoint>, FeedError> {
+    let parsed: PriceHistoryResponse =
+        serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
+    let mut out = Vec::with_capacity(parsed.history.len());
+    for pt in parsed.history {
+        out.push(CandlePoint {
+            venue: Venue::Polymarket,
+            market_id: market_id.to_string(),
+            timestamp_ms: normalize_timestamp_ms(pt.t),
+            yes_bid_close: None,
+            yes_ask_close: None,
+            last_price: Some(Price::new(pt.p)?),
+            volume: 0.0,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds the JSON subscription frame expected by the Polymarket CLOB market WebSocket.
+pub fn build_clob_ws_subscribe_payload(asset_ids: &[String]) -> String {
+    json!({
+        "type": "market",
+        "assets_ids": asset_ids,
+    })
+    .to_string()
+}
+
+/// Parses a Polymarket CLOB WebSocket text frame (single object or array) into [`FeedEvent`]s.
+pub fn parse_clob_ws_message(
+    text: &str,
+    token_map: &HashMap<String, (String, Outcome)>,
+) -> Result<Vec<FeedEvent>, FeedError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("PONG") {
+        return Ok(Vec::new());
+    }
+    let root: Value = serde_json::from_str(trimmed).map_err(|e| FeedError::Json(e.to_string()))?;
+    let items: Vec<&Value> = match &root {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&root],
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut events = Vec::new();
+    for item in items {
+        let Some(event_type) = item.get("event_type").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(asset_id) = item.get("asset_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((market_id, outcome)) = token_map.get(asset_id) else {
+            continue;
+        };
+        let timestamp_ms = parse_timestamp_value(item.get("timestamp"));
+        match event_type {
+            "book" => {
+                let bids = parse_clob_levels(item.get("bids"))?;
+                let asks = parse_clob_levels(item.get("asks"))?;
+                let book = OrderBook::new(
+                    Venue::Polymarket,
+                    market_id.clone(),
+                    *outcome,
+                    timestamp_ms,
+                    bids,
+                    asks,
+                )?;
+                events.push(FeedEvent::OrderBookSnapshot(book));
+            }
+            "last_trade_price" => {
+                let Some(price_val) = item.get("price") else {
+                    continue;
+                };
+                let price = Price::new(parse_f64_value(price_val)?)?;
+                let size = item
+                    .get("size")
+                    .map(parse_f64_value)
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let taker_side = match item
+                    .get("side")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_uppercase)
+                    .as_deref()
+                {
+                    Some("BUY") => Some(OrderSide::Buy),
+                    Some("SELL") => Some(OrderSide::Sell),
+                    _ => None,
+                };
+                events.push(FeedEvent::TradeTick(TradeTick {
+                    venue: Venue::Polymarket,
+                    market_id: market_id.clone(),
+                    outcome: *outcome,
+                    price,
+                    size,
+                    taker_side,
+                    timestamp_ms,
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
+}
+
+/// Async public REST client for Polymarket Gamma metadata and CLOB market data.
+#[derive(Debug, Clone)]
+pub struct PolymarketClient {
+    http: reqwest::Client,
+    gamma_url: String,
+    clob_url: String,
+    retry: RetryPolicy,
+}
+
+impl PolymarketClient {
+    pub fn new() -> Result<Self, FeedError> {
+        Self::with_urls(
+            POLYMARKET_GAMMA_URL,
+            POLYMARKET_CLOB_URL,
+            RetryPolicy::default(),
+        )
+    }
+
+    pub fn with_urls(
+        gamma_url: impl Into<String>,
+        clob_url: impl Into<String>,
+        retry: RetryPolicy,
+    ) -> Result<Self, FeedError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| FeedError::Http(e.to_string()))?;
+        Ok(Self {
+            http,
+            gamma_url: gamma_url.into().trim_end_matches('/').to_string(),
+            clob_url: clob_url.into().trim_end_matches('/').to_string(),
+            retry,
+        })
+    }
+
+    pub async fn list_gamma_markets(
+        &self,
+        active: Option<bool>,
+        limit: usize,
+    ) -> Result<Vec<MarketMetadata>, FeedError> {
+        let mut url = format!("{}/markets?limit={limit}", self.gamma_url);
+        if let Some(a) = active {
+            url.push_str(&format!("&active={a}"));
+        }
+        let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+        parse_gamma_markets(&body)
+    }
+
+    pub async fn fetch_orderbook(
+        &self,
+        market_id: &str,
+        token_id: &str,
+        outcome: Outcome,
+    ) -> Result<OrderBook, FeedError> {
+        let url = format!("{}/book?token_id={token_id}", self.clob_url);
+        let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+        parse_clob_orderbook(market_id, outcome, &body)
+    }
+
+    pub async fn fetch_price_history(
+        &self,
+        market_id: &str,
+        token_id: &str,
+        interval: &str,
+    ) -> Result<Vec<CandlePoint>, FeedError> {
+        let url = format!(
+            "{}/prices-history?market={token_id}&interval={interval}",
+            self.clob_url
+        );
+        let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+        parse_clob_price_history(market_id, &body)
+    }
+}
+
+/// Live WebSocket [`MarketFeed`] connected to Polymarket's public CLOB market channel.
+pub struct PolymarketWsFeed {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    token_map: HashMap<String, (String, Outcome)>,
+    buffer: VecDeque<FeedEvent>,
+}
+
+impl PolymarketWsFeed {
+    pub async fn connect(
+        ws_url: &str,
+        token_map: HashMap<String, (String, Outcome)>,
+    ) -> Result<Self, FeedError> {
+        let (mut socket, _) = connect_async(ws_url)
+            .await
+            .map_err(|e| FeedError::WebSocket(e.to_string()))?;
+        let asset_ids: Vec<String> = token_map.keys().cloned().collect();
+        let sub = build_clob_ws_subscribe_payload(&asset_ids);
+        socket
+            .send(Message::Text(sub.into()))
+            .await
+            .map_err(|e| FeedError::WebSocket(e.to_string()))?;
+        Ok(Self {
+            socket,
+            token_map,
+            buffer: VecDeque::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl MarketFeed for PolymarketWsFeed {
+    fn name(&self) -> &str {
+        "polymarket_ws"
+    }
+
+    async fn next_event(&mut self) -> Result<Option<FeedEvent>, FeedError> {
+        loop {
+            if let Some(evt) = self.buffer.pop_front() {
+                return Ok(Some(evt));
+            }
+            match self.socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    for evt in parse_clob_ws_message(text.as_str(), &self.token_map)? {
+                        self.buffer.push_back(evt);
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    self.socket
+                        .send(Message::Pong(payload))
+                        .await
+                        .map_err(|e| FeedError::WebSocket(e.to_string()))?;
+                }
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(FeedError::WebSocket(e.to_string())),
+            }
+        }
+    }
+}
