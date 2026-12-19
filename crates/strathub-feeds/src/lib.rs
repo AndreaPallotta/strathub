@@ -1,5 +1,13 @@
 //! Public prediction-market feed adapters, recorder, and replay store for StratHub v3.
 
+pub mod error;
+pub mod retry;
+pub mod types;
+
+pub use error::FeedError;
+pub use retry::{get_text_with_retry, RetryPolicy};
+pub use types::{check_staleness, CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick};
+
 use strathub_core::CrateInfo;
 
 /// Prediction-market venues supported by StratHub v3 feeds.
