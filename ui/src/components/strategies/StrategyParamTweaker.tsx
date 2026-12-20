@@ -5,7 +5,6 @@ import {
   Group,
   Slider,
   NumberInput,
-  Switch,
   Badge,
   Tooltip,
   Paper,
@@ -13,82 +12,47 @@ import {
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconAdjustments, IconDeviceFloppy } from '@tabler/icons-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { updateStrategyParams } from '../../api/engine';
 import { useEngineStore } from '../../state/engineStore';
-
-export interface StrategyParamMeta {
-  key: string;
-  label: string;
-  type: 'float' | 'integer' | 'boolean';
-  default: number;
-  min: number;
-  max: number;
-  step: number;
-  description: string;
-}
-
-const ARB_EXAMPLE_SCHEMA: StrategyParamMeta[] = [
-  {
-    key: 'min_spread',
-    label: 'Min Arbitrage Edge ($)',
-    type: 'float',
-    default: 0.015,
-    min: 0.001,
-    max: 0.15,
-    step: 0.005,
-    description: 'Minimum price discrepancy required to trigger an arbitrage execution signal',
-  },
-  {
-    key: 'max_position_size',
-    label: 'Max Contract Size',
-    type: 'integer',
-    default: 15,
-    min: 1,
-    max: 100,
-    step: 1,
-    description: 'Maximum number of contracts allowed per leg',
-  },
-  {
-    key: 'cooldown_seconds',
-    label: 'Execution Cooldown (s)',
-    type: 'float',
-    default: 1.5,
-    min: 0.1,
-    max: 10.0,
-    step: 0.5,
-    description: 'Delay between consecutive order execution signals',
-  },
-];
 
 type StrategyParamTweakerProps = {
   strategyId: string;
 };
 
 export function StrategyParamTweaker({ strategyId }: StrategyParamTweakerProps) {
+  const strategy = useEngineStore((s) =>
+    s.strategies.find((item) => item.id === strategyId)
+  );
+  const upsertStrategy = useEngineStore((s) => s.upsertStrategy);
   const addLog = useEngineStore((s) => s.addLog);
-  const [params, setParams] = useState<Record<string, number>>({
-    min_spread: 0.015,
-    max_position_size: 15,
-    cooldown_seconds: 1.5,
-  });
 
+  const schema = strategy?.param_schema ?? [];
+  const [params, setParams] = useState<Record<string, number>>(() => ({
+    ...(strategy?.params ?? {}),
+  }));
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    setParams({ ...(strategy?.params ?? {}) });
+  }, [strategyId, strategy]);
+
   const handleParamChange = (key: string, val: number) => {
-    const next = { ...params, [key]: val };
-    setParams(next);
+    setParams((prev) => ({ ...prev, [key]: val }));
   };
 
   const handleSaveAndApply = async () => {
     setSaving(true);
     try {
-      await updateStrategyParams(strategyId, params);
-      addLog(`[INFO] Live strategy parameters updated for ${strategyId}: ${JSON.stringify(params)}`);
+      const updated = await updateStrategyParams(strategyId, params);
+      upsertStrategy(updated);
+      addLog(
+        `[INFO] Isolated parameters updated for ${strategyId}: ${JSON.stringify(updated.params ?? params)}`
+      );
 
       notifications.show({
         title: 'Parameters Updated',
-        message: `Successfully hot-reloaded parameters for ${strategyId}`,
+        message: `Updated isolated parameters for ${strategyId}`,
         color: 'green',
       });
     } catch (err) {
@@ -108,10 +72,10 @@ export function StrategyParamTweaker({ strategyId }: StrategyParamTweakerProps) 
         <Group gap="xs">
           <IconAdjustments size={20} color="#38bdf8" />
           <Text fw={600} size="sm">
-            Live Parameter Tweaker
+            Parameter Tweaker
           </Text>
           <Badge size="xs" color="sky" variant="light">
-            PyO3 Hot-Reload
+            Isolated Params
           </Badge>
         </Group>
         <Button
@@ -120,34 +84,39 @@ export function StrategyParamTweaker({ strategyId }: StrategyParamTweakerProps) 
           leftSection={<IconDeviceFloppy size={14} />}
           onClick={handleSaveAndApply}
           loading={saving}
+          disabled={schema.length === 0}
         >
           Apply Parameters
         </Button>
       </Group>
 
-      <Stack gap="md">
-        {ARB_EXAMPLE_SCHEMA.map((meta) => {
-          const currentVal = params[meta.key] ?? meta.default;
-          return (
-            <Paper key={meta.key} p="xs" radius="sm" withBorder style={{ background: 'rgba(0,0,0,0.15)' }}>
-              <Group justify="space-between" mb={4}>
-                <Tooltip label={meta.description} multiline w={220}>
-                  <Text size="xs" fw={500}>
-                    {meta.label}
+      {schema.length === 0 ? (
+        <Text size="xs" c="dimmed">
+          No tunable parameter schema reported by the engine for {strategyId}.
+        </Text>
+      ) : (
+        <Stack gap="md">
+          {schema.map((meta) => {
+            const currentVal = params[meta.name] ?? meta.default_value;
+            return (
+              <Paper
+                key={meta.name}
+                p="xs"
+                radius="sm"
+                withBorder
+                style={{ background: 'rgba(0,0,0,0.15)' }}
+              >
+                <Group justify="space-between" mb={4}>
+                  <Tooltip label={meta.description} multiline w={220}>
+                    <Text size="xs" fw={500}>
+                      {meta.name}
+                    </Text>
+                  </Tooltip>
+                  <Text size="xs" fw={700} c="sky">
+                    {Number.isInteger(meta.step) ? currentVal : currentVal.toFixed(4)}
                   </Text>
-                </Tooltip>
-                <Text size="xs" fw={700} c="sky">
-                  {meta.type === 'float' ? currentVal.toFixed(3) : currentVal}
-                </Text>
-              </Group>
+                </Group>
 
-              {meta.type === 'boolean' ? (
-                <Switch
-                  size="xs"
-                  checked={currentVal === 1}
-                  onChange={(e) => handleParamChange(meta.key, e.currentTarget.checked ? 1 : 0)}
-                />
-              ) : (
                 <Group gap="md">
                   <Slider
                     size="xs"
@@ -155,7 +124,7 @@ export function StrategyParamTweaker({ strategyId }: StrategyParamTweakerProps) 
                     max={meta.max}
                     step={meta.step}
                     value={currentVal}
-                    onChange={(v) => handleParamChange(meta.key, v)}
+                    onChange={(v) => handleParamChange(meta.name, v)}
                     style={{ flex: 1 }}
                     color="sky"
                   />
@@ -165,15 +134,17 @@ export function StrategyParamTweaker({ strategyId }: StrategyParamTweakerProps) 
                     max={meta.max}
                     step={meta.step}
                     value={currentVal}
-                    onChange={(v) => handleParamChange(meta.key, Number(v) || meta.min)}
-                    w={80}
+                    onChange={(v) =>
+                      handleParamChange(meta.name, typeof v === 'number' ? v : meta.default_value)
+                    }
+                    w={90}
                   />
                 </Group>
-              )}
-            </Paper>
-          );
-        })}
-      </Stack>
+              </Paper>
+            );
+          })}
+        </Stack>
+      )}
     </Card>
   );
 }

@@ -1,5 +1,16 @@
 export type EngineConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 
+export type TradingMode = 'paper';
+
+export interface ParamSpec {
+  name: string;
+  default_value: number;
+  min: number;
+  max: number;
+  step: number;
+  description: string;
+}
+
 export interface PnlPoint {
   t: number;
   pnl: number;
@@ -19,6 +30,8 @@ export interface Strategy {
   id: string;
   name: string;
   enabled: boolean;
+  params?: Record<string, number>;
+  param_schema?: ParamSpec[];
 }
 
 export interface Position {
@@ -47,6 +60,7 @@ export interface Trade {
 export interface BacktestRun {
   id: string;
   strategy_id: string;
+  dataset?: string;
   status: 'queued' | 'running' | 'done' | 'error';
   started_at?: number;
   finished_at?: number;
@@ -59,6 +73,99 @@ export interface BacktestRun {
   pnl_series?: PnlPoint[];
   drawdown_series?: DrawdownPoint[];
   trade_distribution?: TradeDistributionPoint[];
+}
+
+export interface BacktestMetrics {
+  total_pnl_usd: number;
+  realized_pnl_usd: number;
+  unrealized_pnl_usd: number;
+  total_fees_usd: number;
+  total_trades: number;
+  closing_events: number;
+  win_rate: number;
+  profit_factor: number;
+  max_drawdown_pct: number;
+  sharpe_ratio: number;
+}
+
+export interface OptimizationCandidate {
+  params: Record<string, number>;
+  train_metrics: BacktestMetrics;
+  validation_metrics: BacktestMetrics;
+  overfitting_gap: number;
+  score: number;
+}
+
+export interface OptimizationReport {
+  train_events: number;
+  validation_events: number;
+  candidates_evaluated: number;
+  ranked: OptimizationCandidate[];
+}
+
+export interface DaemonProcessMetrics {
+  timestamp_ms: number;
+  cpu_pct: number;
+  memory_bytes: number;
+  memory_mb: number;
+  memory_gb: number;
+  pid: number;
+}
+
+export interface DaemonPosition {
+  key: {
+    strategy_id: string;
+    venue: string;
+    market_id: string;
+    outcome: string;
+  };
+  quantity: number;
+  avg_entry_price: number;
+  cost_basis_usd: number;
+  realized_pnl_usd: number;
+  fees_paid_usd: number;
+  mark_price: number | null;
+}
+
+export interface DaemonFill {
+  strategy_id: string;
+  venue: string;
+  market_id: string;
+  outcome: string;
+  side: string;
+  requested_quantity: number;
+  filled_quantity: number;
+  vwap_price: number;
+  fee_usd: number;
+  timestamp_ms: number;
+}
+
+export interface DaemonLogEntry {
+  timestamp_ms: number;
+  level: string;
+  message: string;
+}
+
+export interface EngineSnapshot {
+  version: string;
+  mode: TradingMode;
+  running: boolean;
+  kill_switch_halted: boolean;
+  kill_switch_reason: string | null;
+  events_processed: number;
+  cash_usd: number;
+  equity_usd: number;
+  total_pnl_usd: number;
+  realized_pnl_usd: number;
+  unrealized_pnl_usd: number;
+  total_exposure_usd: number;
+  max_exposure_usd: number;
+  total_fees_usd: number;
+  strategies: Strategy[];
+  positions: DaemonPosition[];
+  recent_fills: DaemonFill[];
+  recent_logs: DaemonLogEntry[];
+  metrics: DaemonProcessMetrics;
 }
 
 export type EngineEvent =

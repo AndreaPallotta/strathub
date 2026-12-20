@@ -1,12 +1,41 @@
 import type { BacktestRun } from '../types/engine';
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtCurrency(value: number | undefined): string {
+  if (value === undefined) return '—';
+  return `${value >= 0 ? '+' : ''}$${value.toFixed(2)}`;
+}
+
+function fmtPercent(value: number | undefined): string {
+  if (value === undefined) return '—';
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function fmtNumber(value: number | undefined, digits = 2): string {
+  if (value === undefined) return '—';
+  return value.toFixed(digits);
+}
+
 export function exportBacktestTearSheet(run: BacktestRun) {
+  const safeId = escapeHtml(run.id);
+  const safeStrategyId = escapeHtml(run.strategy_id);
+  const safeDataset = escapeHtml(run.dataset ?? '—');
+  const safeStatus = escapeHtml(run.status.toUpperCase());
+
   const htmlContent = `
 <!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>StratHub 2.0 Backtest Report - ${run.id}</title>
+  <title>StratHub v3 Backtest Report - ${safeId}</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 32px; }
     .header { border-bottom: 2px solid #38bdf8; padding-bottom: 16px; margin-bottom: 24px; display: flex; justify-content: space-between; align-items: center; }
@@ -28,39 +57,39 @@ export function exportBacktestTearSheet(run: BacktestRun) {
 <body>
   <div class="header">
     <div>
-      <div class="title">StratHub 2.0 Backtest Performance Report</div>
-      <div style="color: #94a3b8; font-size: 13px; margin-top: 4px;">Strategy: <strong>${run.strategy_id}</strong> | Run ID: <code>${run.id}</code></div>
+      <div class="title">StratHub v3 Backtest Performance Report</div>
+      <div style="color: #94a3b8; font-size: 13px; margin-top: 4px;">Strategy: <strong>${safeStrategyId}</strong> | Run ID: <code>${safeId}</code></div>
     </div>
     <div style="text-align: right; font-size: 12px; color: #94a3b8;">
-      Lookback: ${run.lookback_days || 7} Days<br>
-      Generated: ${new Date().toLocaleString()}
+      Dataset: ${safeDataset}<br>
+      Generated: ${escapeHtml(new Date().toLocaleString())}
     </div>
   </div>
 
   <div class="grid">
     <div class="card">
       <div class="card-label">Total Net PnL</div>
-      <div class="card-value ${(run.total_pnl || 0) >= 0 ? 'green' : 'red'}">${(run.total_pnl || 0) >= 0 ? '+' : ''}$${(run.total_pnl || 0).toFixed(2)}</div>
+      <div class="card-value ${(run.total_pnl ?? 0) >= 0 ? 'green' : 'red'}">${fmtCurrency(run.total_pnl)}</div>
     </div>
     <div class="card">
       <div class="card-label">Win Rate</div>
-      <div class="card-value blue">${((run.win_rate || 0.68) * 100).toFixed(1)}%</div>
+      <div class="card-value blue">${fmtPercent(run.win_rate)}</div>
     </div>
     <div class="card">
       <div class="card-label">Total Fills / Trades</div>
-      <div class="card-value">${run.total_trades || 24}</div>
+      <div class="card-value">${run.total_trades ?? '—'}</div>
     </div>
     <div class="card">
       <div class="card-label">Sharpe Ratio</div>
-      <div class="card-value teal">${(run.sharpe_ratio || 2.14).toFixed(2)}</div>
+      <div class="card-value teal">${fmtNumber(run.sharpe_ratio)}</div>
     </div>
     <div class="card">
       <div class="card-label">Max Drawdown</div>
-      <div class="card-value red">${((run.max_drawdown || -0.045) * 100).toFixed(1)}%</div>
+      <div class="card-value red">${fmtPercent(run.max_drawdown)}</div>
     </div>
     <div class="card">
       <div class="card-label">Status</div>
-      <div class="card-value green">${(run.status || 'done').toUpperCase()}</div>
+      <div class="card-value green">${safeStatus}</div>
     </div>
   </div>
 
@@ -74,12 +103,12 @@ export function exportBacktestTearSheet(run: BacktestRun) {
       </tr>
     </thead>
     <tbody>
-      ${(run.trade_distribution || [])
+      ${(run.trade_distribution ?? [])
         .map(
           (t) => `
         <tr>
           <td>Trade #${t.trade_num}</td>
-          <td class="${t.pnl >= 0 ? 'green' : 'red'}">${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)}</td>
+          <td class="${t.pnl >= 0 ? 'green' : 'red'}">${fmtCurrency(t.pnl)}</td>
           <td>${t.pnl >= 0 ? 'PROFIT' : 'LOSS'}</td>
         </tr>`
         )
@@ -88,7 +117,7 @@ export function exportBacktestTearSheet(run: BacktestRun) {
   </table>
 
   <div class="footer">
-    StratHub 2.0 Trading Engine & System Report | Engine: Rust Core (2021)
+    StratHub v3 Backtest Report | Engine: strathub-engine (Paper Mode)
   </div>
 </body>
 </html>
@@ -96,7 +125,7 @@ export function exportBacktestTearSheet(run: BacktestRun) {
 
   const blob = new Blob([htmlContent], { type: 'text/html' });
   const url = URL.createObjectURL(blob);
-  const win = window.open(url, '_blank');
+  const win = window.open(url, '_blank', 'noopener,noreferrer');
   if (win) {
     win.focus();
   }

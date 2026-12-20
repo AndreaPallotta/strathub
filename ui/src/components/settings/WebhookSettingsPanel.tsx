@@ -12,7 +12,7 @@ import {
 import { notifications } from '@mantine/notifications';
 import { IconBrandDiscord, IconBrandSlack, IconSend } from '@tabler/icons-react';
 import { useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { sendTestWebhook } from '../../api/engine';
 
 export function WebhookSettingsPanel() {
   const [slackUrl, setSlackUrl] = useState('');
@@ -24,45 +24,26 @@ export function WebhookSettingsPanel() {
   const [testingSlack, setTestingSlack] = useState(false);
   const [testingDiscord, setTestingDiscord] = useState(false);
 
-  const handleTestSlack = async () => {
-    if (!slackUrl) return;
-    setTestingSlack(true);
+  const handleTestWebhook = async (platform: 'slack' | 'discord', url: string) => {
+    if (!url) return;
+    const setTesting = platform === 'slack' ? setTestingSlack : setTestingDiscord;
+    const label = platform === 'slack' ? 'Slack' : 'Discord';
+    setTesting(true);
     try {
-      await invoke('send_test_webhook', { url: slackUrl, platform: 'Slack' });
+      await sendTestWebhook(url, platform);
       notifications.show({
-        title: 'Slack Webhook Test Sent',
-        message: 'Successfully dispatched test notification payload to Slack',
+        title: `${label} Webhook Test Sent`,
+        message: `Successfully dispatched test notification payload to ${label}`,
         color: 'green',
       });
     } catch (err) {
       notifications.show({
-        title: 'Slack Test Failed',
+        title: `${label} Test Failed`,
         message: String(err),
         color: 'red',
       });
     } finally {
-      setTestingSlack(false);
-    }
-  };
-
-  const handleTestDiscord = async () => {
-    if (!discordUrl) return;
-    setTestingDiscord(true);
-    try {
-      await invoke('send_test_webhook', { url: discordUrl, platform: 'Discord' });
-      notifications.show({
-        title: 'Discord Webhook Test Sent',
-        message: 'Successfully dispatched test notification payload to Discord',
-        color: 'green',
-      });
-    } catch (err) {
-      notifications.show({
-        title: 'Discord Test Failed',
-        message: String(err),
-        color: 'red',
-      });
-    } finally {
-      setTestingDiscord(false);
+      setTesting(false);
     }
   };
 
@@ -78,7 +59,6 @@ export function WebhookSettingsPanel() {
       </Group>
 
       <Stack gap="md">
-        {/* Slack Section */}
         <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
           <Group justify="space-between" mb="xs">
             <Group gap="xs">
@@ -92,7 +72,7 @@ export function WebhookSettingsPanel() {
               variant="light"
               color="pink"
               leftSection={<IconSend size={14} />}
-              onClick={handleTestSlack}
+              onClick={() => handleTestWebhook('slack', slackUrl)}
               disabled={!slackUrl}
               loading={testingSlack}
             >
@@ -107,7 +87,6 @@ export function WebhookSettingsPanel() {
           />
         </Paper>
 
-        {/* Discord Section */}
         <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
           <Group justify="space-between" mb="xs">
             <Group gap="xs">
@@ -121,7 +100,7 @@ export function WebhookSettingsPanel() {
               variant="light"
               color="indigo"
               leftSection={<IconSend size={14} />}
-              onClick={handleTestDiscord}
+              onClick={() => handleTestWebhook('discord', discordUrl)}
               disabled={!discordUrl}
               loading={testingDiscord}
             >
@@ -136,7 +115,6 @@ export function WebhookSettingsPanel() {
           />
         </Paper>
 
-        {/* Notification Trigger Options */}
         <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
           <Text size="xs" fw={600} mb="xs" c="dimmed">
             Notification Trigger Preferences
