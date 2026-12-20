@@ -201,33 +201,43 @@ async fn polymarket_rest_and_ws_feed_roundtrip_against_loopback() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(stream).await.unwrap();
-        let sub_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        assert!(sub_msg.contains("100001"));
-        ws.send(Message::Text("PONG".into())).await.unwrap();
-        ws.send(Message::Text(
-            include_str!("fixtures/polymarket_ws_events.json").into(),
-        ))
-        .await
-        .unwrap();
-        ws.send(Message::Close(None)).await.unwrap();
+        // Keep the listener alive so the feed can reconnect after the first close.
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let sub_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let subscription: serde_json::Value = serde_json::from_str(&sub_msg).unwrap();
+            assert_eq!(subscription["type"], "market");
+            assert_eq!(subscription["assets_ids"], serde_json::json!(["100001"]));
+            ws.send(Message::Text("PONG".into())).await.unwrap();
+            ws.send(Message::Text(
+                include_str!("fixtures/polymarket_ws_events.json").into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Close(None)).await.unwrap();
+        }
     });
 
-    let mut token_map = HashMap::new();
-    token_map.insert("100001".to_string(), ("512345".to_string(), Outcome::Yes));
-    let mut feed = PolymarketWsFeed::connect(&format!("ws://{ws_addr}"), token_map)
-        .await
-        .unwrap();
-    assert_eq!(feed.name(), "polymarket_ws");
-    assert!(matches!(
-        feed.next_event().await.unwrap(),
-        Some(FeedEvent::OrderBookSnapshot(_))
-    ));
-    assert!(matches!(
-        feed.next_event().await.unwrap(),
-        Some(FeedEvent::TradeTick(_))
-    ));
-    assert!(feed.next_event().await.unwrap().is_none());
-    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut token_map = HashMap::new();
+        token_map.insert("100001".to_string(), ("512345".to_string(), Outcome::Yes));
+        let mut feed = PolymarketWsFeed::connect(&format!("ws://{ws_addr}"), token_map)
+            .await
+            .unwrap();
+        assert_eq!(feed.name(), "polymarket_ws");
+        for _ in 0..2 {
+            assert!(matches!(
+                feed.next_event().await.unwrap(),
+                Some(FeedEvent::OrderBookSnapshot(_))
+            ));
+            assert!(matches!(
+                feed.next_event().await.unwrap(),
+                Some(FeedEvent::TradeTick(_))
+            ));
+        }
+        server.await.unwrap();
+    })
+    .await
+    .expect("feed should subscribe, receive events, reconnect, and receive new events");
 }
