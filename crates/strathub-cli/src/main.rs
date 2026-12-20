@@ -5,13 +5,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use strathub_core::Outcome;
+use strathub_engine::{EngineConfig, EngineHandle};
 use strathub_feeds::{
     fetch_kalshi_history, fetch_paired_history, fetch_polymarket_history_range,
-    load_recorded_events, record_feed, FeedEvent, KalshiClient, KalshiPollingFeed,
-    PolymarketClient, PolymarketWsFeed, RetryPolicy, KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL,
-    POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
+    load_recorded_events, record_feed, DatasetWriter, FeedEvent, KalshiClient, KalshiPollingFeed,
+    MarketFeed, PairedMarketFeed, PolymarketClient, PolymarketWsFeed, RetryPolicy,
+    KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL, POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL,
+    POLYMARKET_WS_URL,
 };
 
 #[derive(Debug, Parser)]
@@ -56,6 +58,27 @@ enum Command {
         no_open: bool,
         #[arg(long)]
         dev: bool,
+    },
+    /// Run a duration-bounded local paper simulation from paired public market feeds.
+    Shadow {
+        #[arg(long)]
+        kalshi_market: String,
+        #[arg(long)]
+        polymarket_market: String,
+        #[arg(long)]
+        polymarket_yes_token: String,
+        #[arg(long)]
+        polymarket_no_token: String,
+        #[arg(long, default_value_t = 60)]
+        duration_minutes: u64,
+        #[arg(long, default_value_t = 1_000)]
+        kalshi_poll_interval_ms: u64,
+        #[arg(long, default_value_t = 10_000.0)]
+        initial_cash_usd: f64,
+        #[arg(long, default_value_t = 5_000.0)]
+        max_exposure_usd: f64,
+        #[arg(long)]
+        record_to: Option<PathBuf>,
     },
     /// Check the local Rust, Python and Node development tools.
     Doctor,
@@ -348,6 +371,132 @@ fn engine_for_dataset(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_shadow(
+    kalshi_market: String,
+    polymarket_market: String,
+    polymarket_yes_token: String,
+    polymarket_no_token: String,
+    duration_minutes: u64,
+    kalshi_poll_interval_ms: u64,
+    initial_cash_usd: f64,
+    max_exposure_usd: f64,
+    record_to: Option<PathBuf>,
+) -> Result<String, String> {
+    if duration_minutes == 0 {
+        return Err("--duration-minutes must be greater than zero".into());
+    }
+    if polymarket_yes_token == polymarket_no_token {
+        return Err("Polymarket YES and NO token IDs must be different".into());
+    }
+
+    let started_at = chrono::Utc::now();
+    let output = record_to.unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "data/shadow/shadow-{}.ndjson.gz",
+            started_at.format("%Y%m%dT%H%M%SZ")
+        ))
+    });
+    let config = EngineConfig {
+        initial_cash_usd,
+        max_exposure_usd,
+        ..EngineConfig::default()
+    };
+    let engine = EngineHandle::with_default_strategies_for_markets(
+        config,
+        kalshi_market.clone(),
+        polymarket_market.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let kalshi_client =
+        KalshiClient::with_base_url(KALSHI_DEFAULT_BASE_URL.to_string(), RetryPolicy::default())
+            .map_err(|e| e.to_string())?;
+    let kalshi = KalshiPollingFeed::new(
+        kalshi_client,
+        vec![kalshi_market.clone()],
+        Duration::from_millis(kalshi_poll_interval_ms),
+        None,
+    );
+    let mut polymarket_tokens = HashMap::new();
+    polymarket_tokens.insert(
+        polymarket_yes_token,
+        (polymarket_market.clone(), Outcome::Yes),
+    );
+    polymarket_tokens.insert(
+        polymarket_no_token,
+        (polymarket_market.clone(), Outcome::No),
+    );
+    let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, polymarket_tokens)
+        .await
+        .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
+    let mut feed = PairedMarketFeed::new(kalshi, polymarket);
+    let mut writer = DatasetWriter::create(&output).map_err(|e| e.to_string())?;
+
+    println!(
+        "Starting local paper shadow run for {} minute(s) on Kalshi {} and Polymarket {}. No venue orders will be submitted.",
+        duration_minutes, kalshi_market, polymarket_market
+    );
+    let start_instant = Instant::now();
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(duration_minutes.saturating_mul(60));
+    let mut stop_reason = "duration elapsed";
+    let mut simulated_fills = 0u64;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            signal = tokio::signal::ctrl_c() => {
+                if signal.is_ok() {
+                    stop_reason = "interrupted by user";
+                    break;
+                }
+            }
+            event = feed.next_event() => {
+                match event {
+                    Ok(Some(event)) => {
+                        writer.write_event(event.clone()).map_err(|e| e.to_string())?;
+                        let fills = engine.process_feed_event(event).map_err(|e| e.to_string())?;
+                        simulated_fills = simulated_fills.saturating_add(fills.len() as u64);
+                    }
+                    Ok(None) => {
+                        stop_reason = "market feed ended";
+                        break;
+                    }
+                    Err(_) => {
+                        stop_reason = "market feed failed";
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    engine.set_running(false);
+    let event_count = writer.events_written();
+    writer.finish().map_err(|e| e.to_string())?;
+    let snapshot = engine.snapshot();
+    let elapsed = start_instant.elapsed().as_secs_f64();
+    let total_pnl = snapshot.total_pnl_usd;
+    let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
+    Ok(format!(
+        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: Kalshi {} / Polymarket {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)",
+        started_at.to_rfc3339(),
+        elapsed / 60.0,
+        kalshi_market,
+        polymarket_market,
+        initial_cash_usd,
+        snapshot.events_processed,
+        simulated_fills,
+        snapshot.realized_pnl_usd,
+        snapshot.unrealized_pnl_usd,
+        snapshot.total_fees_usd,
+        total_pnl,
+        snapshot.positions.iter().filter(|p| p.quantity.abs() > 1e-9).count(),
+        output.display(),
+        event_count,
+    ))
+}
+
 fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let mut command = {
@@ -567,6 +716,30 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             no_open,
             dev,
         }) => run_up(dataset, port, no_open, dev).await,
+        Some(Command::Shadow {
+            kalshi_market,
+            polymarket_market,
+            polymarket_yes_token,
+            polymarket_no_token,
+            duration_minutes,
+            kalshi_poll_interval_ms,
+            initial_cash_usd,
+            max_exposure_usd,
+            record_to,
+        }) => {
+            run_shadow(
+                kalshi_market,
+                polymarket_market,
+                polymarket_yes_token,
+                polymarket_no_token,
+                duration_minutes,
+                kalshi_poll_interval_ms,
+                initial_cash_usd,
+                max_exposure_usd,
+                record_to,
+            )
+            .await
+        }
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
             venue,
