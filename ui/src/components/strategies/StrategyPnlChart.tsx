@@ -8,12 +8,14 @@ export function StrategyPnlChart() {
   const globalPnl = useEngineStore((s) => s.pnlSeries);
   const strategyPnlMap = useEngineStore((s) => s.strategyPnl);
 
-  const seriesData =
-    selectedStrategyId && strategyPnlMap[selectedStrategyId]
-      ? strategyPnlMap[selectedStrategyId]
-      : globalPnl;
+  const hasStrategyPnl = Boolean(
+    selectedStrategyId && strategyPnlMap[selectedStrategyId]?.length
+  );
+  const seriesData = selectedStrategyId
+    ? strategyPnlMap[selectedStrategyId] ?? []
+    : globalPnl;
 
-  const title = selectedStrategyId
+  const title = selectedStrategyId && hasStrategyPnl
     ? `PnL – ${selectedStrategyId}`
     : 'PnL – all strategies';
 
@@ -52,7 +54,9 @@ export function StrategyPnlChart() {
       </Text>
       {seriesData.length === 0 ? (
         <Text size="xs" c="dimmed">
-          Waiting for PnL data...
+          {selectedStrategyId
+            ? 'Per-strategy PnL is not available from the current engine stream.'
+            : 'Waiting for PnL data...'}
         </Text>
       ) : (
         <ReactApexChart
