@@ -1,0 +1,505 @@
+use crate::metrics::{ProcessMetrics, ProcessMonitor};
+use crate::types::{
+    EngineConfig, EngineEvent, EngineSnapshot, LogEntry, StrategySummary, TradingMode,
+};
+use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use strathub_core::{
+    BacktestConfig, CoreError, CrossVenueArbStrategy, DrawdownKillSwitch, ExecutionSimulator,
+    FeeSchedule, Fill, MeanReversionMmStrategy, OrderBook, Outcome, PositionKey, Strategy,
+    StrategyContext, StrategyParams, Venue,
+};
+use strathub_feeds::{FeedError, FeedEvent, MarketFeed};
+use tokio::sync::broadcast;
+
+const MAX_RECENT_FILLS: usize = 200;
+const MAX_RECENT_LOGS: usize = 300;
+const EVENT_CHANNEL_CAPACITY: usize = 512;
+
+struct RegisteredStrategy {
+    strategy: Box<dyn Strategy>,
+    enabled: bool,
+}
+
+struct EngineInner {
+    config: EngineConfig,
+    running: bool,
+    events_processed: u64,
+    simulator: ExecutionSimulator,
+    kill_switch: DrawdownKillSwitch,
+    strategies: BTreeMap<String, RegisteredStrategy>,
+    latest_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
+    recent_fills: VecDeque<Fill>,
+    recent_logs: VecDeque<LogEntry>,
+    monitor: ProcessMonitor,
+}
+
+impl EngineInner {
+    fn push_log(&mut self, level: &str, message: impl Into<String>) -> LogEntry {
+        let entry = LogEntry {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            level: level.to_string(),
+            message: message.into(),
+        };
+        if self.recent_logs.len() >= MAX_RECENT_LOGS {
+            self.recent_logs.pop_front();
+        }
+        self.recent_logs.push_back(entry.clone());
+        entry
+    }
+
+    fn strategy_summary(reg: &RegisteredStrategy) -> StrategySummary {
+        StrategySummary {
+            id: reg.strategy.id().to_string(),
+            name: reg.strategy.name().to_string(),
+            enabled: reg.enabled,
+            params: reg.strategy.params().clone(),
+            param_schema: reg.strategy.param_schema(),
+        }
+    }
+}
+
+/// Cheaply cloneable handle to a headless StratHub v3 paper-trading engine instance.
+#[derive(Clone)]
+pub struct EngineHandle {
+    inner: Arc<Mutex<EngineInner>>,
+    events_tx: broadcast::Sender<EngineEvent>,
+    notifier: WebhookNotifier,
+}
+
+impl EngineHandle {
+    /// Creates a new paper-trading engine with no strategies registered yet.
+    pub fn new(config: EngineConfig) -> Result<Self, CoreError> {
+        let simulator = ExecutionSimulator::new(config.initial_cash_usd, config.max_exposure_usd)?;
+        let kill_switch =
+            DrawdownKillSwitch::new(config.initial_cash_usd, config.max_drawdown_pct)?;
+        let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Ok(Self {
+            inner: Arc::new(Mutex::new(EngineInner {
+                config,
+                running: true,
+                events_processed: 0,
+                simulator,
+                kill_switch,
+                strategies: BTreeMap::new(),
+                latest_books: BTreeMap::new(),
+                recent_fills: VecDeque::new(),
+                recent_logs: VecDeque::new(),
+                monitor: ProcessMonitor::new(),
+            })),
+            events_tx,
+            notifier: WebhookNotifier::new(),
+        })
+    }
+
+    /// Creates an engine pre-loaded with the default native arb and mean-reversion strategies.
+    pub fn with_default_strategies(config: EngineConfig) -> Result<Self, CoreError> {
+        let handle = Self::new(config)?;
+        let arb = CrossVenueArbStrategy::new(
+            "cross_venue_arb",
+            "KXFED-25DEC-T425",
+            "pm-fed-dec-2025",
+            None,
+            StrategyParams::new().with_param("min_edge_usd", 0.01),
+        )?;
+        let mm = MeanReversionMmStrategy::new(
+            "mean_reversion_mm",
+            StrategyParams::new().with_param("min_edge", 0.02),
+        )?;
+        handle.register_strategy(Box::new(arb), true);
+        handle.register_strategy(Box::new(mm), true);
+        Ok(handle)
+    }
+
+    pub(crate) fn dataset_dir(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .config
+            .dataset_dir
+            .clone()
+    }
+
+    pub(crate) fn backtest_config(&self) -> BacktestConfig {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        BacktestConfig {
+            initial_cash_usd: inner.config.initial_cash_usd,
+            max_exposure_usd: inner.config.max_exposure_usd,
+            max_drawdown_pct: inner.config.max_drawdown_pct,
+            ..BacktestConfig::default()
+        }
+    }
+
+    pub fn register_strategy(&self, mut strategy: Box<dyn Strategy>, enabled: bool) {
+        strategy.on_start();
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let id = strategy.id().to_string();
+        let reg = RegisteredStrategy { strategy, enabled };
+        let summary = EngineInner::strategy_summary(&reg);
+        inner.strategies.insert(id, reg);
+        let entry = inner.push_log("INFO", format!("registered strategy '{}'", summary.id));
+        drop(inner);
+        let _ = self
+            .events_tx
+            .send(EngineEvent::StrategyStatus { strategy: summary });
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn sample_metrics(&self) -> ProcessMetrics {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .monitor
+            .sample()
+    }
+
+    pub fn strategies(&self) -> Vec<StrategySummary> {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        inner
+            .strategies
+            .values()
+            .map(EngineInner::strategy_summary)
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> EngineSnapshot {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let metrics = inner.monitor.sample();
+        let ledger = inner.simulator.ledger();
+        let equity = ledger.equity_usd();
+        let initial = ledger.initial_cash_usd();
+        EngineSnapshot {
+            version: strathub_core::VERSION.to_string(),
+            mode: TradingMode::Paper,
+            running: inner.running,
+            kill_switch_halted: inner.kill_switch.is_halted(),
+            kill_switch_reason: inner.kill_switch.trigger_reason().map(str::to_string),
+            events_processed: inner.events_processed,
+            cash_usd: ledger.cash_usd(),
+            equity_usd: equity,
+            total_pnl_usd: equity - initial,
+            realized_pnl_usd: ledger.total_realized_pnl_usd(),
+            unrealized_pnl_usd: ledger.total_unrealized_pnl_usd(),
+            total_exposure_usd: ledger.total_exposure_usd(),
+            max_exposure_usd: ledger.max_exposure_usd(),
+            total_fees_usd: ledger.total_fees_usd(),
+            strategies: inner
+                .strategies
+                .values()
+                .map(EngineInner::strategy_summary)
+                .collect(),
+            positions: ledger.all_positions().into_iter().cloned().collect(),
+            recent_fills: inner.recent_fills.iter().cloned().collect(),
+            recent_logs: inner.recent_logs.iter().cloned().collect(),
+            metrics,
+        }
+    }
+
+    pub fn set_running(&self, running: bool) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.running = running;
+        let halted = inner.kill_switch.is_halted();
+        let reason = inner.kill_switch.trigger_reason().map(str::to_string);
+        let entry = inner.push_log(
+            "INFO",
+            if running {
+                "engine resumed (paper mode)"
+            } else {
+                "engine paused"
+            },
+        );
+        drop(inner);
+        let _ = self.events_tx.send(EngineEvent::EngineState {
+            running,
+            mode: TradingMode::Paper,
+            kill_switch_halted: halted,
+            kill_switch_reason: reason,
+        });
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+    }
+
+    pub fn toggle_strategy(&self, id: &str, enabled: bool) -> Result<StrategySummary, String> {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let reg = inner
+            .strategies
+            .get_mut(id)
+            .ok_or_else(|| format!("strategy '{id}' not found"))?;
+        reg.enabled = enabled;
+        let summary = EngineInner::strategy_summary(reg);
+        let entry = inner.push_log(
+            "INFO",
+            format!(
+                "strategy '{id}' {}",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        drop(inner);
+        let _ = self.events_tx.send(EngineEvent::StrategyStatus {
+            strategy: summary.clone(),
+        });
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+        Ok(summary)
+    }
+
+    pub fn update_strategy_params(
+        &self,
+        id: &str,
+        params: StrategyParams,
+    ) -> Result<StrategySummary, String> {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let reg = inner
+            .strategies
+            .get_mut(id)
+            .ok_or_else(|| format!("strategy '{id}' not found"))?;
+        reg.strategy
+            .update_params(params)
+            .map_err(|e| e.to_string())?;
+        let summary = EngineInner::strategy_summary(reg);
+        let entry = inner.push_log("INFO", format!("updated isolated params for '{id}'"));
+        drop(inner);
+        let _ = self.events_tx.send(EngineEvent::StrategyStatus {
+            strategy: summary.clone(),
+        });
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+        Ok(summary)
+    }
+
+    pub fn trigger_kill_switch(&self, reason: String) {
+        let (running, webhook_cfg, entry) = {
+            let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            inner.kill_switch.trigger_manual(reason.clone());
+            let entry = inner.push_log("CRITICAL", format!("kill switch engaged: {reason}"));
+            (inner.running, inner.config.webhook.clone(), entry)
+        };
+        let _ = self.events_tx.send(EngineEvent::EngineState {
+            running,
+            mode: TradingMode::Paper,
+            kill_switch_halted: true,
+            kill_switch_reason: Some(reason.clone()),
+        });
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+        self.spawn_webhook(webhook_cfg, true, "StratHub Kill Switch", reason);
+    }
+
+    pub fn reset_kill_switch(&self) {
+        let (running, entry) = {
+            let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            let eq = inner.simulator.ledger().equity_usd();
+            inner.kill_switch.reset(eq);
+            let entry = inner.push_log("INFO", "kill switch reset");
+            (inner.running, entry)
+        };
+        let _ = self.events_tx.send(EngineEvent::EngineState {
+            running,
+            mode: TradingMode::Paper,
+            kill_switch_halted: false,
+            kill_switch_reason: None,
+        });
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+    }
+
+    fn spawn_webhook(
+        &self,
+        cfg: Option<WebhookConfig>,
+        is_kill: bool,
+        title: &'static str,
+        msg: String,
+    ) {
+        if let Some(c) = cfg.filter(|c| {
+            if is_kill {
+                c.notify_on_kill_switch
+            } else {
+                c.notify_on_fill
+            }
+        }) {
+            let notifier = self.notifier.clone();
+            tokio::spawn(async move {
+                let _ = notifier.send_alert(&c.url, c.platform, title, &msg).await;
+            });
+        }
+    }
+
+    /// Processes a single normalized feed event through enabled strategies and the simulator.
+    pub fn process_feed_event(&self, event: FeedEvent) -> Result<Vec<Fill>, CoreError> {
+        let (emitted_fills, emitted_settlements, emitted_positions, kill_alert, pnl_event) = {
+            let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            if !inner.running {
+                return Ok(Vec::new());
+            }
+            inner.events_processed += 1;
+            let mut fills = Vec::new();
+            let mut settlements = Vec::new();
+            let mut positions = Vec::new();
+
+            let ts = match event {
+                FeedEvent::OrderBookSnapshot(book) => {
+                    inner.latest_books.insert(
+                        (book.venue, book.market_id.clone(), book.outcome),
+                        book.clone(),
+                    );
+                    inner.simulator.update_mark(&book);
+                    let ids: Vec<String> = inner
+                        .strategies
+                        .iter()
+                        .filter(|(_, r)| r.enabled)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let inner = &mut *inner;
+                    let mut intents = Vec::new();
+                    for id in ids {
+                        let ctx = StrategyContext {
+                            ledger: inner.simulator.ledger(),
+                            now_ms: book.timestamp_ms,
+                            kill_switch_triggered: inner.kill_switch.is_halted(),
+                            fee_kalshi: FeeSchedule::kalshi_default(),
+                            fee_polymarket: FeeSchedule::polymarket_default(),
+                        };
+                        if let Some(reg) = inner.strategies.get_mut(&id) {
+                            intents.extend(
+                                inner
+                                    .kill_switch
+                                    .filter_intents(reg.strategy.on_tick(&ctx, &book)),
+                            );
+                        }
+                    }
+                    for intent in intents {
+                        let target = inner
+                            .latest_books
+                            .get(&(intent.venue, intent.market_id.clone(), intent.outcome))
+                            .cloned()
+                            .or_else(|| {
+                                inner
+                                    .latest_books
+                                    .get(&(
+                                        intent.venue,
+                                        intent.market_id.clone(),
+                                        intent.outcome.complement(),
+                                    ))
+                                    .map(OrderBook::complement_book)
+                            });
+                        if let Some(exec_book) = target {
+                            if let Ok(Some(fill)) = inner.simulator.execute(&intent, &exec_book) {
+                                if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
+                                    reg.strategy.on_fill(&fill);
+                                }
+                                if let Some(pos) =
+                                    inner.simulator.ledger().position(&PositionKey::new(
+                                        &fill.strategy_id,
+                                        fill.venue,
+                                        &fill.market_id,
+                                        fill.outcome,
+                                    ))
+                                {
+                                    positions.push(pos.clone());
+                                }
+                                if inner.recent_fills.len() >= MAX_RECENT_FILLS {
+                                    inner.recent_fills.pop_front();
+                                }
+                                inner.recent_fills.push_back(fill.clone());
+                                fills.push(fill);
+                            }
+                        }
+                    }
+                    book.timestamp_ms
+                }
+                FeedEvent::Settlement(ev) => {
+                    for rec in inner.simulator.settle_market(&ev)? {
+                        if let Some(reg) = inner.strategies.get_mut(&rec.strategy_id) {
+                            reg.strategy.on_settle(&rec);
+                        }
+                        settlements.push(rec);
+                    }
+                    ev.timestamp_ms
+                }
+                FeedEvent::TradeTick(t) => t.timestamp_ms,
+            };
+
+            let equity = inner.simulator.ledger().equity_usd();
+            let was_halted = inner.kill_switch.is_halted();
+            let alert = if inner.kill_switch.observe_equity(equity) && !was_halted {
+                let reason = inner
+                    .kill_switch
+                    .trigger_reason()
+                    .unwrap_or("drawdown breached")
+                    .to_string();
+                inner.push_log("CRITICAL", reason.clone());
+                Some((inner.config.webhook.clone(), reason))
+            } else {
+                None
+            };
+            let ledger = inner.simulator.ledger();
+            let pnl = EngineEvent::PnlUpdate {
+                timestamp_ms: ts,
+                equity_usd: equity,
+                total_pnl_usd: equity - ledger.initial_cash_usd(),
+                realized_pnl_usd: ledger.total_realized_pnl_usd(),
+                unrealized_pnl_usd: ledger.total_unrealized_pnl_usd(),
+                exposure_usd: ledger.total_exposure_usd(),
+            };
+            (fills, settlements, positions, alert, pnl)
+        };
+
+        for pos in emitted_positions {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::PositionUpdate { position: pos });
+        }
+        for fill in &emitted_fills {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::Fill { fill: fill.clone() });
+        }
+        for record in emitted_settlements {
+            let _ = self.events_tx.send(EngineEvent::Settlement { record });
+        }
+        let _ = self.events_tx.send(pnl_event);
+        if let Some((cfg, reason)) = kill_alert {
+            self.spawn_webhook(cfg, true, "StratHub Drawdown Halt", reason);
+        }
+        Ok(emitted_fills)
+    }
+
+    /// Streams all events from `feed` through the live paper-trading engine.
+    pub async fn run_feed(
+        &self,
+        feed: &mut dyn MarketFeed,
+        step_delay: Option<Duration>,
+    ) -> Result<u64, FeedError> {
+        let mut count = 0u64;
+        while let Some(evt) = feed.next_event().await? {
+            if let Err(e) = self.process_feed_event(evt) {
+                let mut inner = self.inner.lock().expect("engine mutex poisoned");
+                let entry = inner.push_log("ERROR", format!("feed event error: {e}"));
+                drop(inner);
+                let _ = self.events_tx.send(EngineEvent::Log { entry });
+            }
+            count += 1;
+            if let Some(delay) = step_delay.filter(|d| !d.is_zero()) {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(count)
+    }
+
+    pub async fn send_test_webhook(
+        &self,
+        url: &str,
+        platform: WebhookPlatform,
+    ) -> Result<(), String> {
+        self.notifier
+            .send_alert(
+                url,
+                platform,
+                "StratHub v3 Test Alert",
+                "Webhook delivery from headless strathub-engine succeeded.",
+            )
+            .await
+    }
+}

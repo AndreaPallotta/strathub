@@ -1,0 +1,136 @@
+use crate::metrics::ProcessMetrics;
+use crate::webhooks::WebhookConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use strathub_core::{Fill, ParamGridAxis, ParamSpec, Position, SettlementRecord, StrategyParams};
+
+/// Trading mode indicator (v3 executes strictly in zero-risk paper mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TradingMode {
+    Paper,
+}
+
+/// Runtime configuration for a headless `strathub-engine` instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub initial_cash_usd: f64,
+    pub max_exposure_usd: f64,
+    pub max_drawdown_pct: f64,
+    pub dataset_dir: PathBuf,
+    pub webhook: Option<WebhookConfig>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            initial_cash_usd: 10_000.0,
+            max_exposure_usd: 5_000.0,
+            max_drawdown_pct: 0.25,
+            dataset_dir: PathBuf::from("data/samples"),
+            webhook: None,
+        }
+    }
+}
+
+/// Metadata & isolated parameters describing one registered strategy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategySummary {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub params: StrategyParams,
+    pub param_schema: Vec<ParamSpec>,
+}
+
+/// Timestamped engine diagnostic log entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub timestamp_ms: i64,
+    pub level: String,
+    pub message: String,
+}
+
+/// Full point-in-time state snapshot returned over REST and dashboard bootstrap.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub version: String,
+    pub mode: TradingMode,
+    pub running: bool,
+    pub kill_switch_halted: bool,
+    pub kill_switch_reason: Option<String>,
+    pub events_processed: u64,
+    pub cash_usd: f64,
+    pub equity_usd: f64,
+    pub total_pnl_usd: f64,
+    pub realized_pnl_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub total_exposure_usd: f64,
+    pub max_exposure_usd: f64,
+    pub total_fees_usd: f64,
+    pub strategies: Vec<StrategySummary>,
+    pub positions: Vec<Position>,
+    pub recent_fills: Vec<Fill>,
+    pub recent_logs: Vec<LogEntry>,
+    pub metrics: ProcessMetrics,
+}
+
+/// Real-time event broadcast to WebSocket subscribers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineEvent {
+    EngineState {
+        running: bool,
+        mode: TradingMode,
+        kill_switch_halted: bool,
+        kill_switch_reason: Option<String>,
+    },
+    StrategyStatus {
+        strategy: StrategySummary,
+    },
+    PositionUpdate {
+        position: Position,
+    },
+    Fill {
+        fill: Fill,
+    },
+    Settlement {
+        record: SettlementRecord,
+    },
+    PnlUpdate {
+        timestamp_ms: i64,
+        equity_usd: f64,
+        total_pnl_usd: f64,
+        realized_pnl_usd: f64,
+        unrealized_pnl_usd: f64,
+        exposure_usd: f64,
+    },
+    Metrics {
+        metrics: ProcessMetrics,
+    },
+    Log {
+        entry: LogEntry,
+    },
+}
+
+/// Request payload for on-demand real backtest execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BacktestJobRequest {
+    pub dataset: String,
+    pub strategy_id: String,
+    pub kalshi_market: Option<String>,
+    pub poly_market: Option<String>,
+    pub params: Option<BTreeMap<String, f64>>,
+}
+
+/// Request payload for on-demand parallel walk-forward optimization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OptimizeJobRequest {
+    pub dataset: String,
+    pub strategy_id: String,
+    pub kalshi_market: Option<String>,
+    pub poly_market: Option<String>,
+    pub grids: Vec<ParamGridAxis>,
+    pub train_ratio: Option<f64>,
+}
