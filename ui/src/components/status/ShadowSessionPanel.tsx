@@ -48,6 +48,12 @@ export function ShadowSessionPanel() {
           <Text fw={600}>Live shadow session</Text>
           <Badge color={statusColor} variant="light">{statusLabel}</Badge>
         </Group>
+        <Text size="xs" c="dimmed">
+          Assumptions: {session.execution_delay_ms}ms execution delay · {session.max_quote_age_ms}ms max quote age · {session.slippage_bps.toFixed(1)} bps adverse slippage
+        </Text>
+        <Text size="xs" c="dimmed">
+          Stale opportunities skipped: {session.stale_opportunities.toLocaleString()} · Estimated spread/slippage cost: ${session.estimated_slippage_cost_usd.toFixed(2)}
+        </Text>
         <Text size="sm" c="dimmed">
           Public market data is feeding the local paper simulator. No venue orders are placed.
         </Text>

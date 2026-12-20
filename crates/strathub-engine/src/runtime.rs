@@ -37,6 +37,9 @@ struct EngineInner {
     recent_logs: VecDeque<LogEntry>,
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
+    shadow_execution_delay_ms: u64,
+    shadow_max_quote_age_ms: u64,
+    shadow_slippage_bps: f64,
 }
 
 impl EngineInner {
@@ -92,6 +95,9 @@ impl EngineHandle {
                 recent_logs: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
+                shadow_execution_delay_ms: 250,
+                shadow_max_quote_age_ms: 5_000,
+                shadow_slippage_bps: 50.0,
             })),
             events_tx,
             notifier: WebhookNotifier::new(),
@@ -215,6 +221,18 @@ impl EngineHandle {
         }
     }
 
+    pub fn configure_shadow_execution(
+        &self,
+        delay_ms: u64,
+        max_quote_age_ms: u64,
+        slippage_bps: f64,
+    ) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.shadow_execution_delay_ms = delay_ms;
+        inner.shadow_max_quote_age_ms = max_quote_age_ms;
+        inner.shadow_slippage_bps = slippage_bps;
+    }
+
     pub fn start_shadow_session(&self, duration_ms: u64) {
         let session = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
@@ -223,6 +241,11 @@ impl EngineHandle {
                 duration_ms,
                 status: "running".to_string(),
                 feed_events: 0,
+                execution_delay_ms: inner.shadow_execution_delay_ms,
+                max_quote_age_ms: inner.shadow_max_quote_age_ms,
+                slippage_bps: inner.shadow_slippage_bps,
+                stale_opportunities: 0,
+                estimated_slippage_cost_usd: 0.0,
                 completed_at_ms: None,
                 final_total_pnl_usd: None,
                 final_realized_pnl_usd: None,
@@ -449,7 +472,62 @@ impl EngineHandle {
                                     .map(OrderBook::complement_book)
                             });
                         if let Some(exec_book) = target {
-                            if let Ok(Some(fill)) = inner.simulator.execute(&intent, &exec_book) {
+                            let is_shadow = inner
+                                .shadow_session
+                                .as_ref()
+                                .is_some_and(|s| s.status == "running");
+                            let quote_age_ms = chrono::Utc::now()
+                                .timestamp_millis()
+                                .saturating_sub(exec_book.timestamp_ms)
+                                .max(0) as u64;
+                            let effective_age =
+                                quote_age_ms.saturating_add(inner.shadow_execution_delay_ms);
+                            if is_shadow && effective_age > inner.shadow_max_quote_age_ms {
+                                if let Some(session) = inner.shadow_session.as_mut() {
+                                    session.stale_opportunities =
+                                        session.stale_opportunities.saturating_add(1);
+                                }
+                                continue;
+                            }
+                            let mut assumed_intent = intent.clone();
+                            if is_shadow {
+                                if let Some(limit) = assumed_intent.limit_price {
+                                    let slip = inner.shadow_slippage_bps / 10_000.0;
+                                    let adjusted = match assumed_intent.side {
+                                        strathub_core::OrderSide::Buy => {
+                                            limit.value() * (1.0 + slip)
+                                        }
+                                        strathub_core::OrderSide::Sell => {
+                                            limit.value() * (1.0 - slip)
+                                        }
+                                    }
+                                    .clamp(0.0, 1.0);
+                                    assumed_intent.limit_price =
+                                        strathub_core::Price::new(adjusted).ok();
+                                }
+                            }
+                            if let Ok(Some(fill)) =
+                                inner.simulator.execute(&assumed_intent, &exec_book)
+                            {
+                                if is_shadow {
+                                    if let Some(session) = inner.shadow_session.as_mut() {
+                                        let reference = exec_book
+                                            .mid_price()
+                                            .or(intent.limit_price)
+                                            .unwrap_or(fill.vwap_price);
+                                        let adverse = match fill.side {
+                                            strathub_core::OrderSide::Buy => {
+                                                fill.vwap_price.value() - reference.value()
+                                            }
+                                            strathub_core::OrderSide::Sell => {
+                                                reference.value() - fill.vwap_price.value()
+                                            }
+                                        }
+                                        .max(0.0);
+                                        session.estimated_slippage_cost_usd +=
+                                            adverse * fill.filled_quantity;
+                                    }
+                                }
                                 if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
                                     reg.strategy.on_fill(&fill);
                                 }
@@ -524,6 +602,15 @@ impl EngineHandle {
             let _ = self.events_tx.send(EngineEvent::Settlement { record });
         }
         let _ = self.events_tx.send(pnl_event);
+        if let Some(session) = self
+            .inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .shadow_session
+            .clone()
+        {
+            let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
+        }
         if let Some((cfg, reason)) = kill_alert {
             self.spawn_webhook(cfg, true, "StratHub Drawdown Halt", reason);
         }
