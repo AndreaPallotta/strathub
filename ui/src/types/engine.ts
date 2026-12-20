@@ -151,6 +151,11 @@ export interface ShadowSessionStatus {
   duration_ms: number;
   status: 'running' | 'completed' | 'interrupted' | 'feed_ended' | 'feed_error' | string;
   feed_events: number;
+  execution_delay_ms: number;
+  max_quote_age_ms: number;
+  slippage_bps: number;
+  stale_opportunities: number;
+  estimated_slippage_cost_usd: number;
   completed_at_ms: number | null;
   final_total_pnl_usd: number | null;
   final_realized_pnl_usd: number | null;

@@ -83,6 +83,12 @@ enum Command {
         port: u16,
         #[arg(long)]
         no_open: bool,
+        #[arg(long, default_value_t = 250)]
+        execution_delay_ms: u64,
+        #[arg(long, default_value_t = 5_000)]
+        max_quote_age_ms: u64,
+        #[arg(long, default_value_t = 50.0)]
+        slippage_bps: f64,
     },
     /// Check the local Rust, Python and Node development tools.
     Doctor,
@@ -388,12 +394,18 @@ async fn run_shadow(
     record_to: Option<PathBuf>,
     port: u16,
     no_open: bool,
+    execution_delay_ms: u64,
+    max_quote_age_ms: u64,
+    slippage_bps: f64,
 ) -> Result<String, String> {
     if duration_minutes == 0 {
         return Err("--duration-minutes must be greater than zero".into());
     }
     if polymarket_yes_token == polymarket_no_token {
         return Err("Polymarket YES and NO token IDs must be different".into());
+    }
+    if !slippage_bps.is_finite() || slippage_bps < 0.0 || slippage_bps > 10_000.0 {
+        return Err("--slippage-bps must be between 0 and 10000".into());
     }
 
     let started_at = chrono::Utc::now();
@@ -437,6 +449,7 @@ async fn run_shadow(
         .await
         .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
     let mut feed = PairedMarketFeed::new(kalshi, polymarket);
+    engine.configure_shadow_execution(execution_delay_ms, max_quote_age_ms, slippage_bps);
     let mut writer = DatasetWriter::create(&output).map_err(|e| e.to_string())?;
 
     if ui_build_is_stale() {
@@ -507,7 +520,7 @@ async fn run_shadow(
     let total_pnl = snapshot.total_pnl_usd;
     let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
     let report = format!(
-        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: Kalshi {} / Polymarket {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)\nDashboard at {url}; press Ctrl-C to stop the dashboard.",
+        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: Kalshi {} / Polymarket {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)\nDashboard at {url}; press Ctrl-C to stop the dashboard.",
         started_at.to_rfc3339(),
         elapsed / 60.0,
         kalshi_market,
@@ -519,6 +532,11 @@ async fn run_shadow(
         snapshot.unrealized_pnl_usd,
         snapshot.total_fees_usd,
         total_pnl,
+        execution_delay_ms,
+        max_quote_age_ms,
+        slippage_bps,
+        snapshot.shadow_session.as_ref().map_or(0, |s| s.stale_opportunities),
+        snapshot.shadow_session.as_ref().map_or(0.0, |s| s.estimated_slippage_cost_usd),
         snapshot.positions.iter().filter(|p| p.quantity.abs() > 1e-9).count(),
         output.display(),
         event_count,
@@ -760,6 +778,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             record_to,
             port,
             no_open,
+            execution_delay_ms,
+            max_quote_age_ms,
+            slippage_bps,
         }) => {
             run_shadow(
                 kalshi_market,
@@ -773,6 +794,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 record_to,
                 port,
                 no_open,
+                execution_delay_ms,
+                max_quote_age_ms,
+                slippage_bps,
             )
             .await
         }
