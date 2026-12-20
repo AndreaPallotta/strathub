@@ -302,6 +302,52 @@ fn ui_build_is_stale() -> bool {
     newest_ui_source(std::path::Path::new("ui")).is_none_or(|source| source > built)
 }
 
+fn paired_markets_in_dataset(path: &std::path::Path) -> Result<Option<(String, String)>, String> {
+    let events = load_recorded_events(path).map_err(|e| e.to_string())?;
+    let mut kalshi_market = None;
+    let mut polymarket_market = None;
+    for recorded in events {
+        let FeedEvent::OrderBookSnapshot(book) = recorded.event else {
+            continue;
+        };
+        match book.venue {
+            strathub_core::Venue::Kalshi => {
+                kalshi_market.get_or_insert(book.market_id);
+            }
+            strathub_core::Venue::Polymarket => {
+                polymarket_market.get_or_insert(book.market_id);
+            }
+        }
+        if kalshi_market.is_some() && polymarket_market.is_some() {
+            break;
+        }
+    }
+    Ok(kalshi_market.zip(polymarket_market))
+}
+
+fn engine_for_dataset(
+    config: strathub_engine::EngineConfig,
+    dataset: Option<&std::path::Path>,
+) -> Result<strathub_engine::EngineHandle, String> {
+    let markets = dataset
+        .map(paired_markets_in_dataset)
+        .transpose()?
+        .flatten();
+    if let Some((kalshi_market, polymarket_market)) = markets {
+        println!(
+            "cross_venue_arb configured for {kalshi_market} / {polymarket_market} from replay dataset"
+        );
+        strathub_engine::EngineHandle::with_default_strategies_for_markets(
+            config,
+            kalshi_market,
+            polymarket_market,
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        strathub_engine::EngineHandle::with_default_strategies(config).map_err(|e| e.to_string())
+    }
+}
+
 fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let mut command = {
@@ -340,8 +386,7 @@ async fn run_server(
         webhook: None,
         ..strathub_engine::EngineConfig::default()
     };
-    let engine =
-        strathub_engine::EngineHandle::with_default_strategies(cfg).map_err(|e| e.to_string())?;
+    let engine = engine_for_dataset(cfg, dataset.as_deref())?;
     if let Some(path) = dataset {
         let mut feed = strathub_feeds::ReplayFeed::from_path(&path).map_err(|e| e.to_string())?;
         let bg = engine.clone();
@@ -748,8 +793,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 dataset_dir,
                 webhook: None,
             };
-            let engine = strathub_engine::EngineHandle::with_default_strategies(cfg)
-                .map_err(|e| e.to_string())?;
+            let engine = engine_for_dataset(cfg, dataset.as_deref())?;
             if let Some(path) = dataset {
                 let mut feed =
                     strathub_feeds::ReplayFeed::from_path(&path).map_err(|e| e.to_string())?;
@@ -912,6 +956,16 @@ mod tests {
             "live.ndjson.gz",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn discovers_paired_markets_from_recent_replay_dataset() {
+        let dataset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/samples/fed_decision_dec_2026.ndjson.gz");
+        assert_eq!(
+            paired_markets_in_dataset(&dataset).unwrap(),
+            Some(("KXFEDDECISION-26DEC-H25".to_string(), "3215008".to_string()))
+        );
     }
 
     #[tokio::test]

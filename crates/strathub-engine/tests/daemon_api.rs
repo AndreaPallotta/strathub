@@ -77,6 +77,27 @@ fn samples_dir() -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn replay_uses_paired_market_ids_and_generates_paper_fills() {
+    let dataset = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/samples/fed_decision_dec_2026.ndjson.gz");
+    let engine = EngineHandle::with_default_strategies_for_markets(
+        EngineConfig::default(),
+        "KXFEDDECISION-26DEC-H25",
+        "3215008",
+    )
+    .unwrap();
+    let mut feed = ReplayFeed::from_path(dataset).unwrap();
+    let events = engine
+        .run_feed(&mut feed, Some(Duration::ZERO))
+        .await
+        .unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(events, 4_673);
+    assert!(!snapshot.recent_fills.is_empty());
+    assert_ne!(snapshot.total_pnl_usd, 0.0);
+}
+
+#[tokio::test]
 async fn daemon_rest_api_and_ws_stream_contract_tests() {
     // Spawn loopback webhook receiver.
     let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
