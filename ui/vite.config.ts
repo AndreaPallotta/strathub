@@ -5,6 +5,9 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   plugins: [react()],
   server: {
-    origin: "http://localhost:8756"
+    proxy: {
+      '/api': { target: process.env.VITE_ENGINE_PROXY_TARGET ?? 'http://127.0.0.1:8765', changeOrigin: true },
+      '/ws': { target: process.env.VITE_ENGINE_PROXY_TARGET ?? 'http://127.0.0.1:8765', ws: true },
+    },
   }
 })

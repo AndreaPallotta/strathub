@@ -26,7 +26,14 @@ async fn static_dashboard_serves_assets_and_spa_fallback_alongside_api() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
     assert_eq!(
-        client.get(&base).send().await.unwrap().text().await.unwrap(),
+        client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
         "<html>dashboard</html>"
     );
     assert_eq!(
