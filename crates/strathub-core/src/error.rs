@@ -54,4 +54,11 @@ pub enum CoreError {
 
     #[error("market {market_id} on {venue:?} is already settled")]
     MarketAlreadySettled { venue: Venue, market_id: String },
+
+    #[error("invalid strategy parameter '{name}' ({value}): {reason}")]
+    InvalidParam {
+        name: String,
+        value: f64,
+        reason: String,
+    },
 }
