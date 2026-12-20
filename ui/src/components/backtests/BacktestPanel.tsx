@@ -32,7 +32,7 @@ export function BacktestPanel() {
   const upsertBacktest = useEngineStore((s) => s.upsertBacktest);
   const addLog = useEngineStore((s) => s.addLog);
 
-  const availableDatasets = datasets.length > 0 ? datasets : ['fed_rate_2025_sample.ndjson'];
+  const availableDatasets = datasets.length > 0 ? datasets : ['fed_decision_dec_2026.ndjson.gz'];
 
   const [strategyId, setStrategyId] = useState<string | null>(null);
   const [dataset, setDataset] = useState<string | null>(availableDatasets[0]);

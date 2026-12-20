@@ -441,6 +441,25 @@ impl PolymarketClient {
         token_id: &str,
         interval: &str,
     ) -> Result<Vec<CandlePoint>, FeedError> {
+        let end = chrono::Utc::now().timestamp();
+        self.fetch_price_history_range(
+            market_id,
+            token_id,
+            interval,
+            end.saturating_sub(7 * 86_400),
+            end,
+        )
+        .await
+    }
+
+    pub async fn fetch_price_history_range(
+        &self,
+        market_id: &str,
+        token_id: &str,
+        interval: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<CandlePoint>, FeedError> {
         let bucket_seconds = match interval {
             "1m" => 60,
             "5m" => 300,
@@ -454,40 +473,47 @@ impl PolymarketClient {
                 )))
             }
         };
-        let mut cursor: Option<String> = None;
-        let mut offset: Option<u64> = None;
         let mut all = Vec::new();
-        loop {
-            let end = chrono::Utc::now().timestamp();
-            let start = end.saturating_sub(7 * 86_400);
-            let mut url = format!("{}/v2/prices-history?token_id={token_id}&bucket_seconds={bucket_seconds}&start={start}&end={end}", self.data_api_url);
-            if let Some(c) = cursor.as_deref() {
-                url.push_str("&cursor=");
-                url.push_str(
-                    &c.replace('+', "%2B")
-                        .replace('/', "%2F")
-                        .replace('=', "%3D"),
-                );
+        let mut window_start = start;
+        while window_start <= end {
+            // Data API v2 accepts at most fifteen days per request.
+            let window_end = window_start.saturating_add(14 * 86_400).min(end);
+            let mut cursor: Option<String> = None;
+            let mut offset: Option<u64> = None;
+            loop {
+                let mut url = format!("{}/v2/prices-history?token_id={token_id}&bucket_seconds={bucket_seconds}&start={window_start}&end={window_end}", self.data_api_url);
+                if let Some(c) = cursor.as_deref() {
+                    url.push_str("&cursor=");
+                    url.push_str(
+                        &c.replace('+', "%2B")
+                            .replace('/', "%2F")
+                            .replace('=', "%3D"),
+                    );
+                }
+                if let Some(o) = offset {
+                    url.push_str(&format!("&offset={o}"));
+                }
+                let body =
+                    get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+                let (mut page, next, has_more) = parse_history_page(&body, market_id)?;
+                all.append(&mut page);
+                if !has_more {
+                    break;
+                }
+                if let Some(next) = next.filter(|s| !s.is_empty()) {
+                    cursor = Some(next);
+                } else if let Some(next) = parse_history_offset(&body) {
+                    offset = Some(next);
+                } else {
+                    return Err(FeedError::SchemaDrift(
+                        "Polymarket pagination says has_more without next_cursor/offset".into(),
+                    ));
+                }
             }
-            if let Some(o) = offset {
-                url.push_str(&format!("&offset={o}"));
-            }
-            let body =
-                get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
-            let (mut page, next, has_more) = parse_history_page(&body, market_id)?;
-            all.append(&mut page);
-            if !has_more {
+            if window_end == end {
                 break;
             }
-            if let Some(next) = next.filter(|s| !s.is_empty()) {
-                cursor = Some(next);
-            } else if let Some(next) = parse_history_offset(&body) {
-                offset = Some(next);
-            } else {
-                return Err(FeedError::SchemaDrift(
-                    "Polymarket pagination says has_more without next_cursor/offset".into(),
-                ));
-            }
+            window_start = window_end.saturating_add(1);
         }
         Ok(all)
     }

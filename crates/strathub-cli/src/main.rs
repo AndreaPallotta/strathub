@@ -8,10 +8,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 use strathub_core::Outcome;
 use strathub_feeds::{
-    fetch_kalshi_history, fetch_polymarket_history, load_recorded_events, record_feed, FeedEvent,
-    KalshiClient, KalshiPollingFeed, PolymarketClient, PolymarketWsFeed, RetryPolicy,
-    KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL, POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL,
-    POLYMARKET_WS_URL,
+    fetch_kalshi_history, fetch_paired_history, fetch_polymarket_history_range,
+    load_recorded_events, record_feed, FeedEvent, KalshiClient, KalshiPollingFeed,
+    PolymarketClient, PolymarketWsFeed, RetryPolicy, KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL,
+    POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 
 #[derive(Debug, Parser)]
@@ -68,6 +68,35 @@ enum Command {
         settled: Option<CliOutcome>,
         #[arg(long)]
         base_url: Option<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Fetch and merge matching Kalshi and Polymarket histories, then append both settlements
+    FetchPair {
+        #[arg(long)]
+        kalshi_series: String,
+        #[arg(long)]
+        kalshi_market: String,
+        #[arg(long)]
+        polymarket_market: String,
+        #[arg(long)]
+        polymarket_token_id: String,
+        #[arg(long, value_enum)]
+        kalshi_settled: CliOutcome,
+        #[arg(long, value_enum)]
+        polymarket_settled: CliOutcome,
+        #[arg(long, default_value_t = 0)]
+        start_ts: i64,
+        #[arg(long, default_value_t = 0)]
+        end_ts: i64,
+        #[arg(long, default_value_t = 60)]
+        period_mins: u32,
+        #[arg(long, default_value = "1h")]
+        interval: String,
+        #[arg(long)]
+        kalshi_base_url: Option<String>,
+        #[arg(long)]
+        polymarket_data_url: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -255,12 +284,85 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                         .with_data_api_url(POLYMARKET_DATA_API_URL);
                     let tok = token_id
                         .ok_or_else(|| "--token-id is required for polymarket fetch".to_string())?;
-                    fetch_polymarket_history(&client, &market, &tok, &interval, outcome, &output)
-                        .await
-                        .map_err(|e| e.to_string())?
+                    let end = if end_ts > 0 {
+                        end_ts
+                    } else {
+                        chrono::Utc::now().timestamp()
+                    };
+                    let start = if start_ts > 0 {
+                        start_ts
+                    } else {
+                        end.saturating_sub(7 * 86_400)
+                    };
+                    fetch_polymarket_history_range(
+                        &client, &market, &tok, &interval, start, end, outcome, &output,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
                 }
             };
             Ok(format!("wrote {count} event(s) to {}", output.display()))
+        }
+        Some(Command::FetchPair {
+            kalshi_series,
+            kalshi_market,
+            polymarket_market,
+            polymarket_token_id,
+            kalshi_settled,
+            polymarket_settled,
+            start_ts,
+            end_ts,
+            period_mins,
+            interval,
+            kalshi_base_url,
+            polymarket_data_url,
+            output,
+        }) => {
+            let end = if end_ts > 0 {
+                end_ts
+            } else {
+                chrono::Utc::now().timestamp()
+            };
+            let start = if start_ts > 0 {
+                start_ts
+            } else {
+                end.saturating_sub(7 * 86_400)
+            };
+            let kalshi = KalshiClient::with_base_url(
+                kalshi_base_url.unwrap_or_else(|| KALSHI_DEFAULT_BASE_URL.to_string()),
+                RetryPolicy::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let poly = PolymarketClient::with_urls(
+                POLYMARKET_GAMMA_URL,
+                POLYMARKET_CLOB_URL,
+                RetryPolicy::default(),
+            )
+            .map_err(|e| e.to_string())?
+            .with_data_api_url(
+                polymarket_data_url.unwrap_or_else(|| POLYMARKET_DATA_API_URL.to_string()),
+            );
+            let count = fetch_paired_history(
+                &kalshi,
+                &poly,
+                &kalshi_series,
+                &kalshi_market,
+                &polymarket_market,
+                &polymarket_token_id,
+                start,
+                end,
+                period_mins,
+                &interval,
+                kalshi_settled.into(),
+                polymarket_settled.into(),
+                &output,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "wrote {count} paired event(s) to {}",
+                output.display()
+            ))
         }
         Some(Command::Record {
             venue,
@@ -463,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn inspect_dataset_reads_checked_in_sample() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/samples/fed_rate_2025_sample.ndjson");
+            .join("../../data/samples/fed_rate_2025_synthetic.ndjson");
         let out = run_cli(Cli {
             command: Some(Command::InspectDataset { path: sample }),
         })
@@ -558,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn backtest_and_optimize_run_on_checked_in_sample() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/samples/fed_rate_2025_sample.ndjson");
+            .join("../../data/samples/fed_rate_2025_synthetic.ndjson");
         let artifact =
             std::env::temp_dir().join(format!("strathub_cli_bt_{}.json.gz", std::process::id()));
 
@@ -606,7 +708,7 @@ mod tests {
             "--port",
             "9000",
             "--dataset",
-            "data/samples/fed_rate_2025_sample.ndjson",
+            "data/samples/fed_rate_2025_synthetic.ndjson",
         ])
         .unwrap();
         assert!(matches!(
