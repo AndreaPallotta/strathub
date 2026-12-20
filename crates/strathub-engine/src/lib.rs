@@ -1,8 +1,12 @@
 //! Headless live paper-trading engine daemon for StratHub v3.
 
+pub mod metrics;
 pub mod python_worker;
+pub mod webhooks;
 
+pub use metrics::{ProcessMetrics, ProcessMonitor};
 pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
+pub use webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 
 use strathub_core::CrateInfo;
 

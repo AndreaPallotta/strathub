@@ -7,11 +7,21 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+axum = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strathub-core = { path = "../strathub-core" }
 strathub-feeds = { path = "../strathub-feeds" }
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+
+[dev-dependencies]
+tokio-tungstenite = { workspace = true }
 
 [lints]
 workspace = true
