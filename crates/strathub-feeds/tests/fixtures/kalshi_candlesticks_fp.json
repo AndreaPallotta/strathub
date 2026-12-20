@@ -1,0 +1,20 @@
+{
+  "candlesticks": [
+    {
+      "end_period_ts": 1766188800,
+      "open_interest_fp": "124.00",
+      "price": { "previous_dollars": "0.0300" },
+      "volume_fp": "0.00",
+      "yes_ask": { "close_dollars": "0.0200", "high_dollars": "0.0200", "low_dollars": "0.0200", "open_dollars": "0.0200" },
+      "yes_bid": { "close_dollars": "0.0000", "high_dollars": "0.0000", "low_dollars": "0.0000", "open_dollars": "0.0000" }
+    },
+    {
+      "end_period_ts": 1766192400,
+      "open_interest_fp": "124.00",
+      "price": { "previous_dollars": "0.0300" },
+      "volume_fp": "0.00",
+      "yes_ask": { "close_dollars": "0.0200", "high_dollars": "0.0200", "low_dollars": "0.0200", "open_dollars": "0.0200" },
+      "yes_bid": { "close_dollars": "0.0000", "high_dollars": "0.0000", "low_dollars": "0.0000", "open_dollars": "0.0000" }
+    }
+  ]
+}

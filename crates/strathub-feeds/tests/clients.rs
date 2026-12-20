@@ -153,11 +153,11 @@ async fn polymarket_rest_and_ws_feed_roundtrip_against_loopback() {
                 "",
                 include_str!("fixtures/polymarket_clob_book.json"),
             )
-        } else if path.starts_with("/prices-history") {
+        } else if path.starts_with("/v2/prices-history") {
             (
                 "200 OK",
                 "",
-                include_str!("fixtures/polymarket_prices_history.json"),
+                include_str!("fixtures/polymarket_prices_history_v2.json"),
             )
         } else {
             ("404 Not Found", "", "")
@@ -169,7 +169,9 @@ async fn polymarket_rest_and_ws_feed_roundtrip_against_loopback() {
         base_delay_ms: 1,
         max_delay_ms: 5,
     };
-    let client = PolymarketClient::with_urls(&base, &base, fast_retry).unwrap();
+    let client = PolymarketClient::with_urls(&base, &base, fast_retry)
+        .unwrap()
+        .with_data_api_url(&base);
     assert_eq!(
         client
             .list_gamma_markets(Some(true), 5)

@@ -222,7 +222,9 @@ async fn fetch_history_helpers_write_replayable_gzip_with_settlement() {
     let _ = fs::remove_file(&k_out);
 
     let p_out = temp_path("poly_hist.ndjson.gz");
-    let p_client = PolymarketClient::with_urls(&base, &base, retry).unwrap();
+    let p_client = PolymarketClient::with_urls(&base, &base, retry)
+        .unwrap()
+        .with_data_api_url(&base);
     let p_count = fetch_polymarket_history(
         &p_client,
         "512345",
