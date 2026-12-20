@@ -1,0 +1,18 @@
+{
+  "candlesticks": [
+    {
+      "end_period_ts": 1765807200,
+      "yes_bid": { "close": 43 },
+      "yes_ask": { "close": 46 },
+      "price": { "close": 45 },
+      "volume": 320
+    },
+    {
+      "end_period_ts": 1765810800,
+      "yes_bid": { "close": 45 },
+      "yes_ask": { "close": 47 },
+      "price": { "close": 46 },
+      "volume": 410
+    }
+  ]
+}

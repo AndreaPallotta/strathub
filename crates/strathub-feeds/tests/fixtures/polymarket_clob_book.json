@@ -1,0 +1,14 @@
+{
+  "market": "0xabc123",
+  "asset_id": "100001",
+  "timestamp": "1765808525",
+  "bids": [
+    { "price": "0.43", "size": "120" },
+    { "price": "0.45", "size": "75.5" },
+    { "price": "0.41", "size": "0" }
+  ],
+  "asks": [
+    { "price": "0.51", "size": "90" },
+    { "price": "0.48", "size": "50" }
+  ]
+}
