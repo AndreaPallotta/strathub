@@ -128,6 +128,25 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         top: usize,
     },
+    /// Start the headless strathub-engine HTTP/WS paper-trading daemon
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        #[arg(long, default_value = "data/samples")]
+        dataset_dir: PathBuf,
+        #[arg(long, default_value_t = 250)]
+        replay_delay_ms: u64,
+        #[arg(long, default_value_t = 10_000.0)]
+        initial_cash: f64,
+        #[arg(long, default_value_t = 5_000.0)]
+        max_exposure: f64,
+        #[arg(long, default_value_t = 0.25)]
+        max_drawdown: f64,
+    },
 }
 
 fn format_version() -> String {
@@ -317,6 +336,44 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             train_ratio,
             top,
         ),
+        Some(Command::Serve {
+            host,
+            port,
+            dataset,
+            dataset_dir,
+            replay_delay_ms,
+            initial_cash,
+            max_exposure,
+            max_drawdown,
+        }) => {
+            let cfg = strathub_engine::EngineConfig {
+                initial_cash_usd: initial_cash,
+                max_exposure_usd: max_exposure,
+                max_drawdown_pct: max_drawdown,
+                dataset_dir,
+                webhook: None,
+            };
+            let engine = strathub_engine::EngineHandle::with_default_strategies(cfg)
+                .map_err(|e| e.to_string())?;
+            if let Some(ds_path) = dataset {
+                let mut feed =
+                    strathub_feeds::ReplayFeed::from_path(&ds_path).map_err(|e| e.to_string())?;
+                let eng_bg = engine.clone();
+                let delay = Duration::from_millis(replay_delay_ms);
+                tokio::spawn(async move {
+                    let _ = eng_bg.run_feed(&mut feed, Some(delay)).await;
+                });
+            }
+            let addr = format!("{host}:{port}");
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .map_err(|e| format!("failed to bind {addr}: {e}"))?;
+            println!("strathub-engine (paper mode) listening on http://{addr} (ws://{addr}/ws)");
+            strathub_engine::serve_on_listener(listener, engine)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok("engine stopped".to_string())
+        }
     }
 }
 
@@ -540,5 +597,19 @@ mod tests {
         .unwrap();
         assert!(opt.contains("6 candidate(s)"));
         assert!(opt.contains("#1 score="));
+
+        let serve_cli = Cli::try_parse_from([
+            "strathub",
+            "serve",
+            "--port",
+            "9000",
+            "--dataset",
+            "data/samples/fed_rate_2025_sample.ndjson",
+        ])
+        .unwrap();
+        assert!(matches!(
+            serve_cli.command,
+            Some(Command::Serve { port: 9000, .. })
+        ));
     }
 }
