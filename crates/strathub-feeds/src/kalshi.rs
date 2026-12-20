@@ -4,6 +4,7 @@ use crate::types::{CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick
 use async_trait::async_trait;
 use chrono::DateTime;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::time::Duration;
 use strathub_core::{OrderBook, OrderSide, Outcome, Price, PriceLevel, Venue};
@@ -19,6 +20,25 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
 
 fn cents_to_price(cents: f64) -> Result<Price, FeedError> {
     Ok(Price::new((cents / 100.0).clamp(0.0, 1.0))?)
+}
+
+fn number(value: &Value, name: &str) -> Result<f64, FeedError> {
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| FeedError::InvalidPayload(format!("invalid {name}"))),
+        Value::String(s) => s
+            .parse()
+            .map_err(|_| FeedError::InvalidPayload(format!("invalid {name}: {s}"))),
+        _ => Err(FeedError::InvalidPayload(format!(
+            "missing or invalid {name}"
+        ))),
+    }
+}
+
+fn cents_or_dollars(value: &Value, dollars: bool, name: &str) -> Result<Price, FeedError> {
+    let n = number(value, name)?;
+    Price::new(if dollars { n } else { n / 100.0 }).map_err(Into::into)
 }
 
 #[derive(Deserialize)]
@@ -70,7 +90,10 @@ pub fn parse_markets_response(json: &str) -> Result<Vec<MarketMetadata>, FeedErr
 
 #[derive(Deserialize)]
 struct KalshiOrderbookResponse {
-    orderbook: KalshiOrderbookRaw,
+    #[serde(default)]
+    orderbook: Option<KalshiOrderbookRaw>,
+    #[serde(default)]
+    orderbook_fp: Option<KalshiOrderbookFpRaw>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +102,14 @@ struct KalshiOrderbookRaw {
     yes: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     no: Option<Vec<[f64; 2]>>,
+}
+
+#[derive(Deserialize)]
+struct KalshiOrderbookFpRaw {
+    #[serde(default)]
+    yes_dollars: Vec<[Value; 2]>,
+    #[serde(default)]
+    no_dollars: Vec<[Value; 2]>,
 }
 
 /// Parses a Kalshi `/markets/{ticker}/orderbook` payload into a normalized YES [`OrderBook`].
@@ -93,14 +124,46 @@ pub fn parse_orderbook_response(
     let parsed: KalshiOrderbookResponse =
         serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
     let mut bids = Vec::new();
-    for [price_cents, qty] in parsed.orderbook.yes.unwrap_or_default() {
-        if qty.is_finite() && qty > 0.0 {
+    if let Some(book) = parsed.orderbook_fp {
+        for [price, qty] in book.yes_dollars {
+            let size = number(&qty, "yes_dollars quantity")?;
+            if size > 0.0 {
+                bids.push(PriceLevel::new(
+                    cents_or_dollars(&price, true, "yes_dollars price")?,
+                    size,
+                )?);
+            }
+        }
+        let mut asks = Vec::new();
+        for [price, qty] in book.no_dollars {
+            let size = number(&qty, "no_dollars quantity")?;
+            if size > 0.0 {
+                asks.push(PriceLevel::new(
+                    Price::new(1.0 - number(&price, "no_dollars price")?)?,
+                    size,
+                )?);
+            }
+        }
+        return Ok(OrderBook::new(
+            Venue::Kalshi,
+            ticker,
+            Outcome::Yes,
+            timestamp_ms,
+            bids,
+            asks,
+        )?);
+    }
+    let old = parsed.orderbook.ok_or_else(|| {
+        FeedError::SchemaDrift("Kalshi response has neither orderbook_fp nor orderbook".into())
+    })?;
+    for [price_cents, qty] in old.yes.unwrap_or_default() {
+        if qty > 0.0 {
             bids.push(PriceLevel::new(cents_to_price(price_cents)?, qty)?);
         }
     }
     let mut asks = Vec::new();
-    for [price_cents, qty] in parsed.orderbook.no.unwrap_or_default() {
-        if qty.is_finite() && qty > 0.0 {
+    for [price_cents, qty] in old.no.unwrap_or_default() {
+        if qty > 0.0 {
             asks.push(PriceLevel::new(cents_to_price(100.0 - price_cents)?, qty)?);
         }
     }
@@ -116,15 +179,20 @@ pub fn parse_orderbook_response(
 
 #[derive(Deserialize)]
 struct KalshiTradesResponse {
-    #[serde(default)]
-    trades: Vec<KalshiTradeRaw>,
+    trades: Option<Vec<KalshiTradeRaw>>,
 }
 
 #[derive(Deserialize)]
 struct KalshiTradeRaw {
     ticker: String,
-    yes_price: f64,
-    count: f64,
+    #[serde(default)]
+    yes_price: Option<f64>,
+    #[serde(default)]
+    yes_price_dollars: Option<Value>,
+    #[serde(default)]
+    count: Option<f64>,
+    #[serde(default)]
+    count_fp: Option<Value>,
     #[serde(default)]
     taker_side: Option<String>,
     #[serde(default)]
@@ -135,8 +203,11 @@ struct KalshiTradeRaw {
 pub fn parse_trades_response(json: &str) -> Result<Vec<TradeTick>, FeedError> {
     let parsed: KalshiTradesResponse =
         serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
-    let mut out = Vec::with_capacity(parsed.trades.len());
-    for t in parsed.trades {
+    let trades = parsed.trades.ok_or_else(|| {
+        FeedError::SchemaDrift("Kalshi trade response missing trades array".into())
+    })?;
+    let mut out = Vec::with_capacity(trades.len());
+    for t in trades {
         let taker_side = match t
             .taker_side
             .as_deref()
@@ -151,8 +222,20 @@ pub fn parse_trades_response(json: &str) -> Result<Vec<TradeTick>, FeedError> {
             venue: Venue::Kalshi,
             market_id: t.ticker,
             outcome: Outcome::Yes,
-            price: cents_to_price(t.yes_price)?,
-            size: t.count,
+            price: match t.yes_price_dollars {
+                Some(v) => cents_or_dollars(&v, true, "yes_price_dollars")?,
+                None => cents_to_price(t.yes_price.ok_or_else(|| {
+                    FeedError::SchemaDrift(
+                        "Kalshi trade missing yes_price_dollars/yes_price".into(),
+                    )
+                })?)?,
+            },
+            size: match t.count_fp {
+                Some(v) => number(&v, "count_fp")?,
+                None => t.count.ok_or_else(|| {
+                    FeedError::SchemaDrift("Kalshi trade missing count_fp/count".into())
+                })?,
+            },
             taker_side,
             timestamp_ms: t
                 .created_time
@@ -166,8 +249,7 @@ pub fn parse_trades_response(json: &str) -> Result<Vec<TradeTick>, FeedError> {
 
 #[derive(Deserialize)]
 struct KalshiCandlesticksResponse {
-    #[serde(default)]
-    candlesticks: Vec<KalshiCandlestickRaw>,
+    candlesticks: Option<Vec<KalshiCandlestickRaw>>,
 }
 
 #[derive(Deserialize)]
@@ -176,16 +258,45 @@ struct KalshiCandlestickRaw {
     #[serde(default)]
     yes_bid: Option<KalshiOhlcClose>,
     #[serde(default)]
+    yes_bid_dollars: Option<KalshiOhlcClose>,
+    #[serde(default)]
     yes_ask: Option<KalshiOhlcClose>,
+    #[serde(default)]
+    yes_ask_dollars: Option<KalshiOhlcClose>,
     #[serde(default)]
     price: Option<KalshiOhlcClose>,
     #[serde(default)]
+    price_dollars: Option<KalshiOhlcClose>,
+    #[serde(default)]
     volume: f64,
+    #[serde(default)]
+    volume_fp: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct KalshiOhlcClose {
+    #[serde(default)]
     close: Option<f64>,
+    #[serde(default)]
+    close_dollars: Option<Value>,
+}
+
+fn candle_close(raw: Option<KalshiOhlcClose>, dollars: bool) -> Result<Option<Price>, FeedError> {
+    raw.map(|o| match o.close_dollars {
+        Some(v) => cents_or_dollars(&v, true, "close_dollars").map(Some),
+        None => o
+            .close
+            .map(|v| {
+                if dollars {
+                    Price::new(v).map_err(Into::into)
+                } else {
+                    cents_to_price(v)
+                }
+            })
+            .transpose(),
+    })
+    .transpose()
+    .map(Option::flatten)
 }
 
 /// Parses a Kalshi candlestick response into normalized [`CandlePoint`] bars.
@@ -195,20 +306,18 @@ pub fn parse_candlesticks_response(
 ) -> Result<Vec<CandlePoint>, FeedError> {
     let parsed: KalshiCandlesticksResponse =
         serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
-    let mut out = Vec::with_capacity(parsed.candlesticks.len());
-    for c in parsed.candlesticks {
-        let yes_bid_close = match c.yes_bid.and_then(|o| o.close) {
-            Some(v) => Some(cents_to_price(v)?),
-            None => None,
-        };
-        let yes_ask_close = match c.yes_ask.and_then(|o| o.close) {
-            Some(v) => Some(cents_to_price(v)?),
-            None => None,
-        };
-        let last_price = match c.price.and_then(|o| o.close) {
-            Some(v) => Some(cents_to_price(v)?),
-            None => None,
-        };
+    let candlesticks = parsed.candlesticks.ok_or_else(|| {
+        FeedError::SchemaDrift("Kalshi candlestick response missing candlesticks array".into())
+    })?;
+    let mut out = Vec::with_capacity(candlesticks.len());
+    for c in candlesticks {
+        let is_fp = c.yes_bid_dollars.is_some()
+            || c.yes_ask_dollars.is_some()
+            || c.price_dollars.is_some()
+            || c.volume_fp.is_some();
+        let yes_bid_close = candle_close(c.yes_bid_dollars.or(c.yes_bid), is_fp)?;
+        let yes_ask_close = candle_close(c.yes_ask_dollars.or(c.yes_ask), is_fp)?;
+        let last_price = candle_close(c.price_dollars.or(c.price), is_fp)?;
         out.push(CandlePoint {
             venue: Venue::Kalshi,
             market_id: ticker.to_string(),
@@ -216,7 +325,12 @@ pub fn parse_candlesticks_response(
             yes_bid_close,
             yes_ask_close,
             last_price,
-            volume: c.volume,
+            volume: c
+                .volume_fp
+                .as_ref()
+                .map(|v| number(v, "volume_fp"))
+                .transpose()?
+                .unwrap_or(c.volume),
         });
     }
     Ok(out)

@@ -18,7 +18,7 @@ pub use pairs::{MarketPair, PairRegistry};
 pub use polymarket::{
     build_clob_ws_subscribe_payload, parse_clob_orderbook, parse_clob_price_history,
     parse_clob_ws_message, parse_gamma_markets, PolymarketClient, PolymarketWsFeed,
-    POLYMARKET_CLOB_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
+    POLYMARKET_CLOB_URL, POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 pub use recorder::{
     candles_to_events, event_timestamp_ms, fetch_kalshi_history, fetch_polymarket_history,

@@ -134,6 +134,40 @@ fn parses_polymarket_gamma_clob_sparse_history_and_ws_events() {
 }
 
 #[test]
+fn parses_current_fixed_point_and_data_api_v2_fixtures() {
+    let candles = parse_candlesticks_response(
+        "KXFEDDECISION-26DEC-H25",
+        include_str!("fixtures/kalshi_candlesticks_fp.json"),
+    )
+    .unwrap();
+    assert_eq!(candles.len(), 2);
+    assert_eq!(candles[0].yes_bid_close.unwrap().value(), 0.0);
+    assert_eq!(candles[0].yes_ask_close.unwrap().value(), 0.02);
+    assert_eq!(candles[0].volume, 0.0);
+
+    let book = parse_orderbook_response("KX", include_str!("fixtures/kalshi_orderbook_fp.json"), 1)
+        .unwrap();
+    assert!(book.bids.is_empty() && book.asks.is_empty());
+    let trades = parse_trades_response(include_str!("fixtures/kalshi_trades_fp.json")).unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].price.value(), 0.98);
+    assert_eq!(trades[0].size, 98.0);
+
+    let history = parse_clob_price_history(
+        "559651",
+        include_str!("fixtures/polymarket_prices_history_v2.json"),
+    )
+    .unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].timestamp_ms, 1_797_182_400_000);
+    assert_eq!(history[2].last_price.unwrap().value(), 0.0025);
+    assert!(matches!(
+        parse_clob_price_history("x", r#"{"oops":[]}"#),
+        Err(FeedError::SchemaDrift(_))
+    ));
+}
+
+#[test]
 fn staleness_guard_and_retry_backoff_work() {
     assert!(check_staleness(1_000, 1_500, 500, "KXTEST").is_ok());
     assert!(matches!(
