@@ -1,6 +1,7 @@
 use crate::metrics::{ProcessMetrics, ProcessMonitor};
 use crate::types::{
-    EngineConfig, EngineEvent, EngineSnapshot, LogEntry, StrategySummary, TradingMode,
+    EngineConfig, EngineEvent, EngineSnapshot, LogEntry, ShadowSessionStatus, StrategySummary,
+    TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 use std::collections::{BTreeMap, VecDeque};
@@ -35,6 +36,7 @@ struct EngineInner {
     recent_fills: VecDeque<Fill>,
     recent_logs: VecDeque<LogEntry>,
     monitor: ProcessMonitor,
+    shadow_session: Option<ShadowSessionStatus>,
 }
 
 impl EngineInner {
@@ -89,6 +91,7 @@ impl EngineHandle {
                 recent_fills: VecDeque::new(),
                 recent_logs: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
+                shadow_session: None,
             })),
             events_tx,
             notifier: WebhookNotifier::new(),
@@ -199,6 +202,7 @@ impl EngineHandle {
             total_exposure_usd: ledger.total_exposure_usd(),
             max_exposure_usd: ledger.max_exposure_usd(),
             total_fees_usd: ledger.total_fees_usd(),
+            shadow_session: inner.shadow_session.clone(),
             strategies: inner
                 .strategies
                 .values()
@@ -209,6 +213,52 @@ impl EngineHandle {
             recent_logs: inner.recent_logs.iter().cloned().collect(),
             metrics,
         }
+    }
+
+    pub fn start_shadow_session(&self, duration_ms: u64) {
+        let session = {
+            let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            let session = ShadowSessionStatus {
+                started_at_ms: chrono::Utc::now().timestamp_millis(),
+                duration_ms,
+                status: "running".to_string(),
+                feed_events: 0,
+                completed_at_ms: None,
+                final_total_pnl_usd: None,
+                final_realized_pnl_usd: None,
+                final_unrealized_pnl_usd: None,
+                total_fees_usd: None,
+            };
+            inner.shadow_session = Some(session.clone());
+            let _ = inner.push_log("INFO", "live paper shadow session started");
+            session
+        };
+        let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
+    }
+
+    pub fn finish_shadow_session(&self, status: &str) {
+        let session = {
+            let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            let ledger = inner.simulator.ledger();
+            let final_total_pnl_usd = ledger.equity_usd() - ledger.initial_cash_usd();
+            let final_realized_pnl_usd = ledger.total_realized_pnl_usd();
+            let final_unrealized_pnl_usd = ledger.total_unrealized_pnl_usd();
+            let total_fees_usd = ledger.total_fees_usd();
+            let completed_at_ms = chrono::Utc::now().timestamp_millis();
+            let Some(session) = inner.shadow_session.as_mut() else {
+                return;
+            };
+            session.status = status.to_string();
+            session.completed_at_ms = Some(completed_at_ms);
+            session.final_total_pnl_usd = Some(final_total_pnl_usd);
+            session.final_realized_pnl_usd = Some(final_realized_pnl_usd);
+            session.final_unrealized_pnl_usd = Some(final_unrealized_pnl_usd);
+            session.total_fees_usd = Some(total_fees_usd);
+            let session = session.clone();
+            let _ = inner.push_log("INFO", format!("shadow session finished: {status}"));
+            session
+        };
+        let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
     }
 
     pub fn set_running(&self, running: bool) {
@@ -343,6 +393,11 @@ impl EngineHandle {
                 return Ok(Vec::new());
             }
             inner.events_processed += 1;
+            if let Some(session) = inner.shadow_session.as_mut() {
+                if session.status == "running" {
+                    session.feed_events = session.feed_events.saturating_add(1);
+                }
+            }
             let mut fills = Vec::new();
             let mut settlements = Vec::new();
             let mut positions = Vec::new();

@@ -69,11 +69,26 @@ pub struct EngineSnapshot {
     pub total_exposure_usd: f64,
     pub max_exposure_usd: f64,
     pub total_fees_usd: f64,
+    pub shadow_session: Option<ShadowSessionStatus>,
     pub strategies: Vec<StrategySummary>,
     pub positions: Vec<Position>,
     pub recent_fills: Vec<Fill>,
     pub recent_logs: Vec<LogEntry>,
     pub metrics: ProcessMetrics,
+}
+
+/// Progress and final accounting summary for a live paper shadow session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowSessionStatus {
+    pub started_at_ms: i64,
+    pub duration_ms: u64,
+    pub status: String,
+    pub feed_events: u64,
+    pub completed_at_ms: Option<i64>,
+    pub final_total_pnl_usd: Option<f64>,
+    pub final_realized_pnl_usd: Option<f64>,
+    pub final_unrealized_pnl_usd: Option<f64>,
+    pub total_fees_usd: Option<f64>,
 }
 
 /// Real-time event broadcast to WebSocket subscribers.
@@ -111,6 +126,9 @@ pub enum EngineEvent {
     },
     Log {
         entry: LogEntry,
+    },
+    ShadowSession {
+        session: ShadowSessionStatus,
     },
 }
 

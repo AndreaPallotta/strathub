@@ -79,6 +79,10 @@ enum Command {
         max_exposure_usd: f64,
         #[arg(long)]
         record_to: Option<PathBuf>,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        no_open: bool,
     },
     /// Check the local Rust, Python and Node development tools.
     Doctor,
@@ -382,6 +386,8 @@ async fn run_shadow(
     initial_cash_usd: f64,
     max_exposure_usd: f64,
     record_to: Option<PathBuf>,
+    port: u16,
+    no_open: bool,
 ) -> Result<String, String> {
     if duration_minutes == 0 {
         return Err("--duration-minutes must be greater than zero".into());
@@ -433,6 +439,27 @@ async fn run_shadow(
     let mut feed = PairedMarketFeed::new(kalshi, polymarket);
     let mut writer = DatasetWriter::create(&output).map_err(|e| e.to_string())?;
 
+    if ui_build_is_stale() {
+        build_ui()?;
+    }
+    let url = format!("http://127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+        .await
+        .map_err(|e| format!("failed to bind shadow dashboard at {url}: {e}"))?;
+    if !no_open {
+        let _ = open_browser(&url);
+    }
+    let server_engine = engine.clone();
+    let server_task = tokio::spawn(async move {
+        strathub_engine::serve_on_listener_with_static(
+            listener,
+            server_engine,
+            PathBuf::from("ui/dist"),
+        )
+        .await
+    });
+    engine.start_shadow_session(duration_minutes.saturating_mul(60_000));
+
     println!(
         "Starting local paper shadow run for {} minute(s) on Kalshi {} and Polymarket {}. No venue orders will be submitted.",
         duration_minutes, kalshi_market, polymarket_market
@@ -440,14 +467,14 @@ async fn run_shadow(
     let start_instant = Instant::now();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(duration_minutes.saturating_mul(60));
-    let mut stop_reason = "duration elapsed";
+    let mut stop_reason = "completed";
     let mut simulated_fills = 0u64;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_ok() {
-                    stop_reason = "interrupted by user";
+                    stop_reason = "interrupted";
                     break;
                 }
             }
@@ -459,11 +486,11 @@ async fn run_shadow(
                         simulated_fills = simulated_fills.saturating_add(fills.len() as u64);
                     }
                     Ok(None) => {
-                        stop_reason = "market feed ended";
+                        stop_reason = "feed_ended";
                         break;
                     }
                     Err(_) => {
-                        stop_reason = "market feed failed";
+                        stop_reason = "feed_error";
                         break;
                     }
                 }
@@ -472,14 +499,15 @@ async fn run_shadow(
     }
 
     engine.set_running(false);
+    engine.finish_shadow_session(stop_reason);
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
     let snapshot = engine.snapshot();
     let elapsed = start_instant.elapsed().as_secs_f64();
     let total_pnl = snapshot.total_pnl_usd;
     let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
-    Ok(format!(
-        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: Kalshi {} / Polymarket {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)",
+    let report = format!(
+        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: Kalshi {} / Polymarket {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)\nDashboard at {url}; press Ctrl-C to stop the dashboard.",
         started_at.to_rfc3339(),
         elapsed / 60.0,
         kalshi_market,
@@ -494,7 +522,11 @@ async fn run_shadow(
         snapshot.positions.iter().filter(|p| p.quantity.abs() > 1e-9).count(),
         output.display(),
         event_count,
-    ))
+    );
+    println!("{report}");
+    let _ = tokio::signal::ctrl_c().await;
+    server_task.abort();
+    Ok("Shadow dashboard stopped".to_string())
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
@@ -726,6 +758,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             initial_cash_usd,
             max_exposure_usd,
             record_to,
+            port,
+            no_open,
         }) => {
             run_shadow(
                 kalshi_market,
@@ -737,6 +771,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 initial_cash_usd,
                 max_exposure_usd,
                 record_to,
+                port,
+                no_open,
             )
             .await
         }

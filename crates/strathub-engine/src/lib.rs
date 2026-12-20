@@ -15,7 +15,7 @@ pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
 pub use runtime::EngineHandle;
 pub use types::{
     BacktestJobRequest, EngineConfig, EngineEvent, EngineSnapshot, LogEntry, OptimizeJobRequest,
-    StrategySummary, TradingMode,
+    ShadowSessionStatus, StrategySummary, TradingMode,
 };
 pub use webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 
