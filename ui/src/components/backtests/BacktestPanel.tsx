@@ -5,7 +5,6 @@ import {
   Button,
   Group,
   Stack,
-  NumberInput,
   Badge,
   Modal,
   Grid,
@@ -28,12 +27,15 @@ import { exportBacktestTearSheet } from '../../lib/export';
 
 export function BacktestPanel() {
   const strategies = useEngineStore((s) => s.strategies);
+  const datasets = useEngineStore((s) => s.datasets);
   const backtests = useEngineStore((s) => s.backtests);
   const upsertBacktest = useEngineStore((s) => s.upsertBacktest);
   const addLog = useEngineStore((s) => s.addLog);
 
+  const availableDatasets = datasets.length > 0 ? datasets : ['fed_rate_2025_sample.ndjson'];
+
   const [strategyId, setStrategyId] = useState<string | null>(null);
-  const [daysBack, setDaysBack] = useState<number>(7);
+  const [dataset, setDataset] = useState<string | null>(availableDatasets[0]);
   const [running, setRunning] = useState(false);
 
   // Modal State
@@ -47,40 +49,28 @@ export function BacktestPanel() {
   }));
 
   async function handleRun() {
-    if (!strategyId) return;
+    if (!strategyId || !dataset) return;
     setRunning(true);
 
     try {
       const res = await runBacktest({
         strategy_id: strategyId,
-        days_back: daysBack,
+        dataset,
       });
 
       const newRun: BacktestRun = {
-        id: res.id,
-        strategy_id: res.strategy_id,
-        status: res.status,
-        started_at: res.started_at,
-        finished_at: res.finished_at,
-        total_pnl: res.total_pnl ?? 142.50,
-        win_rate: res.win_rate ?? 0.68,
-        total_trades: res.total_trades ?? 24,
-        max_drawdown: res.max_drawdown ?? -0.045,
-        sharpe_ratio: res.sharpe_ratio ?? 2.14,
-        lookback_days: res.lookback_days ?? daysBack,
-        pnl_series: res.pnl_series,
-        drawdown_series: res.drawdown_series,
-        trade_distribution: res.trade_distribution,
+        ...res,
+        dataset,
       };
 
       upsertBacktest(newRun);
       setSelectedRun(newRun);
 
-      addLog(`[SUCCESS] Backtest finished for ${strategyId} (Lookback: ${daysBack}d)`);
+      addLog(`[SUCCESS] Backtest finished for ${strategyId} (Dataset: ${dataset})`);
 
       notifications.show({
         title: 'Backtest Completed',
-        message: `Successfully executed historical backtest for ${strategyId}`,
+        message: `Executed recorded-data backtest for ${strategyId} on ${dataset}`,
         color: 'green',
       });
     } catch (e) {
@@ -247,17 +237,18 @@ export function BacktestPanel() {
             searchable
             nothingFoundMessage="No strategies available"
           />
-          <NumberInput
-            label="Historical Lookback (days)"
-            value={daysBack}
-            onChange={(val) => setDaysBack(Number(val) || 1)}
-            min={1}
-            max={365}
+          <Select
+            label="Recorded Dataset"
+            placeholder="Select recorded NDJSON dataset"
+            data={availableDatasets.map((d) => ({ value: d, label: d }))}
+            value={dataset}
+            onChange={setDataset}
+            searchable
           />
           <Group justify="flex-end">
             <Button
               onClick={handleRun}
-              disabled={!strategyId || running}
+              disabled={!strategyId || !dataset || running}
               loading={running}
               color="sky"
             >
@@ -360,7 +351,7 @@ export function BacktestPanel() {
           <Stack gap="md">
             <Group justify="space-between">
               <Text size="xs" c="dimmed">
-                Run ID: <code>{selectedRun.id}</code> | Lookback: {selectedRun.lookback_days ?? 7} days
+                Run ID: <code>{selectedRun.id}</code> | Dataset: {selectedRun.dataset ?? '—'}
               </Text>
               <Button
                 size="xs"
@@ -418,7 +409,9 @@ export function BacktestPanel() {
                     Total Net PnL
                   </Text>
                   <Text size="lg" fw={700} c={(selectedRun.total_pnl ?? 0) >= 0 ? 'green' : 'red'}>
-                    {(selectedRun.total_pnl ?? 0) >= 0 ? '+' : ''}${selectedRun.total_pnl?.toFixed(2) ?? '0.00'}
+                    {selectedRun.total_pnl !== undefined
+                      ? `${selectedRun.total_pnl >= 0 ? '+' : ''}$${selectedRun.total_pnl.toFixed(2)}`
+                      : '—'}
                   </Text>
                 </Paper>
               </Grid.Col>
@@ -429,7 +422,9 @@ export function BacktestPanel() {
                     Win Rate
                   </Text>
                   <Text size="lg" fw={700} c="sky">
-                    {((selectedRun.win_rate ?? 0.68) * 100).toFixed(1)}%
+                    {selectedRun.win_rate !== undefined
+                      ? `${(selectedRun.win_rate * 100).toFixed(1)}%`
+                      : '—'}
                   </Text>
                 </Paper>
               </Grid.Col>
@@ -440,7 +435,7 @@ export function BacktestPanel() {
                     Total Fills / Trades
                   </Text>
                   <Text size="lg" fw={700}>
-                    {selectedRun.total_trades ?? 24}
+                    {selectedRun.total_trades ?? '—'}
                   </Text>
                 </Paper>
               </Grid.Col>
@@ -451,7 +446,9 @@ export function BacktestPanel() {
                     Sharpe Ratio
                   </Text>
                   <Text size="md" fw={700} c="teal">
-                    {selectedRun.sharpe_ratio?.toFixed(2) ?? '2.14'}
+                    {selectedRun.sharpe_ratio !== undefined
+                      ? selectedRun.sharpe_ratio.toFixed(2)
+                      : '—'}
                   </Text>
                 </Paper>
               </Grid.Col>
@@ -462,7 +459,9 @@ export function BacktestPanel() {
                     Max Drawdown
                   </Text>
                   <Text size="md" fw={700} c="red">
-                    {((selectedRun.max_drawdown ?? -0.045) * 100).toFixed(1)}%
+                    {selectedRun.max_drawdown !== undefined
+                      ? `${(selectedRun.max_drawdown * 100).toFixed(1)}%`
+                      : '—'}
                   </Text>
                 </Paper>
               </Grid.Col>
@@ -514,7 +513,7 @@ export function BacktestPanel() {
               <Table.Tr>
                 <Table.Th>Strategy</Table.Th>
                 <Table.Th>Run ID</Table.Th>
-                <Table.Th>Lookback</Table.Th>
+                <Table.Th>Dataset</Table.Th>
                 <Table.Th>Net PnL</Table.Th>
                 <Table.Th>Win Rate</Table.Th>
                 <Table.Th>Trades</Table.Th>
@@ -533,14 +532,22 @@ export function BacktestPanel() {
                   <Table.Td style={{ fontFamily: 'monospace', fontSize: 11 }}>
                     {b.id}
                   </Table.Td>
-                  <Table.Td>{b.lookback_days ?? 7}d</Table.Td>
+                  <Table.Td>{b.dataset ?? '—'}</Table.Td>
                   <Table.Td fw={700} c={(b.total_pnl ?? 0) >= 0 ? 'green' : 'red'}>
-                    {(b.total_pnl ?? 0) >= 0 ? '+' : ''}${b.total_pnl?.toFixed(2) ?? '0.00'}
+                    {b.total_pnl !== undefined
+                      ? `${b.total_pnl >= 0 ? '+' : ''}$${b.total_pnl.toFixed(2)}`
+                      : '—'}
                   </Table.Td>
-                  <Table.Td c="sky">{((b.win_rate ?? 0.68) * 100).toFixed(1)}%</Table.Td>
-                  <Table.Td>{b.total_trades ?? 24}</Table.Td>
-                  <Table.Td c="teal">{b.sharpe_ratio?.toFixed(2) ?? '2.14'}</Table.Td>
-                  <Table.Td c="red">{((b.max_drawdown ?? -0.045) * 100).toFixed(1)}%</Table.Td>
+                  <Table.Td c="sky">
+                    {b.win_rate !== undefined ? `${(b.win_rate * 100).toFixed(1)}%` : '—'}
+                  </Table.Td>
+                  <Table.Td>{b.total_trades ?? '—'}</Table.Td>
+                  <Table.Td c="teal">
+                    {b.sharpe_ratio !== undefined ? b.sharpe_ratio.toFixed(2) : '—'}
+                  </Table.Td>
+                  <Table.Td c="red">
+                    {b.max_drawdown !== undefined ? `${(b.max_drawdown * 100).toFixed(1)}%` : '—'}
+                  </Table.Td>
                 </Table.Tr>
               ))}
             </Table.Tbody>

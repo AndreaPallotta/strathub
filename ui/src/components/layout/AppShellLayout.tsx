@@ -45,18 +45,22 @@ type AppShellLayoutProps = {
 export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLayoutProps) {
   const [opened, { toggle }] = useDisclosure();
   const [appVersion, setAppVersion] = useState<AppVersionInfo>({
-    version: '2.0.0-alpha.1',
-    engine: 'Rust Core',
-    edition: '2021',
+    version: '3.0.0-alpha.1',
+    engine: 'strathub-engine',
+    edition: 'v3',
   });
 
   const strategies = useEngineStore((s) => s.strategies);
   const positions = useEngineStore((s) => s.positions);
 
   useEffect(() => {
-    fetchAppVersion().then((info) => {
-      if (info) setAppVersion(info);
-    });
+    fetchAppVersion()
+      .then((info) => {
+        if (info) setAppVersion(info);
+      })
+      .catch(() => {
+        // Keep default version metadata while daemon is offline
+      });
   }, []);
 
   const activeStrategiesCount = strategies.filter((s) => s.enabled).length;
@@ -142,7 +146,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               onClick={() => onTabChange('feeds')}
               rightSection={
                 <Badge size="xs" color="teal" variant="light">
-                  Synthetic
+                  Live / Recorded
                 </Badge>
               }
               variant="light"
@@ -193,13 +197,13 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
         <AppShellSection>
           <Paper p="xs" radius="md" withBorder style={{ background: 'rgba(255, 255, 255, 0.02)' }}>
             <Text size="xs" fw={600} c="dimmed">
-              Active Data Feed:
+              Execution Mode:
             </Text>
             <Group justify="space-between" mt={4}>
-              <Badge size="sm" color="teal" variant="filled">
-                Synthetic Mock
+              <Badge size="sm" color="blue" variant="filled">
+                Paper Trading
               </Badge>
-              <Tooltip label="0 API setup required">
+              <Tooltip label="Headless strathub-engine daemon">
                 <ActionIcon size="xs" variant="subtle" color="gray">
                   <IconRefresh size={14} />
                 </ActionIcon>

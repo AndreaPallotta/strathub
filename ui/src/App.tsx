@@ -25,6 +25,7 @@ function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
 
   const strategies = useEngineStore((s) => s.strategies);
+  const datasets = useEngineStore((s) => s.datasets);
   const positions = useEngineStore((s) => s.positions);
   const pnlSeries = useEngineStore((s) => s.pnlSeries);
   const metrics = useEngineStore((s) => s.metrics);
@@ -179,73 +180,42 @@ function App() {
                     <IconRss size={20} />
                   </ThemeIcon>
                   <div>
-                    <Title order={4}>Data Feeds & Market Stream</Title>
+                    <Title order={4}>Data Feeds & Recorded Datasets</Title>
                     <Text size="xs" c="dimmed">
-                      Configured Market Price Snapshot Ingestion
+                      Kalshi & Polymarket normalized orderbook/trade datasets served by strathub-engine
                     </Text>
                   </div>
                 </Group>
-                <Badge size="lg" color="teal" variant="filled">
-                  Synthetic Mock Mode Active
+                <Badge size="lg" color="blue" variant="filled">
+                  {datasets.length} Dataset{datasets.length === 1 ? '' : 's'} Available
                 </Badge>
               </Group>
 
-              <Grid mt="md">
-                <Grid.Col span={{ base: 12, md: 4 }}>
-                  <Paper p="md" radius="md" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
-                    <Group justify="space-between">
-                      <Text fw={600} size="sm">
-                        KXNFL-CHIEFS-WIN
-                      </Text>
-                      <Badge color="green" size="xs">
-                        LIVE
-                      </Badge>
-                    </Group>
-                    <Text size="xs" c="dimmed" mt={4}>
-                      Sport: American Football (NFL)
-                    </Text>
-                    <Text size="xs" c="sky" mt={4}>
-                      Simulated YES Mid: ~0.58
-                    </Text>
-                  </Paper>
-                </Grid.Col>
-                <Grid.Col span={{ base: 12, md: 4 }}>
-                  <Paper p="md" radius="md" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
-                    <Group justify="space-between">
-                      <Text fw={600} size="sm">
-                        KXPOL-FED-CUT
-                      </Text>
-                      <Badge color="green" size="xs">
-                        LIVE
-                      </Badge>
-                    </Group>
-                    <Text size="xs" c="dimmed" mt={4}>
-                      Macro: Federal Reserve Interest Rates
-                    </Text>
-                    <Text size="xs" c="sky" mt={4}>
-                      Simulated YES Mid: ~0.42
-                    </Text>
-                  </Paper>
-                </Grid.Col>
-                <Grid.Col span={{ base: 12, md: 4 }}>
-                  <Paper p="md" radius="md" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
-                    <Group justify="space-between">
-                      <Text fw={600} size="sm">
-                        KXEST-SP500-HIGHER
-                      </Text>
-                      <Badge color="green" size="xs">
-                        LIVE
-                      </Badge>
-                    </Group>
-                    <Text size="xs" c="dimmed" mt={4}>
-                      Market: S&P 500 Index Prediction
-                    </Text>
-                    <Text size="xs" c="sky" mt={4}>
-                      Simulated YES Mid: ~0.65
-                    </Text>
-                  </Paper>
-                </Grid.Col>
-              </Grid>
+              {datasets.length === 0 ? (
+                <Text size="xs" c="dimmed" mt="md">
+                  No recorded datasets reported yet. Start `strathub serve` or record snapshots with `strathub record`.
+                </Text>
+              ) : (
+                <Grid mt="md">
+                  {datasets.map((name) => (
+                    <Grid.Col key={name} span={{ base: 12, md: 4 }}>
+                      <Paper p="md" radius="md" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
+                        <Group justify="space-between">
+                          <Text fw={600} size="sm">
+                            {name}
+                          </Text>
+                          <Badge color="teal" size="xs">
+                            NDJSON
+                          </Badge>
+                        </Group>
+                        <Text size="xs" c="dimmed" mt={4}>
+                          Available for deterministic replay, backtests, and walk-forward optimization
+                        </Text>
+                      </Paper>
+                    </Grid.Col>
+                  ))}
+                </Grid>
+              )}
             </Card>
           </Stack>
         )}
