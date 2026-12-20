@@ -146,6 +146,18 @@ export interface DaemonLogEntry {
   message: string;
 }
 
+export interface ShadowSessionStatus {
+  started_at_ms: number;
+  duration_ms: number;
+  status: 'running' | 'completed' | 'interrupted' | 'feed_ended' | 'feed_error' | string;
+  feed_events: number;
+  completed_at_ms: number | null;
+  final_total_pnl_usd: number | null;
+  final_realized_pnl_usd: number | null;
+  final_unrealized_pnl_usd: number | null;
+  total_fees_usd: number | null;
+}
+
 export interface EngineSnapshot {
   version: string;
   mode: TradingMode;
@@ -161,6 +173,7 @@ export interface EngineSnapshot {
   total_exposure_usd: number;
   max_exposure_usd: number;
   total_fees_usd: number;
+  shadow_session?: ShadowSessionStatus | null;
   strategies: Strategy[];
   positions: DaemonPosition[];
   recent_fills: DaemonFill[];
@@ -177,4 +190,5 @@ export type EngineEvent =
   | { type: 'trade'; trade: Trade }
   | { type: 'backtest_status'; backtest: BacktestRun }
   | { type: 'log'; message: string; level?: string; timestamp?: number }
-  | { type: 'metrics'; timestamp: number; cpu: number; mem_gb?: number };
+  | { type: 'metrics'; timestamp: number; cpu: number; mem_gb?: number }
+  | { type: 'shadow_session'; session: ShadowSessionStatus };

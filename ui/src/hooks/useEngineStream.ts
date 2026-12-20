@@ -12,6 +12,7 @@ import type {
   DaemonLogEntry,
   DaemonPosition,
   DaemonProcessMetrics,
+  ShadowSessionStatus,
   Strategy,
   TradingMode,
 } from '../types/engine';
@@ -48,7 +49,8 @@ type DaemonWsEvent =
       strategy_id?: string;
     }
   | { type: 'metrics'; metrics: DaemonProcessMetrics }
-  | { type: 'log'; entry: DaemonLogEntry };
+  | { type: 'log'; entry: DaemonLogEntry }
+  | { type: 'shadow_session'; session: ShadowSessionStatus };
 
 const INITIAL_RECONNECT_MS = 1000;
 const MAX_RECONNECT_MS = 15000;
@@ -137,6 +139,9 @@ export function useEngineStream() {
           break;
         case 'log':
           s.addLog(`[${evt.entry.level}] ${evt.entry.message}`);
+          break;
+        case 'shadow_session':
+          s.setShadowSession(evt.session);
           break;
       }
     }

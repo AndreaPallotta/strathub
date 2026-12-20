@@ -6,6 +6,7 @@ import type {
   EngineSnapshot,
   PnlPoint,
   Position,
+  ShadowSessionStatus,
   Strategy,
   Trade,
   TradingMode,
@@ -65,6 +66,7 @@ interface EngineState {
     lastMemGb: number | null;
     ts: number;
   };
+  shadowSession: ShadowSessionStatus | null;
 }
 
 interface EngineActions {
@@ -84,6 +86,7 @@ interface EngineActions {
   reset: () => void;
   setSelectedStrategy: (id: string | null) => void;
   setMetrics: (cpu: number, memGb: number | null, ts: number) => void;
+  setShadowSession: (session: ShadowSessionStatus | null) => void;
 }
 
 export type EngineStore = EngineState & EngineActions;
@@ -105,6 +108,7 @@ export const useEngineStore = create<EngineStore>((set) => ({
   logs: [],
   selectedStrategyId: null,
   metrics: undefined,
+  shadowSession: null,
 
   setConnectionStatus(status) {
     set({ connectionStatus: status });
@@ -146,6 +150,7 @@ export const useEngineStore = create<EngineStore>((set) => ({
             ts: snapshot.metrics.timestamp_ms,
           }
         : undefined,
+      shadowSession: snapshot.shadow_session ?? null,
     });
   },
 
@@ -265,6 +270,7 @@ export const useEngineStore = create<EngineStore>((set) => ({
       logs: [],
       selectedStrategyId: null,
       metrics: undefined,
+      shadowSession: null,
     });
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       localStorage.removeItem(BACKTESTS_STORAGE_KEY);
@@ -275,5 +281,9 @@ export const useEngineStore = create<EngineStore>((set) => ({
     set({
       metrics: { lastCpu: cpu, lastMemGb: memGb, ts },
     });
+  },
+
+  setShadowSession(session) {
+    set({ shadowSession: session });
   },
 }));

@@ -15,6 +15,7 @@ import { EngineControlPanel } from './components/control/EngineControlPanel';
 import { LogsPanel } from './components/logs/LogsPanel';
 import { ParamOptimizerPanel } from './components/optimizer/ParamOptimizerPanel';
 import { WebhookSettingsPanel } from './components/settings/WebhookSettingsPanel';
+import { ShadowSessionPanel } from './components/status/ShadowSessionPanel';
 
 import { useEngineStream } from './hooks/useEngineStream';
 import { useEngineStore } from './state/engineStore';
@@ -140,6 +141,8 @@ function App() {
                 </Paper>
               </Grid.Col>
             </Grid>
+
+            <ShadowSessionPanel />
 
             {/* Middle Section: Full-Width PnL Performance Chart (Global or Selected Strategy) */}
             <Grid>
