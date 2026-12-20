@@ -13,8 +13,13 @@ src-tauri/target/
 data/backtests/*.bin.gz
 data/backtests/*.bin
 data/backtests/*.ndjson.gz
+/data/shadow/
 logs/*.log
 *.log
+
+# Local Codex guidance and skills
+/AGENTS.md
+/.agents/
 
 # Python cache & compiled files
 __pycache__/
