@@ -1,5 +1,6 @@
 //! Headless live paper-trading engine daemon for StratHub v3.
 
+pub mod jobs;
 pub mod metrics;
 pub mod python_worker;
 pub mod runtime;
