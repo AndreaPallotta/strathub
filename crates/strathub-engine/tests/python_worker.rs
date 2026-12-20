@@ -26,6 +26,7 @@ fn book(bid_c: u8, ask_c: u8, ts: i64) -> OrderBook {
 #[test]
 fn python_reference_strategy_runs_inside_backtest_engine() {
     let cfg = PythonWorkerConfig::for_module("strathub_sdk.examples.binary_arb", sdk_root());
+    assert!(cfg.auto_restart);
     let params = StrategyParams::new()
         .with_param("entry_max_ask", 0.48)
         .with_param("exit_min_bid", 0.62)
