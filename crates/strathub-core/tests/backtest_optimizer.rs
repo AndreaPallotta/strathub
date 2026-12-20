@@ -138,6 +138,10 @@ fn different_strategies_params_and_settlements_produce_distinct_results() {
     assert_eq!(r_small.equity_curve.len(), yes_data.len());
     assert!(r_small.metrics.total_fees_usd > 0.0);
     assert_eq!(r_small.settlements.len(), 4);
+    assert!(r_small.metrics.max_drawdown_pct > 0.0);
+    assert!((r_small.metrics.win_rate - 0.5).abs() < 1e-12);
+    assert!(r_small.metrics.profit_factor > 1.0 && r_small.metrics.profit_factor < 99.0);
+    assert!(r_small.metrics.sharpe_ratio.is_finite() && r_small.metrics.sharpe_ratio > 0.0);
 }
 
 #[test]
