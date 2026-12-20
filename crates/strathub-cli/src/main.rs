@@ -565,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn inspect_dataset_reads_checked_in_sample() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/samples/fed_rate_2025_synthetic.ndjson");
+            .join("../../data/fixtures/fed_rate_2025_synthetic.ndjson");
         let out = run_cli(Cli {
             command: Some(Command::InspectDataset { path: sample }),
         })
@@ -660,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn backtest_and_optimize_run_on_checked_in_sample() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/samples/fed_rate_2025_synthetic.ndjson");
+            .join("../../data/fixtures/fed_rate_2025_synthetic.ndjson");
         let artifact =
             std::env::temp_dir().join(format!("strathub_cli_bt_{}.json.gz", std::process::id()));
 
@@ -708,7 +708,7 @@ mod tests {
             "--port",
             "9000",
             "--dataset",
-            "data/samples/fed_rate_2025_synthetic.ndjson",
+            "data/fixtures/fed_rate_2025_synthetic.ndjson",
         ])
         .unwrap();
         assert!(matches!(

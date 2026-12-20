@@ -25,7 +25,7 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 fn sample_dataset_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/samples/fed_rate_2025_synthetic.ndjson")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fixtures/fed_rate_2025_synthetic.ndjson")
 }
 
 #[tokio::test]

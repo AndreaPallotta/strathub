@@ -12,7 +12,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 fn samples_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/samples")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fixtures")
 }
 
 #[tokio::test]
