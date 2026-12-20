@@ -11,6 +11,60 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
+#[tokio::test]
+async fn static_dashboard_serves_assets_and_spa_fallback_alongside_api() {
+    let dir = std::env::temp_dir().join(format!("strathub_ui_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<html>dashboard</html>").unwrap();
+    std::fs::write(dir.join("app.js"), "console.log('ui')").unwrap();
+    let engine = EngineHandle::with_default_strategies(EngineConfig::default()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = strathub_engine::serve_on_listener_with_static(listener, engine, dir).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client.get(&base).send().await.unwrap().text().await.unwrap(),
+        "<html>dashboard</html>"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/app.js"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "console.log('ui')"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/dashboard/backtests"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "<html>dashboard</html>"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let _ = std::fs::remove_dir_all(
+        std::env::temp_dir().join(format!("strathub_ui_{}", std::process::id())),
+    );
+}
+
 fn samples_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fixtures")
 }

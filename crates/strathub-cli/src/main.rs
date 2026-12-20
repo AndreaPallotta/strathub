@@ -4,7 +4,7 @@ use backtest_cmd::{run_backtest_cmd, run_optimize_cmd, CliStrategy};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode};
 use std::time::Duration;
 use strathub_core::Outcome;
 use strathub_feeds::{
@@ -46,6 +46,24 @@ impl From<CliOutcome> for Outcome {
 enum Command {
     /// Show version and workspace crate info
     Version,
+    /// Start the engine and the dashboard together.
+    Up {
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        no_open: bool,
+        #[arg(long)]
+        dev: bool,
+    },
+    /// Check the local Rust, Python and Node development tools.
+    Doctor,
+    /// Run development workflows.
+    Dev {
+        #[command(subcommand)]
+        command: DevCommand,
+    },
     /// Download historical market snapshots/candlesticks into NDJSON or .ndjson.gz
     Fetch {
         #[arg(long, value_enum)]
@@ -179,6 +197,12 @@ enum Command {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+enum DevCommand {
+    /// Run the full pre-tag verification suite.
+    Check,
+}
+
 fn format_version() -> String {
     let summary = strathub_engine::engine_summary();
     format!(
@@ -229,9 +253,275 @@ fn format_dataset_summary(path: &std::path::Path) -> Result<String, String> {
     ))
 }
 
+fn npm_binary() -> &'static str {
+    if cfg!(windows) {
+        "npm.cmd"
+    } else {
+        "npm"
+    }
+}
+
+fn build_ui() -> Result<(), String> {
+    let status = ProcessCommand::new(npm_binary())
+        .args(["run", "build"])
+        .current_dir("ui")
+        .status()
+        .map_err(|e| format!("failed to run npm in ui/: {e}; install Node.js and npm first"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("UI build failed with {status}"))
+    }
+}
+
+fn newest_ui_source(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.is_file() {
+        return metadata.modified().ok();
+    }
+    let mut newest = metadata.modified().ok();
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" {
+            continue;
+        }
+        if let Some(modified) = newest_ui_source(&entry.path()) {
+            newest = Some(newest.map_or(modified, |current| current.max(modified)));
+        }
+    }
+    newest
+}
+
+fn ui_build_is_stale() -> bool {
+    let Some(built) = std::fs::metadata("ui/dist/index.html")
+        .and_then(|m| m.modified())
+        .ok()
+    else {
+        return true;
+    };
+    newest_ui_source(std::path::Path::new("ui")).is_none_or(|source| source > built)
+}
+
+fn open_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut c = ProcessCommand::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = ProcessCommand::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = ProcessCommand::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open browser: {e}"))
+}
+
+async fn run_server(
+    host: String,
+    port: u16,
+    dataset: Option<PathBuf>,
+    dataset_dir: PathBuf,
+    replay_delay_ms: u64,
+    ui_dir: Option<PathBuf>,
+) -> Result<String, String> {
+    let cfg = strathub_engine::EngineConfig {
+        dataset_dir,
+        webhook: None,
+        ..strathub_engine::EngineConfig::default()
+    };
+    let engine =
+        strathub_engine::EngineHandle::with_default_strategies(cfg).map_err(|e| e.to_string())?;
+    if let Some(path) = dataset {
+        let mut feed = strathub_feeds::ReplayFeed::from_path(&path).map_err(|e| e.to_string())?;
+        let bg = engine.clone();
+        let delay = Duration::from_millis(replay_delay_ms);
+        tokio::spawn(async move {
+            let _ = bg.run_feed(&mut feed, Some(delay)).await;
+        });
+    }
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("failed to bind {addr}: {e}"))?;
+    println!("strathub-engine (paper mode) listening on http://{addr} (ws://{addr}/ws)");
+    match ui_dir {
+        Some(dir) => strathub_engine::serve_on_listener_with_static(listener, engine, dir)
+            .await
+            .map_err(|e| e.to_string())?,
+        None => strathub_engine::serve_on_listener(listener, engine)
+            .await
+            .map_err(|e| e.to_string())?,
+    }
+    Ok("engine stopped".to_string())
+}
+
+async fn run_up(
+    dataset: Option<PathBuf>,
+    port: u16,
+    no_open: bool,
+    dev: bool,
+) -> Result<String, String> {
+    let url = if dev {
+        "http://127.0.0.1:5173".to_string()
+    } else {
+        format!("http://127.0.0.1:{port}")
+    };
+    if dev {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut engine_command = ProcessCommand::new(exe);
+        engine_command.args(["serve", "--host", "127.0.0.1", "--port", "8765"]);
+        if let Some(path) = dataset.as_ref() {
+            engine_command.arg("--dataset").arg(path);
+        }
+        let mut engine = engine_command
+            .spawn()
+            .map_err(|e| format!("failed to start engine: {e}"))?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut vite = match ProcessCommand::new(npm_binary())
+            .args(["run", "dev", "--", "--host", "127.0.0.1", "--port", "5173"])
+            .current_dir("ui")
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = engine.kill();
+                let _ = engine.wait();
+                return Err(format!("failed to start Vite: {e}"));
+            }
+        };
+        if !no_open {
+            let _ = open_browser(&url);
+        }
+        println!(
+            "Vite dashboard at {url}; engine API at http://127.0.0.1:8765. Press Ctrl-C to stop."
+        );
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            let _ = vite.kill();
+            let _ = engine.kill();
+            let _ = vite.wait();
+            let _ = engine.wait();
+            return Err(format!("failed waiting for Ctrl-C: {e}"));
+        }
+        let _ = vite.kill();
+        let _ = engine.kill();
+        let _ = vite.wait();
+        let _ = engine.wait();
+        return Ok("development stack stopped".into());
+    }
+    if ui_build_is_stale() {
+        build_ui()?;
+    }
+    if !no_open {
+        let _ = open_browser(&url);
+    }
+    run_server(
+        "127.0.0.1".into(),
+        port,
+        dataset,
+        PathBuf::from("data/samples"),
+        250,
+        Some(PathBuf::from("ui/dist")),
+    )
+    .await
+}
+
+fn doctor() -> String {
+    let checks = [
+        ("rustc", ["--version"].as_slice()),
+        ("cargo", ["--version"].as_slice()),
+        ("node", ["--version"].as_slice()),
+        ("npm", ["--version"].as_slice()),
+    ];
+    checks
+        .iter()
+        .map(
+            |(name, args)| match ProcessCommand::new(name).args(*args).output() {
+                Ok(o) if o.status.success() => {
+                    format!("OK   {name}: {}", String::from_utf8_lossy(&o.stdout).trim())
+                }
+                _ => format!("MISS {name}: install it and ensure it is on PATH"),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn dev_check() -> Result<String, String> {
+    let checks: [(&str, &str, &[&str]); 6] = [
+        ("Rust format", ".", &["cargo", "fmt", "--check"]),
+        (
+            "Rust clippy",
+            ".",
+            &[
+                "cargo",
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        ("Rust tests", ".", &["cargo", "test", "--workspace"]),
+        (
+            "Python tests",
+            "sdk/python",
+            &["python3", "-m", "unittest", "discover", "-s", "tests"],
+        ),
+        ("UI tests", "ui", &["npm", "test"]),
+        ("UI build", "ui", &["npm", "run", "build"]),
+    ];
+    let mut rows = Vec::new();
+    let mut failed = 0;
+    for (label, dir, args) in checks {
+        let status = ProcessCommand::new(args[0])
+            .args(&args[1..])
+            .current_dir(dir)
+            .status()
+            .map_err(|e| format!("{label} could not start: {e}"))?;
+        if status.success() {
+            rows.push(format!("PASS {label}"));
+        } else {
+            failed += 1;
+            rows.push(format!("FAIL {label}: {status}"));
+        }
+    }
+    rows.push(format!("{} of {} checks failed", failed, checks_len()));
+    if failed == 0 {
+        Ok(rows.join("\n"))
+    } else {
+        Err(rows.join("\n"))
+    }
+}
+
+fn checks_len() -> usize {
+    6
+}
+
 async fn run_cli(cli: Cli) -> Result<String, String> {
     match cli.command {
         None | Some(Command::Version) => Ok(format_version()),
+        Some(Command::Doctor) => Ok(doctor()),
+        Some(Command::Dev {
+            command: DevCommand::Check,
+        }) => dev_check(),
+        Some(Command::Up {
+            dataset,
+            port,
+            no_open,
+            dev,
+        }) => run_up(dataset, port, no_open, dev).await,
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
             venue,
@@ -450,6 +740,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_exposure,
             max_drawdown,
         }) => {
+            let ui_dir = PathBuf::from("ui/dist");
             let cfg = strathub_engine::EngineConfig {
                 initial_cash_usd: initial_cash,
                 max_exposure_usd: max_exposure,
@@ -459,13 +750,13 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             };
             let engine = strathub_engine::EngineHandle::with_default_strategies(cfg)
                 .map_err(|e| e.to_string())?;
-            if let Some(ds_path) = dataset {
+            if let Some(path) = dataset {
                 let mut feed =
-                    strathub_feeds::ReplayFeed::from_path(&ds_path).map_err(|e| e.to_string())?;
-                let eng_bg = engine.clone();
+                    strathub_feeds::ReplayFeed::from_path(&path).map_err(|e| e.to_string())?;
+                let bg = engine.clone();
                 let delay = Duration::from_millis(replay_delay_ms);
                 tokio::spawn(async move {
-                    let _ = eng_bg.run_feed(&mut feed, Some(delay)).await;
+                    let _ = bg.run_feed(&mut feed, Some(delay)).await;
                 });
             }
             let addr = format!("{host}:{port}");
@@ -473,9 +764,15 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 .await
                 .map_err(|e| format!("failed to bind {addr}: {e}"))?;
             println!("strathub-engine (paper mode) listening on http://{addr} (ws://{addr}/ws)");
-            strathub_engine::serve_on_listener(listener, engine)
-                .await
-                .map_err(|e| e.to_string())?;
+            if ui_dir.join("index.html").exists() {
+                strathub_engine::serve_on_listener_with_static(listener, engine, ui_dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                strathub_engine::serve_on_listener(listener, engine)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             Ok("engine stopped".to_string())
         }
     }
@@ -547,6 +844,61 @@ mod tests {
                 venue: CliVenue::Polymarket,
                 max_events: Some(10),
                 ..
+            })
+        ));
+
+        let pair = Cli::try_parse_from([
+            "strathub",
+            "fetch-pair",
+            "--kalshi-series",
+            "KXFEDDECISION",
+            "--kalshi-market",
+            "KXFEDDECISION-26DEC-H25",
+            "--polymarket-market",
+            "3215008",
+            "--polymarket-token-id",
+            "111662",
+            "--kalshi-settled",
+            "yes",
+            "--polymarket-settled",
+            "yes",
+            "--output",
+            "fed.ndjson.gz",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pair.command,
+            Some(Command::FetchPair {
+                kalshi_settled: CliOutcome::Yes,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["strathub", "up", "--port", "9001", "--no-open"])
+                .unwrap()
+                .command,
+            Some(Command::Up {
+                port: 9001,
+                no_open: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["strathub", "up", "--dev"])
+                .unwrap()
+                .command,
+            Some(Command::Up { dev: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["strathub", "doctor"]).unwrap().command,
+            Some(Command::Doctor)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["strathub", "dev", "check"])
+                .unwrap()
+                .command,
+            Some(Command::Dev {
+                command: DevCommand::Check
             })
         ));
 
@@ -715,5 +1067,69 @@ mod tests {
             serve_cli.command,
             Some(Command::Serve { port: 9000, .. })
         ));
+
+        let real_dataset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/samples/fed_decision_dec_2026.ndjson.gz");
+        let real_bt = run_cli(Cli {
+            command: Some(Command::Backtest {
+                dataset: real_dataset.clone(),
+                strategy: CliStrategy::Arb,
+                kalshi_market: "KXFEDDECISION-26DEC-H25".into(),
+                poly_market: "3215008".into(),
+                initial_cash: 10_000.0,
+                max_exposure: 5_000.0,
+                params: vec!["min_edge_usd=0.01".into(), "order_size=5".into()],
+                output: None,
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(real_bt.contains("events: 4673"));
+        let real_opt = run_cli(Cli {
+            command: Some(Command::Optimize {
+                dataset: real_dataset,
+                strategy: CliStrategy::Arb,
+                kalshi_market: "KXFEDDECISION-26DEC-H25".into(),
+                poly_market: "3215008".into(),
+                grids: vec!["min_edge_usd:0.01:0.02:0.01".into()],
+                train_ratio: 0.70,
+                top: 2,
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(real_opt.contains("2 candidate(s)"));
+
+        let nba_dataset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/samples/nba_lakers_nuggets_dec_2026.ndjson.gz");
+        let nba_bt = run_cli(Cli {
+            command: Some(Command::Backtest {
+                dataset: nba_dataset.clone(),
+                strategy: CliStrategy::Arb,
+                kalshi_market: "KXNBAGAME-26DEC19LALDEN-LAL".into(),
+                poly_market: "7597024".into(),
+                initial_cash: 10_000.0,
+                max_exposure: 5_000.0,
+                params: vec!["min_edge_usd=0.01".into(), "order_size=5".into()],
+                output: None,
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(nba_bt.contains("events: 63"));
+        let nba_opt = run_cli(Cli {
+            command: Some(Command::Optimize {
+                dataset: nba_dataset,
+                strategy: CliStrategy::Arb,
+                kalshi_market: "KXNBAGAME-26DEC19LALDEN-LAL".into(),
+                poly_market: "7597024".into(),
+                grids: vec!["min_edge_usd:0.01:0.02:0.01".into()],
+                train_ratio: 0.70,
+                top: 2,
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(nba_opt.contains("2 candidate(s)"));
     }
 }

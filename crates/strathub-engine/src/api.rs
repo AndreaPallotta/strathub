@@ -11,10 +11,12 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::Path as FsPath;
 use std::time::Duration;
 use strathub_core::StrategyParams;
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 
 fn err_response(status: StatusCode, message: String) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": message })))
@@ -259,4 +261,17 @@ pub async fn serve_on_listener(
     engine: EngineHandle,
 ) -> Result<(), std::io::Error> {
     axum::serve(listener, build_router(engine)).await
+}
+
+/// Serves the engine API and an optional built dashboard with SPA fallback.
+pub async fn serve_on_listener_with_static(
+    listener: TcpListener,
+    engine: EngineHandle,
+    ui_dir: impl AsRef<FsPath>,
+) -> Result<(), std::io::Error> {
+    let ui_dir = ui_dir.as_ref();
+    let index = ui_dir.join("index.html");
+    let app = build_router(engine)
+        .fallback_service(ServeDir::new(ui_dir).not_found_service(ServeFile::new(index)));
+    axum::serve(listener, app).await
 }
