@@ -40,6 +40,10 @@ async fn get_snapshot(State(engine): State<EngineHandle>) -> impl IntoResponse {
     Json(engine.snapshot())
 }
 
+async fn get_games(State(engine): State<EngineHandle>) -> impl IntoResponse {
+    Json(engine.tracked_games())
+}
+
 async fn get_metrics(State(engine): State<EngineHandle>) -> impl IntoResponse {
     Json(engine.sample_metrics())
 }
@@ -240,6 +244,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/api/version", get(get_version))
         .route("/api/health", get(get_health))
         .route("/api/snapshot", get(get_snapshot))
+        .route("/api/games", get(get_games))
         .route("/api/metrics", get(get_metrics))
         .route("/api/datasets", get(get_datasets))
         .route("/api/strategies", get(get_strategies))

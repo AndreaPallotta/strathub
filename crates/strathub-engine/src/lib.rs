@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod metrics;
 pub mod python_worker;
 pub mod runtime;
+pub mod sports;
 pub mod types;
 pub mod webhooks;
 
