@@ -21,8 +21,9 @@ pub use polymarket::{
     POLYMARKET_CLOB_URL, POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 pub use recorder::{
-    candles_to_events, event_timestamp_ms, fetch_kalshi_history, fetch_polymarket_history,
-    record_feed, DatasetWriter, RecordedEvent,
+    candles_to_events, event_timestamp_ms, fetch_kalshi_history, fetch_paired_history,
+    fetch_polymarket_history, fetch_polymarket_history_range, record_feed, DatasetWriter,
+    RecordedEvent,
 };
 pub use replay::{load_recorded_events, to_backtest_events, ReplayFeed};
 pub use retry::{get_text_with_retry, RetryPolicy};

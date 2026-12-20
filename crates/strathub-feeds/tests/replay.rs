@@ -25,7 +25,7 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 fn sample_dataset_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/samples/fed_rate_2025_sample.ndjson")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fixtures/fed_rate_2025_synthetic.ndjson")
 }
 
 #[tokio::test]
@@ -35,7 +35,7 @@ async fn replays_checked_in_sample_deterministically_and_settles_positions() {
     assert!(!feed.is_empty());
     assert_eq!(feed.len(), 19);
     assert_eq!(feed.remaining(), 19);
-    assert!(feed.name().contains("fed_rate_2025_sample.ndjson"));
+    assert!(feed.name().contains("fed_rate_2025_synthetic.ndjson"));
 
     let mut run1 = Vec::new();
     while let Some(evt) = feed.next_event().await.unwrap() {
@@ -249,6 +249,39 @@ async fn fetch_history_helpers_write_replayable_gzip_with_settlement() {
         FeedEvent::Settlement(_)
     ));
     let _ = fs::remove_file(&p_out);
+
+    let paired_out = temp_path("paired_hist.ndjson.gz");
+    let paired_count = strathub_feeds::fetch_paired_history(
+        &k_client,
+        &p_client,
+        "KXFED",
+        "KXFED-26DEC",
+        "512345",
+        "100001",
+        1,
+        2,
+        60,
+        "1d",
+        Outcome::Yes,
+        Outcome::No,
+        &paired_out,
+    )
+    .await
+    .unwrap();
+    let paired_events = load_recorded_events(&paired_out).unwrap();
+    assert_eq!(paired_count, paired_events.len() as u64);
+    assert!(paired_events
+        .windows(2)
+        .all(|w| w[0].seq < w[1].seq && w[0].timestamp_ms <= w[1].timestamp_ms));
+    assert!(matches!(
+        paired_events[paired_events.len() - 2].event,
+        FeedEvent::Settlement(_)
+    ));
+    assert!(matches!(
+        paired_events.last().unwrap().event,
+        FeedEvent::Settlement(_)
+    ));
+    let _ = fs::remove_file(&paired_out);
 
     // Direct check of candles_to_events skipping empty points.
     let empty_candle = CandlePoint {

@@ -217,6 +217,11 @@ pub async fn fetch_kalshi_history(
             period_interval_mins,
         )
         .await?;
+    if candles.is_empty() {
+        return Err(FeedError::SchemaDrift(
+            "Kalshi history response contained zero candlesticks".into(),
+        ));
+    }
     let events = candles_to_events(&candles, settled_outcome, 0.01)?;
     let mut writer = DatasetWriter::create(output_path)?;
     for evt in events {
@@ -225,7 +230,7 @@ pub async fn fetch_kalshi_history(
     writer.finish()
 }
 
-/// Fetches Polymarket CLOB price history and writes a replayable NDJSON/gzip dataset.
+/// Fetches Polymarket Data API v2 price history and writes a replayable NDJSON/gzip dataset.
 pub async fn fetch_polymarket_history(
     client: &PolymarketClient,
     market_id: &str,
@@ -234,13 +239,112 @@ pub async fn fetch_polymarket_history(
     settled_outcome: Option<Outcome>,
     output_path: impl AsRef<Path>,
 ) -> Result<u64, FeedError> {
+    let end = chrono::Utc::now().timestamp();
+    fetch_polymarket_history_range(
+        client,
+        market_id,
+        token_id,
+        interval,
+        end.saturating_sub(7 * 86_400),
+        end,
+        settled_outcome,
+        output_path,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_polymarket_history_range(
+    client: &PolymarketClient,
+    market_id: &str,
+    token_id: &str,
+    interval: &str,
+    start_ts: i64,
+    end_ts: i64,
+    settled_outcome: Option<Outcome>,
+    output_path: impl AsRef<Path>,
+) -> Result<u64, FeedError> {
     let candles = client
-        .fetch_price_history(market_id, token_id, interval)
+        .fetch_price_history_range(market_id, token_id, interval, start_ts, end_ts)
         .await?;
+    if candles.is_empty() {
+        return Err(FeedError::SchemaDrift(
+            "Polymarket history response contained zero price points".into(),
+        ));
+    }
     let events = candles_to_events(&candles, settled_outcome, 0.01)?;
     let mut writer = DatasetWriter::create(output_path)?;
     for evt in events {
         writer.write_event(evt)?;
+    }
+    writer.finish()
+}
+
+/// Fetches both venue histories, merges them by time, then appends both settlements.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_paired_history(
+    kalshi: &KalshiClient,
+    polymarket: &PolymarketClient,
+    kalshi_series: &str,
+    kalshi_ticker: &str,
+    polymarket_market_id: &str,
+    polymarket_token_id: &str,
+    start_ts: i64,
+    end_ts: i64,
+    period_interval_mins: u32,
+    polymarket_interval: &str,
+    kalshi_settled: Outcome,
+    polymarket_settled: Outcome,
+    output_path: impl AsRef<Path>,
+) -> Result<u64, FeedError> {
+    let kalshi_candles = kalshi
+        .fetch_candlesticks(
+            kalshi_series,
+            kalshi_ticker,
+            start_ts,
+            end_ts,
+            period_interval_mins,
+        )
+        .await?;
+    let polymarket_candles = polymarket
+        .fetch_price_history_range(
+            polymarket_market_id,
+            polymarket_token_id,
+            polymarket_interval,
+            start_ts,
+            end_ts,
+        )
+        .await?;
+    if kalshi_candles.is_empty() || polymarket_candles.is_empty() {
+        return Err(FeedError::InvalidPayload(format!(
+            "paired fetch requires history from both venues (Kalshi={}, Polymarket={})",
+            kalshi_candles.len(),
+            polymarket_candles.len()
+        )));
+    }
+    let mut events = candles_to_events(&kalshi_candles, None, 0.01)?;
+    events.extend(candles_to_events(&polymarket_candles, None, 0.01)?);
+    events.sort_by_key(event_timestamp_ms);
+    let last_ts = events
+        .iter()
+        .map(event_timestamp_ms)
+        .max()
+        .unwrap_or(end_ts.saturating_mul(1_000));
+    events.push(FeedEvent::Settlement(SettlementEvent {
+        venue: strathub_core::Venue::Kalshi,
+        market_id: kalshi_ticker.to_string(),
+        winning_outcome: kalshi_settled,
+        timestamp_ms: last_ts.saturating_add(1_000),
+    }));
+    events.push(FeedEvent::Settlement(SettlementEvent {
+        venue: strathub_core::Venue::Polymarket,
+        market_id: polymarket_market_id.to_string(),
+        winning_outcome: polymarket_settled,
+        timestamp_ms: last_ts.saturating_add(2_000),
+    }));
+    let mut writer = DatasetWriter::create(output_path)?;
+    for event in events {
+        writer.write_event(event)?;
     }
     writer.finish()
 }

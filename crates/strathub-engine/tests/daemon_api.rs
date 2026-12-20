@@ -12,7 +12,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 fn samples_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/samples")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fixtures")
 }
 
 #[tokio::test]
@@ -91,7 +91,7 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v == "fed_rate_2025_sample.ndjson"));
+        .any(|v| v == "fed_rate_2025_synthetic.ndjson"));
 
     let strategies: Value = client
         .get(format!("{base}/api/strategies"))
@@ -179,7 +179,7 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
     let bt: Value = client
         .post(format!("{base}/api/backtest"))
         .json(&json!({
-            "dataset": "fed_rate_2025_sample.ndjson",
+            "dataset": "fed_rate_2025_synthetic.ndjson",
             "strategy_id": "cross_venue_arb",
             "params": { "min_edge_usd": 0.01 }
         }))
@@ -195,7 +195,7 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
     let opt: Value = client
         .post(format!("{base}/api/optimize"))
         .json(&json!({
-            "dataset": "fed_rate_2025_sample.ndjson",
+            "dataset": "fed_rate_2025_synthetic.ndjson",
             "strategy_id": "cross_venue_arb",
             "grids": [{ "name": "order_size", "values": [5.0, 10.0] }],
             "train_ratio": 0.7
@@ -227,7 +227,7 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
     assert!(first.contains("\"type\":\"engine_state\""));
 
     let mut feed =
-        ReplayFeed::from_path(samples_dir().join("fed_rate_2025_sample.ndjson")).unwrap();
+        ReplayFeed::from_path(samples_dir().join("fed_rate_2025_synthetic.ndjson")).unwrap();
     let processed = engine
         .run_feed(&mut feed, Some(Duration::from_millis(0)))
         .await

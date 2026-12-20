@@ -37,7 +37,7 @@ export function ParamOptimizerPanel() {
   const datasets = useEngineStore((s) => s.datasets);
   const addLog = useEngineStore((s) => s.addLog);
 
-  const availableDatasets = datasets.length > 0 ? datasets : ['fed_rate_2025_sample.ndjson'];
+  const availableDatasets = datasets.length > 0 ? datasets : ['fed_decision_dec_2026.ndjson.gz'];
 
   const [strategyId, setStrategyId] = useState<string | null>(strategies[0]?.id ?? null);
   const [dataset, setDataset] = useState<string | null>(availableDatasets[0]);
