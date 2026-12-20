@@ -1,16 +1,17 @@
 import { Card, Text, Button, Group } from '@mantine/core';
 import { useState } from 'react';
 import { notifications } from '@mantine/notifications';
-import { sendEngineCommand, setKillSwitch } from '../../api/engine';
+import { fetchEngineSnapshot, sendEngineCommand, setKillSwitch } from '../../api/engine';
 import { useEngineStore } from '../../state/engineStore';
 
 export function EngineControlPanel() {
   const [busy, setBusy] = useState(false);
+  const running = useEngineStore((s) => s.running);
   const killSwitchHalted = useEngineStore((s) => s.killSwitchHalted);
   const setEngineRuntimeState = useEngineStore((s) => s.setEngineRuntimeState);
-  const resetUi = useEngineStore((s) => s.reset);
+  const hydrateFromSnapshot = useEngineStore((s) => s.hydrateFromSnapshot);
 
-  const runCommand = async (cmd: 'pause_all' | 'resume_all' | 'reload_config') => {
+  const runCommand = async (cmd: 'pause_all' | 'resume_all') => {
     setBusy(true);
     try {
       await sendEngineCommand(cmd);
@@ -28,6 +29,26 @@ export function EngineControlPanel() {
       notifications.show({
         title: 'Engine command failed',
         message: String(err ?? 'Unknown error'),
+        color: 'red',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefreshState = async () => {
+    setBusy(true);
+    try {
+      hydrateFromSnapshot(await fetchEngineSnapshot());
+      notifications.show({
+        title: 'Engine state refreshed',
+        message: 'Current strategies, positions, fills, and runtime status loaded.',
+        color: 'blue',
+      });
+    } catch (err) {
+      notifications.show({
+        title: 'Could not refresh engine state',
+        message: String(err),
         color: 'red',
       });
     } finally {
@@ -71,12 +92,6 @@ export function EngineControlPanel() {
     }
   };
 
-  const handleResetUi = () => {
-    resetUi();
-    const { addLog } = useEngineStore.getState();
-    addLog('[ui] Cleared UI state');
-  };
-
   return (
     <Card withBorder radius="md" h="100%">
       <Text fw={500} mb="xs">
@@ -88,7 +103,7 @@ export function EngineControlPanel() {
           variant="light"
           color="yellow"
           onClick={() => runCommand('pause_all')}
-          disabled={busy}
+          disabled={busy || !running}
         >
           Pause all
         </Button>
@@ -97,7 +112,7 @@ export function EngineControlPanel() {
           variant="light"
           color="green"
           onClick={() => runCommand('resume_all')}
-          disabled={busy}
+          disabled={busy || running}
         >
           Resume all
         </Button>
@@ -105,10 +120,10 @@ export function EngineControlPanel() {
           size="xs"
           variant="light"
           color="blue"
-          onClick={() => runCommand('reload_config')}
+          onClick={handleRefreshState}
           disabled={busy}
         >
-          Reload state
+          Refresh state
         </Button>
       </Group>
 
@@ -121,14 +136,6 @@ export function EngineControlPanel() {
           disabled={busy}
         >
           {killSwitchHalted ? 'Reset Kill Switch' : 'Engage Kill Switch'}
-        </Button>
-        <Button
-          size="xs"
-          variant="outline"
-          color="red"
-          onClick={handleResetUi}
-        >
-          Clear UI state
         </Button>
       </Group>
     </Card>

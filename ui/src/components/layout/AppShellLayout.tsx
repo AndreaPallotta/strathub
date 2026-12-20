@@ -12,7 +12,6 @@ import {
   Badge,
   Stack,
   Divider,
-  ActionIcon,
   Tooltip,
   Paper,
 } from '@mantine/core';
@@ -24,7 +23,6 @@ import {
   IconRss,
   IconPlayerPlay,
   IconTerminal2,
-  IconRefresh,
   IconActivity,
   IconFlame,
   IconBellRinging,
@@ -43,7 +41,7 @@ type AppShellLayoutProps = {
 };
 
 export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLayoutProps) {
-  const [opened, { toggle }] = useDisclosure();
+  const [opened, { toggle, close }] = useDisclosure();
   const [appVersion, setAppVersion] = useState<AppVersionInfo>({
     version: '3.0.0-alpha.1',
     engine: 'strathub-engine',
@@ -64,6 +62,12 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
   }, []);
 
   const activeStrategiesCount = strategies.filter((s) => s.enabled).length;
+  const openPositionCount = positions.filter((position) => Math.abs(position.size) > 1e-9).length;
+
+  const handleNavChange = (tab: NavTab) => {
+    onTabChange(tab);
+    close();
+  };
 
   return (
     <AppShell
@@ -104,7 +108,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Overview Dashboard"
               leftSection={<IconDashboard size={18} stroke={1.5} />}
               active={activeTab === 'dashboard'}
-              onClick={() => onTabChange('dashboard')}
+              onClick={() => handleNavChange('dashboard')}
               variant="light"
               color="sky"
               style={{ borderRadius: 6 }}
@@ -113,7 +117,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Strategies & Tweaker"
               leftSection={<IconCpu size={18} stroke={1.5} />}
               active={activeTab === 'strategies'}
-              onClick={() => onTabChange('strategies')}
+              onClick={() => handleNavChange('strategies')}
               rightSection={
                 <Badge size="xs" variant="dot" color={activeStrategiesCount > 0 ? 'green' : 'gray'}>
                   {activeStrategiesCount} / {strategies.length}
@@ -127,11 +131,11 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Positions & PnL"
               leftSection={<IconBriefcase size={18} stroke={1.5} />}
               active={activeTab === 'positions'}
-              onClick={() => onTabChange('positions')}
+              onClick={() => handleNavChange('positions')}
               rightSection={
-                positions.length > 0 ? (
+                openPositionCount > 0 ? (
                   <Badge size="xs" color="blue" variant="filled">
-                    {positions.length}
+                    {openPositionCount}
                   </Badge>
                 ) : null
               }
@@ -143,10 +147,10 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Data Feeds"
               leftSection={<IconRss size={18} stroke={1.5} />}
               active={activeTab === 'feeds'}
-              onClick={() => onTabChange('feeds')}
+              onClick={() => handleNavChange('feeds')}
               rightSection={
                 <Badge size="xs" color="teal" variant="light">
-                  Live / Recorded
+                  Recorded datasets
                 </Badge>
               }
               variant="light"
@@ -157,7 +161,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Backtest Engine"
               leftSection={<IconPlayerPlay size={18} stroke={1.5} />}
               active={activeTab === 'backtest'}
-              onClick={() => onTabChange('backtest')}
+              onClick={() => handleNavChange('backtest')}
               variant="light"
               color="sky"
               style={{ borderRadius: 6 }}
@@ -166,7 +170,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Parameter Optimizer"
               leftSection={<IconFlame size={18} stroke={1.5} color="#f59e0b" />}
               active={activeTab === 'optimizer'}
-              onClick={() => onTabChange('optimizer')}
+              onClick={() => handleNavChange('optimizer')}
               variant="light"
               color="amber"
               style={{ borderRadius: 6 }}
@@ -175,7 +179,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="Webhook Alerts"
               leftSection={<IconBellRinging size={18} stroke={1.5} color="#a855f7" />}
               active={activeTab === 'webhooks'}
-              onClick={() => onTabChange('webhooks')}
+              onClick={() => handleNavChange('webhooks')}
               variant="light"
               color="violet"
               style={{ borderRadius: 6 }}
@@ -184,7 +188,7 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               label="System Logs"
               leftSection={<IconTerminal2 size={18} stroke={1.5} />}
               active={activeTab === 'logs'}
-              onClick={() => onTabChange('logs')}
+              onClick={() => handleNavChange('logs')}
               variant="light"
               color="sky"
               style={{ borderRadius: 6 }}
@@ -203,11 +207,6 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               <Badge size="sm" color="blue" variant="filled">
                 Paper Trading
               </Badge>
-              <Tooltip label="Headless strathub-engine daemon">
-                <ActionIcon size="xs" variant="subtle" color="gray">
-                  <IconRefresh size={14} />
-                </ActionIcon>
-              </Tooltip>
             </Group>
           </Paper>
         </AppShellSection>

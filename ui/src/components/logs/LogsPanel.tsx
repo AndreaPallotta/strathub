@@ -1,13 +1,13 @@
 import { Card, Text, ScrollArea, Group, Switch, Slider, SegmentedControl, ActionIcon, Tooltip } from '@mantine/core';
 import { IconCopy, IconCheck } from '@tabler/icons-react';
+import { notifications } from '@mantine/notifications';
 import { useEngineStore } from '../../state/engineStore';
 import { useEffect, useRef, useState, useMemo } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
 
-type LogFilter = 'all' | 'info' | 'warn' | 'error' | 'tauri';
+type LogFilter = 'all' | 'info' | 'warn' | 'error';
 
 function getLogColor(line: string): string {
-  if (line.includes('[tauri]')) return 'dimmed';
   if (line.includes('[ERROR]') || line.includes('[error]')) return 'red';
   if (line.includes('[WARN]') || line.includes('[warning]')) return 'orange';
   if (line.includes('[SUCCESS]')) return 'green';
@@ -24,8 +24,8 @@ export function LogsPanel() {
     prefs.autoScrollLogs ?? true
   );
 
-  const [height, setHeight] = useState<number>(
-    typeof prefs.logsHeight === 'number' ? prefs.logsHeight : 280,
+  const [height, setHeight] = useState<number>(() =>
+    Math.max(180, Math.min(500, prefs.logsHeight ?? 280))
   );
   const [filter, setFilter] = useState<LogFilter>('all');
   const [copied, setCopied] = useState(false);
@@ -34,7 +34,6 @@ export function LogsPanel() {
 
   const filteredLogs = useMemo(() => {
     return logs.filter((line) => {
-      if (filter === 'tauri') return line.includes('[tauri]');
       if (filter === 'error') return line.includes('[ERROR]') || line.includes('[error]');
       if (filter === 'warn') return line.includes('[WARN]') || line.includes('[warning]');
       if (filter === 'info') return line.includes('[INFO]') || line.includes('[info]') || line.includes('[CRITICAL]');
@@ -58,10 +57,18 @@ export function LogsPanel() {
     savePrefs({ logsHeight: value });
   };
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(logs.join('\n'));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(logs.join('\n'));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      notifications.show({
+        title: 'Could not copy logs',
+        message: String(err),
+        color: 'red',
+      });
+    }
   };
 
   return (
@@ -78,7 +85,6 @@ export function LogsPanel() {
               { label: 'Info', value: 'info' },
               { label: 'Warn', value: 'warn' },
               { label: 'Error', value: 'error' },
-              { label: 'Tauri', value: 'tauri' },
             ]}
           />
         </Group>
