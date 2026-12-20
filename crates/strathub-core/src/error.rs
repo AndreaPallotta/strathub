@@ -61,4 +61,10 @@ pub enum CoreError {
         value: f64,
         reason: String,
     },
+
+    #[error("I/O error: {0}")]
+    Io(String),
+
+    #[error("serialization error: {0}")]
+    Serialization(String),
 }

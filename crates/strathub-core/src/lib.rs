@@ -1,5 +1,6 @@
 //! Core domain models, simulation, strategy traits, and backtesting for StratHub v3.
 
+pub mod backtest;
 pub mod error;
 pub mod fees;
 pub mod ledger;
@@ -7,6 +8,10 @@ pub mod simulator;
 pub mod strategies;
 pub mod strategy;
 pub mod types;
+
+pub use backtest::{
+    BacktestConfig, BacktestEngine, BacktestEvent, BacktestMetrics, BacktestReport, EquityPoint,
+};
 
 pub use error::CoreError;
 pub use fees::{FeeSchedule, LiquidityRole};

@@ -24,7 +24,7 @@ pub use recorder::{
     candles_to_events, event_timestamp_ms, fetch_kalshi_history, fetch_polymarket_history,
     record_feed, DatasetWriter, RecordedEvent,
 };
-pub use replay::{load_recorded_events, ReplayFeed};
+pub use replay::{load_recorded_events, to_backtest_events, ReplayFeed};
 pub use retry::{get_text_with_retry, RetryPolicy};
 pub use types::{check_staleness, CandlePoint, FeedEvent, MarketFeed, MarketMetadata, TradeTick};
 
