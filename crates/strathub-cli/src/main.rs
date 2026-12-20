@@ -1,3 +1,6 @@
+mod backtest_cmd;
+
+use backtest_cmd::{run_backtest_cmd, run_optimize_cmd, CliStrategy};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -88,6 +91,42 @@ enum Command {
     InspectDataset {
         /// Path to recorded dataset file
         path: PathBuf,
+    },
+    /// Run a deterministic event-driven backtest on a recorded dataset
+    Backtest {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliStrategy::Arb)]
+        strategy: CliStrategy,
+        #[arg(long, default_value = "KXFED-25DEC-T425")]
+        kalshi_market: String,
+        #[arg(long, default_value = "pm-fed-dec-2025")]
+        poly_market: String,
+        #[arg(long, default_value_t = 10_000.0)]
+        initial_cash: f64,
+        #[arg(long, default_value_t = 5_000.0)]
+        max_exposure: f64,
+        #[arg(long = "param")]
+        params: Vec<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Run parallel rayon walk-forward parameter optimization
+    Optimize {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliStrategy::Arb)]
+        strategy: CliStrategy,
+        #[arg(long, default_value = "KXFED-25DEC-T425")]
+        kalshi_market: String,
+        #[arg(long, default_value = "pm-fed-dec-2025")]
+        poly_market: String,
+        #[arg(long = "grid", required = true)]
+        grids: Vec<String>,
+        #[arg(long, default_value_t = 0.70)]
+        train_ratio: f64,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
     },
 }
 
@@ -242,6 +281,42 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             };
             Ok(format!("recorded {count} event(s) to {}", output.display()))
         }
+        Some(Command::Backtest {
+            dataset,
+            strategy,
+            kalshi_market,
+            poly_market,
+            initial_cash,
+            max_exposure,
+            params,
+            output,
+        }) => run_backtest_cmd(
+            &dataset,
+            strategy,
+            &kalshi_market,
+            &poly_market,
+            initial_cash,
+            max_exposure,
+            &params,
+            output.as_deref(),
+        ),
+        Some(Command::Optimize {
+            dataset,
+            strategy,
+            kalshi_market,
+            poly_market,
+            grids,
+            train_ratio,
+            top,
+        }) => run_optimize_cmd(
+            &dataset,
+            strategy,
+            &kalshi_market,
+            &poly_market,
+            &grids,
+            train_ratio,
+            top,
+        ),
     }
 }
 
@@ -419,5 +494,51 @@ mod tests {
         assert!(msg.contains("wrote 2 event(s)"));
         assert!(req.contains("start_ts=100"));
         assert!(req.contains("end_ts=200"));
+    }
+
+    #[tokio::test]
+    async fn backtest_and_optimize_run_on_checked_in_sample() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/samples/fed_rate_2025_sample.ndjson");
+        let artifact =
+            std::env::temp_dir().join(format!("strathub_cli_bt_{}.json.gz", std::process::id()));
+
+        let bt = run_cli(Cli {
+            command: Some(Command::Backtest {
+                dataset: sample.clone(),
+                strategy: CliStrategy::Arb,
+                kalshi_market: "KXFED-25DEC-T425".to_string(),
+                poly_market: "pm-fed-dec-2025".to_string(),
+                initial_cash: 10_000.0,
+                max_exposure: 5_000.0,
+                params: vec!["min_edge_usd=0.01".to_string(), "order_size=10".to_string()],
+                output: Some(artifact.clone()),
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(bt.contains("Cross-Venue Binary Arbitrage"));
+        assert!(bt.contains("artifact:"));
+        assert!(artifact.exists());
+        let _ = std::fs::remove_file(&artifact);
+
+        let opt = run_cli(Cli {
+            command: Some(Command::Optimize {
+                dataset: sample,
+                strategy: CliStrategy::Arb,
+                kalshi_market: "KXFED-25DEC-T425".to_string(),
+                poly_market: "pm-fed-dec-2025".to_string(),
+                grids: vec![
+                    "min_edge_usd:0.01:0.03:0.01".to_string(),
+                    "order_size:5:10:5".to_string(),
+                ],
+                train_ratio: 0.70,
+                top: 3,
+            }),
+        })
+        .await
+        .unwrap();
+        assert!(opt.contains("6 candidate(s)"));
+        assert!(opt.contains("#1 score="));
     }
 }

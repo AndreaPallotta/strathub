@@ -6,6 +6,21 @@ use flate2::read::GzDecoder;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use strathub_core::BacktestEvent;
+
+/// Converts recorded feed events into backtest events (orderbook snapshots and settlements).
+pub fn to_backtest_events(records: &[RecordedEvent]) -> Vec<BacktestEvent> {
+    records
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            FeedEvent::OrderBookSnapshot(book) => {
+                Some(BacktestEvent::OrderBookSnapshot(book.clone()))
+            }
+            FeedEvent::Settlement(ev) => Some(BacktestEvent::Settlement(ev.clone())),
+            FeedEvent::TradeTick(_) => None,
+        })
+        .collect()
+}
 
 /// Loads recorded events from a plain `.ndjson` or gzip-compressed `.ndjson.gz` file
 /// and sorts them stably by `(timestamp_ms, seq)` for deterministic replay.
