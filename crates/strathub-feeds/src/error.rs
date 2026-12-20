@@ -37,4 +37,7 @@ pub enum FeedError {
 
     #[error("pair mapping not found for '{0}'")]
     PairNotFound(String),
+
+    #[error("I/O error: {0}")]
+    Io(String),
 }
