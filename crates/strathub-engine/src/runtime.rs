@@ -142,14 +142,20 @@ impl EngineHandle {
             .tracked_games = games.into_iter().map(TrackedGame::new).collect();
     }
 
-    pub fn update_game_states(&self, states: &[strathub_feeds::game_state::GameState]) {
+    pub fn update_game_states(
+        &self,
+        event_keys: &[String],
+        states: &[strathub_feeds::game_state::GameState],
+    ) {
         for game in &mut self
             .inner
             .lock()
             .expect("engine mutex poisoned")
             .tracked_games
         {
-            game.update(states);
+            if event_keys.contains(&game.pair.event_key) {
+                game.update(states);
+            }
         }
     }
 

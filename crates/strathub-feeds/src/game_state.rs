@@ -1,6 +1,6 @@
 use crate::FeedError;
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -30,11 +30,7 @@ pub struct GameState {
 
 #[async_trait]
 pub trait GameStateProvider: Send + Sync {
-    async fn scoreboard(
-        &self,
-        start: NaiveDate,
-        end: NaiveDate,
-    ) -> Result<Vec<GameState>, FeedError>;
+    async fn scoreboard(&self, date: NaiveDate) -> Result<Vec<GameState>, FeedError>;
 }
 
 pub struct EspnNflScoreboard(reqwest::Client);
@@ -51,12 +47,8 @@ impl EspnNflScoreboard {
 
 #[async_trait]
 impl GameStateProvider for EspnNflScoreboard {
-    async fn scoreboard(
-        &self,
-        start: NaiveDate,
-        end: NaiveDate,
-    ) -> Result<Vec<GameState>, FeedError> {
-        let dates = format!("{}-{}", start.format("%Y%m%d"), end.format("%Y%m%d"));
+    async fn scoreboard(&self, date: NaiveDate) -> Result<Vec<GameState>, FeedError> {
+        let dates = date.format("%Y%m%d").to_string();
         let response = self
             .0
             .get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard")
@@ -82,9 +74,14 @@ impl GameStateProvider for EspnNflScoreboard {
 }
 
 fn parse_game(event: &Value, observed_at_ms: i64) -> Option<GameState> {
-    let scheduled_start_ms = DateTime::parse_from_rfc3339(event["date"].as_str()?)
-        .ok()?
-        .timestamp_millis();
+    let date = event["date"].as_str()?;
+    let scheduled_start_ms = DateTime::parse_from_rfc3339(date)
+        .map(|date| date.timestamp_millis())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%MZ")
+                .map(|date| date.and_utc().timestamp_millis())
+        })
+        .ok()?;
     let competition = event["competitions"].as_array()?.first()?;
     let competitors = competition["competitors"].as_array()?;
     let side = |name| {

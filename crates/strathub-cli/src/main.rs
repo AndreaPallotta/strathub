@@ -614,30 +614,29 @@ async fn poll_nfl_scores(engine: EngineHandle, pairs: Vec<strathub_feeds::NflMar
         eprintln!("Could not initialize the ESPN scoreboard client");
         return;
     };
-    let mut dates: Vec<_> = pairs
-        .iter()
-        .filter_map(|pair| chrono::DateTime::from_timestamp_millis(pair.kickoff_ms))
-        .map(|kickoff| (kickoff - chrono::TimeDelta::hours(5)).date_naive())
-        .collect();
-    dates.sort_unstable();
-    let (Some(&first), Some(&last)) = (dates.first(), dates.last()) else {
-        return;
-    };
+    let mut days = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for pair in pairs {
+        if let Some(kickoff) = chrono::DateTime::from_timestamp_millis(pair.kickoff_ms) {
+            let date = (kickoff - chrono::TimeDelta::hours(5)).date_naive();
+            days.entry(date).or_default().push(pair.event_key);
+        }
+    }
     let mut interval = tokio::time::interval(Duration::from_secs(10));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut unavailable = false;
+    let mut unavailable = BTreeSet::new();
     loop {
         interval.tick().await;
-        match provider.scoreboard(first, last).await {
-            Ok(states) => {
-                unavailable = false;
-                engine.update_game_states(&states);
+        for (&date, keys) in &days {
+            match provider.scoreboard(date).await {
+                Ok(states) => {
+                    unavailable.remove(&date);
+                    engine.update_game_states(keys, &states);
+                }
+                Err(_) if unavailable.insert(date) => {
+                    eprintln!("ESPN scoreboard unavailable for {date}. The next poll will retry.");
+                }
+                Err(_) => {}
             }
-            Err(_) if !unavailable => {
-                unavailable = true;
-                eprintln!("ESPN scoreboard unavailable. Retrying in 10 seconds.");
-            }
-            Err(_) => {}
         }
     }
 }
