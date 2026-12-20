@@ -10,7 +10,8 @@ use strathub_core::Outcome;
 use strathub_feeds::{
     fetch_kalshi_history, fetch_polymarket_history, load_recorded_events, record_feed, FeedEvent,
     KalshiClient, KalshiPollingFeed, PolymarketClient, PolymarketWsFeed, RetryPolicy,
-    KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
+    KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL, POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL,
+    POLYMARKET_WS_URL,
 };
 
 #[derive(Debug, Parser)]
@@ -250,7 +251,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 CliVenue::Polymarket => {
                     let url = base_url.unwrap_or_else(|| POLYMARKET_CLOB_URL.to_string());
                     let client = PolymarketClient::with_urls(POLYMARKET_GAMMA_URL, url, retry)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                        .with_data_api_url(POLYMARKET_DATA_API_URL);
                     let tok = token_id
                         .ok_or_else(|| "--token-id is required for polymarket fetch".to_string())?;
                     fetch_polymarket_history(&client, &market, &tok, &interval, outcome, &output)

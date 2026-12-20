@@ -35,6 +35,9 @@ pub enum FeedError {
     #[error("invalid market payload: {0}")]
     InvalidPayload(String),
 
+    #[error("market data schema drift: {0}")]
+    SchemaDrift(String),
+
     #[error("pair mapping not found for '{0}'")]
     PairNotFound(String),
 

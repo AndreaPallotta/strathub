@@ -17,6 +17,8 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 pub const POLYMARKET_GAMMA_URL: &str = "https://gamma-api.polymarket.com";
 /// Public Polymarket CLOB orderbook & price history REST base URL.
 pub const POLYMARKET_CLOB_URL: &str = "https://clob.polymarket.com";
+/// Public Polymarket Data API v2 base URL for historical price series.
+pub const POLYMARKET_DATA_API_URL: &str = "https://data-api.polymarket.com";
 /// Public Polymarket CLOB market WebSocket endpoint.
 pub const POLYMARKET_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
@@ -205,13 +207,21 @@ pub fn parse_clob_orderbook(
 #[derive(Deserialize)]
 struct PriceHistoryResponse {
     #[serde(default)]
-    history: Vec<PriceHistoryPoint>,
+    data: Vec<Value>,
+    #[serde(default)]
+    history: Vec<Value>,
+    #[serde(default)]
+    pagination: Option<PriceHistoryPagination>,
 }
 
-#[derive(Deserialize)]
-struct PriceHistoryPoint {
-    t: i64,
-    p: f64,
+#[derive(Deserialize, Default)]
+struct PriceHistoryPagination {
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 /// Parses a Polymarket CLOB `/prices-history` response into [`CandlePoint`] records.
@@ -221,19 +231,55 @@ pub fn parse_clob_price_history(
 ) -> Result<Vec<CandlePoint>, FeedError> {
     let parsed: PriceHistoryResponse =
         serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
-    let mut out = Vec::with_capacity(parsed.history.len());
-    for pt in parsed.history {
+    let points = if parsed.data.is_empty() {
+        parsed.history
+    } else {
+        parsed.data
+    };
+    if points.is_empty() && v2_has_unrecognized_payload(json) {
+        return Err(FeedError::SchemaDrift(
+            "Polymarket price history response has no recognized data/history records".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(points.len());
+    for pt in points {
+        let timestamp = pt.get("timestamp").or_else(|| pt.get("t")).ok_or_else(|| {
+            FeedError::SchemaDrift("Polymarket history point missing timestamp".into())
+        })?;
+        let price = pt.get("price").or_else(|| pt.get("p")).ok_or_else(|| {
+            FeedError::SchemaDrift("Polymarket history point missing price".into())
+        })?;
         out.push(CandlePoint {
             venue: Venue::Polymarket,
             market_id: market_id.to_string(),
-            timestamp_ms: normalize_timestamp_ms(pt.t),
+            timestamp_ms: parse_timestamp_value(Some(timestamp)),
             yes_bid_close: None,
             yes_ask_close: None,
-            last_price: Some(Price::new(pt.p)?),
+            last_price: Some(Price::new(parse_f64_value(price)?)?),
             volume: 0.0,
         });
     }
     Ok(out)
+}
+
+fn v2_has_unrecognized_payload(json: &str) -> bool {
+    serde_json::from_str::<Value>(json)
+        .map(|v| {
+            !v.as_object()
+                .is_some_and(|o| o.contains_key("data") || o.contains_key("history"))
+        })
+        .unwrap_or(false)
+}
+
+fn parse_history_page(
+    json: &str,
+    market_id: &str,
+) -> Result<(Vec<CandlePoint>, Option<String>, bool), FeedError> {
+    let parsed: PriceHistoryResponse =
+        serde_json::from_str(json).map_err(|e| FeedError::Json(e.to_string()))?;
+    let candles = parse_clob_price_history(market_id, json)?;
+    let pagination = parsed.pagination.unwrap_or_default();
+    Ok((candles, pagination.next_cursor, pagination.has_more))
 }
 
 /// Builds the JSON subscription frame expected by the Polymarket CLOB market WebSocket.
@@ -329,6 +375,7 @@ pub struct PolymarketClient {
     http: reqwest::Client,
     gamma_url: String,
     clob_url: String,
+    data_api_url: String,
     retry: RetryPolicy,
 }
 
@@ -354,8 +401,14 @@ impl PolymarketClient {
             http,
             gamma_url: gamma_url.into().trim_end_matches('/').to_string(),
             clob_url: clob_url.into().trim_end_matches('/').to_string(),
+            data_api_url: POLYMARKET_DATA_API_URL.to_string(),
             retry,
         })
+    }
+
+    pub fn with_data_api_url(mut self, url: impl Into<String>) -> Self {
+        self.data_api_url = url.into().trim_end_matches('/').to_string();
+        self
     }
 
     pub async fn list_gamma_markets(
@@ -388,13 +441,62 @@ impl PolymarketClient {
         token_id: &str,
         interval: &str,
     ) -> Result<Vec<CandlePoint>, FeedError> {
-        let url = format!(
-            "{}/prices-history?market={token_id}&interval={interval}",
-            self.clob_url
-        );
-        let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
-        parse_clob_price_history(market_id, &body)
+        let bucket_seconds = match interval {
+            "1m" => 60,
+            "5m" => 300,
+            "15m" => 900,
+            "1h" => 3600,
+            "4h" => 14400,
+            "1d" => 86400,
+            other => {
+                return Err(FeedError::InvalidPayload(format!(
+                    "unsupported Polymarket history interval '{other}'"
+                )))
+            }
+        };
+        let mut cursor: Option<String> = None;
+        let mut offset: Option<u64> = None;
+        let mut all = Vec::new();
+        loop {
+            let end = chrono::Utc::now().timestamp();
+            let start = end.saturating_sub(7 * 86_400);
+            let mut url = format!("{}/v2/prices-history?token_id={token_id}&bucket_seconds={bucket_seconds}&start={start}&end={end}", self.data_api_url);
+            if let Some(c) = cursor.as_deref() {
+                url.push_str("&cursor=");
+                url.push_str(
+                    &c.replace('+', "%2B")
+                        .replace('/', "%2F")
+                        .replace('=', "%3D"),
+                );
+            }
+            if let Some(o) = offset {
+                url.push_str(&format!("&offset={o}"));
+            }
+            let body =
+                get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+            let (mut page, next, has_more) = parse_history_page(&body, market_id)?;
+            all.append(&mut page);
+            if !has_more {
+                break;
+            }
+            if let Some(next) = next.filter(|s| !s.is_empty()) {
+                cursor = Some(next);
+            } else if let Some(next) = parse_history_offset(&body) {
+                offset = Some(next);
+            } else {
+                return Err(FeedError::SchemaDrift(
+                    "Polymarket pagination says has_more without next_cursor/offset".into(),
+                ));
+            }
+        }
+        Ok(all)
     }
+}
+
+fn parse_history_offset(json: &str) -> Option<u64> {
+    let parsed = serde_json::from_str::<PriceHistoryResponse>(json).ok()?;
+    let pagination = parsed.pagination?;
+    Some(pagination.offset?.saturating_add(parsed.data.len() as u64))
 }
 
 /// Live WebSocket [`MarketFeed`] connected to Polymarket's public CLOB market channel.
