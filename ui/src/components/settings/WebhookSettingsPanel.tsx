@@ -12,7 +12,7 @@ import {
 import { notifications } from '@mantine/notifications';
 import { IconBrandDiscord, IconBrandSlack, IconSend } from '@tabler/icons-react';
 import { useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { sendTestWebhook } from '../../api/engine';
 
 export function WebhookSettingsPanel() {
   const [slackUrl, setSlackUrl] = useState('');
@@ -28,7 +28,7 @@ export function WebhookSettingsPanel() {
     if (!slackUrl) return;
     setTestingSlack(true);
     try {
-      await invoke('send_test_webhook', { url: slackUrl, platform: 'Slack' });
+      await sendTestWebhook(slackUrl, 'slack');
       notifications.show({
         title: 'Slack Webhook Test Sent',
         message: 'Successfully dispatched test notification payload to Slack',
@@ -49,7 +49,7 @@ export function WebhookSettingsPanel() {
     if (!discordUrl) return;
     setTestingDiscord(true);
     try {
-      await invoke('send_test_webhook', { url: discordUrl, platform: 'Discord' });
+      await sendTestWebhook(discordUrl, 'discord');
       notifications.show({
         title: 'Discord Webhook Test Sent',
         message: 'Successfully dispatched test notification payload to Discord',
@@ -78,7 +78,6 @@ export function WebhookSettingsPanel() {
       </Group>
 
       <Stack gap="md">
-        {/* Slack Section */}
         <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
           <Group justify="space-between" mb="xs">
             <Group gap="xs">
@@ -107,7 +106,6 @@ export function WebhookSettingsPanel() {
           />
         </Paper>
 
-        {/* Discord Section */}
         <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
           <Group justify="space-between" mb="xs">
             <Group gap="xs">
@@ -136,7 +134,6 @@ export function WebhookSettingsPanel() {
           />
         </Paper>
 
-        {/* Notification Trigger Options */}
         <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
           <Text size="xs" fw={600} mb="xs" c="dimmed">
             Notification Trigger Preferences
