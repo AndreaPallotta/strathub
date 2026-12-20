@@ -65,6 +65,12 @@ enum Command {
         /// Discover and subscribe to eligible NFL games.
         #[arg(long)]
         nfl: bool,
+        /// Rank NFL contracts using the scoreboard and a simple fair-value model.
+        #[arg(long, requires = "nfl")]
+        nfl_fair_value: bool,
+        /// Simulate qualifying NFL fair-value entries after an execution delay.
+        #[arg(long, requires = "nfl_fair_value")]
+        nfl_paper_fills: bool,
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=16))]
         max_games: u8,
         #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
@@ -400,6 +406,8 @@ fn engine_for_dataset(
 async fn run_shadow(
     manual_pair: Option<(String, String, String, String)>,
     max_games: u8,
+    nfl_fair_value: bool,
+    nfl_paper_fills: bool,
     duration_minutes: u64,
     kalshi_poll_interval_ms: u64,
     initial_cash_usd: f64,
@@ -467,12 +475,16 @@ async fn run_shadow(
                 );
             }
             let engine = EngineHandle::new(config).map_err(|e| e.to_string())?;
-            let strategy = strathub_core::MeanReversionMmStrategy::new(
-                "mean_reversion_mm",
-                Default::default(),
-            )
-            .map_err(|e| e.to_string())?;
-            engine.register_strategy(Box::new(strategy), true);
+            if nfl_fair_value {
+                engine.enable_nfl_fair_value(nfl_paper_fills);
+            } else {
+                let strategy = strathub_core::MeanReversionMmStrategy::new(
+                    "mean_reversion_mm",
+                    Default::default(),
+                )
+                .map_err(|e| e.to_string())?;
+                engine.register_strategy(Box::new(strategy), true);
+            }
             let tickers = games.iter().map(|g| g.kalshi_market_id.clone()).collect();
             let summary = games
                 .iter()
@@ -604,6 +616,9 @@ async fn run_shadow(
         event_count,
     );
     println!("{report}");
+    if let Some(candidates) = engine.nfl_candidate_report() {
+        println!("{candidates}");
+    }
     let _ = tokio::signal::ctrl_c().await;
     server_task.abort();
     Ok("Shadow dashboard stopped".to_string())
@@ -972,6 +987,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::Shadow {
             nfl: _,
             max_games,
+            nfl_fair_value,
+            nfl_paper_fills,
             kalshi_market,
             polymarket_market,
             polymarket_yes_token,
@@ -994,6 +1011,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             run_shadow(
                 manual_pair,
                 max_games,
+                nfl_fair_value,
+                nfl_paper_fills,
                 duration_minutes,
                 kalshi_poll_interval_ms,
                 initial_cash_usd,

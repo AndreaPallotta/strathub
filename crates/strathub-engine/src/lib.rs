@@ -3,6 +3,7 @@
 pub mod api;
 pub mod jobs;
 pub mod metrics;
+mod nfl_fair;
 pub mod python_worker;
 pub mod runtime;
 pub mod sports;
