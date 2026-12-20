@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod kalshi;
+pub mod paired;
 pub mod pairs;
 pub mod polymarket;
 pub mod recorder;
@@ -14,6 +15,7 @@ pub use kalshi::{
     parse_candlesticks_response, parse_markets_response, parse_orderbook_response,
     parse_trades_response, KalshiClient, KalshiPollingFeed, KALSHI_DEFAULT_BASE_URL,
 };
+pub use paired::PairedMarketFeed;
 pub use pairs::{MarketPair, PairRegistry};
 pub use polymarket::{
     build_clob_ws_subscribe_payload, parse_clob_orderbook, parse_clob_price_history,

@@ -183,6 +183,16 @@ impl Strategy for CrossVenueArbStrategy {
                 description: "Minimum remaining ms before expiry to open new arbitrage pairs"
                     .to_string(),
             },
+            ParamSpec {
+                name: "max_pair_age_ms".to_string(),
+                default_value: 30_000.0,
+                min: 1_000.0,
+                max: 300_000.0,
+                step: 1_000.0,
+                description:
+                    "Maximum timestamp difference allowed between the two live venue books"
+                        .to_string(),
+            },
         ]
     }
 
@@ -225,6 +235,10 @@ impl Strategy for CrossVenueArbStrategy {
         else {
             return Vec::new();
         };
+        let max_pair_age_ms = self.params.get("max_pair_age_ms", 30_000.0) as u64;
+        if k_book.timestamp_ms.abs_diff(p_book.timestamp_ms) > max_pair_age_ms {
+            return Vec::new();
+        }
 
         let leg_kp = self.try_pair(
             ctx,
