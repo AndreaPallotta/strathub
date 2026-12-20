@@ -4,6 +4,7 @@ pub mod backtest;
 pub mod error;
 pub mod fees;
 pub mod ledger;
+pub mod optimizer;
 pub mod simulator;
 pub mod strategies;
 pub mod strategy;
@@ -16,6 +17,10 @@ pub use backtest::{
 pub use error::CoreError;
 pub use fees::{FeeSchedule, LiquidityRole};
 pub use ledger::{AccountLedger, Position, PositionKey, SettlementEvent, SettlementRecord};
+pub use optimizer::{
+    OptimizationCandidate, OptimizationConfig, OptimizationReport, ParamGridAxis,
+    ParameterOptimizer,
+};
 pub use simulator::ExecutionSimulator;
 pub use strategies::{CrossVenueArbStrategy, MeanReversionMmStrategy};
 pub use strategy::{DrawdownKillSwitch, ParamSpec, Strategy, StrategyContext, StrategyParams};
