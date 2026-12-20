@@ -24,45 +24,26 @@ export function WebhookSettingsPanel() {
   const [testingSlack, setTestingSlack] = useState(false);
   const [testingDiscord, setTestingDiscord] = useState(false);
 
-  const handleTestSlack = async () => {
-    if (!slackUrl) return;
-    setTestingSlack(true);
+  const handleTestWebhook = async (platform: 'slack' | 'discord', url: string) => {
+    if (!url) return;
+    const setTesting = platform === 'slack' ? setTestingSlack : setTestingDiscord;
+    const label = platform === 'slack' ? 'Slack' : 'Discord';
+    setTesting(true);
     try {
-      await sendTestWebhook(slackUrl, 'slack');
+      await sendTestWebhook(url, platform);
       notifications.show({
-        title: 'Slack Webhook Test Sent',
-        message: 'Successfully dispatched test notification payload to Slack',
+        title: `${label} Webhook Test Sent`,
+        message: `Successfully dispatched test notification payload to ${label}`,
         color: 'green',
       });
     } catch (err) {
       notifications.show({
-        title: 'Slack Test Failed',
+        title: `${label} Test Failed`,
         message: String(err),
         color: 'red',
       });
     } finally {
-      setTestingSlack(false);
-    }
-  };
-
-  const handleTestDiscord = async () => {
-    if (!discordUrl) return;
-    setTestingDiscord(true);
-    try {
-      await sendTestWebhook(discordUrl, 'discord');
-      notifications.show({
-        title: 'Discord Webhook Test Sent',
-        message: 'Successfully dispatched test notification payload to Discord',
-        color: 'green',
-      });
-    } catch (err) {
-      notifications.show({
-        title: 'Discord Test Failed',
-        message: String(err),
-        color: 'red',
-      });
-    } finally {
-      setTestingDiscord(false);
+      setTesting(false);
     }
   };
 
@@ -91,7 +72,7 @@ export function WebhookSettingsPanel() {
               variant="light"
               color="pink"
               leftSection={<IconSend size={14} />}
-              onClick={handleTestSlack}
+              onClick={() => handleTestWebhook('slack', slackUrl)}
               disabled={!slackUrl}
               loading={testingSlack}
             >
@@ -119,7 +100,7 @@ export function WebhookSettingsPanel() {
               variant="light"
               color="indigo"
               leftSection={<IconSend size={14} />}
-              onClick={handleTestDiscord}
+              onClick={() => handleTestWebhook('discord', discordUrl)}
               disabled={!discordUrl}
               loading={testingDiscord}
             >

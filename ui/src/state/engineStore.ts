@@ -36,7 +36,7 @@ function savePersistedBacktests(runs: BacktestRun[]) {
   }
 }
 
-export interface EngineRuntimeState {
+interface EngineRuntimeState {
   mode?: TradingMode;
   running?: boolean;
   killSwitchHalted?: boolean;

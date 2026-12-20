@@ -7,7 +7,6 @@ const derivedWsUrl = wsBase
   ? `${wsBase.replace(/\/+$/, '')}/ws`
   : `${engineBase.replace(/^http/, 'ws')}/ws`;
 
-export const ENGINE_API_URL = engineBase;
 export const API_BASE_URL = `${engineBase}/api`;
 export const WS_BASE_URL = wsBase ?? engineBase.replace(/^http/, 'ws');
 

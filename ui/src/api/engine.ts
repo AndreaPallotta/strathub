@@ -32,7 +32,7 @@ export interface ParamGridAxis {
   values: number[];
 }
 
-export interface RunOptimizationPayload {
+interface RunOptimizationPayload {
   strategy_id: string;
   dataset: string;
   kalshi_market?: string;
