@@ -1,5 +1,9 @@
 //! Headless live paper-trading engine daemon for StratHub v3.
 
+pub mod python_worker;
+
+pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
+
 use strathub_core::CrateInfo;
 
 /// Combined metadata describing the StratHub engine workspace stack.
