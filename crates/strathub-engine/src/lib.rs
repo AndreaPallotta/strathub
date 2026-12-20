@@ -2,11 +2,13 @@
 
 pub mod metrics;
 pub mod python_worker;
+pub mod runtime;
 pub mod types;
 pub mod webhooks;
 
 pub use metrics::{ProcessMetrics, ProcessMonitor};
 pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
+pub use runtime::EngineHandle;
 pub use types::{
     BacktestJobRequest, EngineConfig, EngineEvent, EngineSnapshot, LogEntry, OptimizeJobRequest,
     StrategySummary, TradingMode,
