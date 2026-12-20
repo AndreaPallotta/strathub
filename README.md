@@ -1,135 +1,80 @@
-# StratHub 2.0 ⚡
+# StratHub v3
 
-> [!WARNING]
-> **EDUCATIONAL & EXPERIMENTAL USE ONLY**
-> StratHub 2.0 is a personal hobby project created strictly for educational, research, and paper-trading simulation purposes. **It is NOT an enterprise trading system, production software, or financial tool.**
-> 
-> The author takes **zero responsibility or liability** for any financial losses, trading damages, software defects, API outages, or unexpected behaviors resulting from running or adapting this codebase. Use entirely at your own risk.
+StratHub is a headless, deterministic research and paper-trading platform for binary prediction markets on Kalshi and Polymarket. The Rust workspace owns market data normalization, simulation, backtesting, optimization, and the paper engine. The React dashboard is a thin client for that engine.
 
-StratHub 2.0 is a high-performance desktop application for developing, backtesting, and live-simulating quantitative prediction market strategies. Powered by a **Rust Core Engine**, **PyO3 Python Strategy Bridge**, and a sleek **Mantine React UI**.
+**Paper trading and research only.** StratHub does not place live orders or connect to account credentials. Results depend on public venue data, resolution rules, fees, and the simplified replay books documented below.
 
----
+## Install and run
 
-## 📸 Interface Tour
+Install Rust, Node.js, and npm. From the repository root:
 
-### 1. Command Center Overview
-The central dashboard gives a real-time view of net portfolio PnL, active strategies, open contracts, and live engine CPU/RAM load.
-
-![Overview Dashboard](images/overview.png)
-
----
-
-### 2. Strategies & Live Parameter Tweaker
-Manage registered Python strategies and tweak parameters live using interactive sliders. Parameters hot-reload directly into the PyO3 Python runtime without pausing the engine loop.
-
-![Strategies and Live Tweaker](images/strategies_and_tweakers.png)
-
----
-
-### 3. Positions & Portfolio PnL
-Track live mark-to-market positions, average entry prices, unrealized/realized PnL, and executed trade order streams.
-
-![Positions and PnL](images/position_and_pnl.png)
-
----
-
-### 4. Interactive Backtest Engine & PDF Tear-Sheet Exporter
-Run historical backtests across custom lookback periods. Analyze multi-tab charts (Cumulative PnL, Drawdown Trajectory, Trade Distribution), compare runs side-by-side, and export printable HTML/PDF tear-sheets.
-
-![Backtest Analytics Modal](images/backtest.png)
-
----
-
-### 5. Grid Parameter Optimizer
-Run parallel parameter sweeps across custom range bounds (`min_spread` vs `max_position_size`) to identify the optimal parameter permutation that maximizes Sharpe Ratio and Net PnL.
-
-![Grid Optimizer Sweep](images/optimizer.png)
-
----
-
-### 6. Slack & Discord Webhook Alerts
-Configure real-time push notifications for order fills, risk circuit breakers, and backtest completion directly to your Slack or Discord channels.
-
-![Webhook Alert Settings](images/webhook.png)
-
----
-
-### 7. System Logs & Live Diagnostics
-Color-coded live system diagnostic log stream (`[INFO]` in white, `[CRITICAL]` in purple, `[SUCCESS]` in green, `[WARN]` in orange, `[ERROR]` in red) with log filtering, autoscroll, and 1-click clipboard copy.
-
-![System Logs Panel](images/logs.png)
-
----
-
-## 🛠️ Architecture & Tech Stack
-
-- **Backend Core**: Rust 2021 + PyO3 Python runtime bridge + Tokio async event stream.
-- **Frontend UI**: React + TypeScript + Mantine UI + ApexCharts.
-- **Storage**: High-density Gzip compressed binary format (`.bin.gz`) with 85%+ compression ratio.
-- **Standalone CLI**: Pre-compiled `strathub-cli.exe` executable for viewing and inspecting backtests directly from the terminal without Cargo or Rust installed.
-
----
-
-## 🚀 Quick Start
-
-### 1. Run Desktop Application (Dev Mode)
-```powershell
-cd ui
-npm install
-npm run dev
+```sh
+cargo install --path crates/strathub-cli
+strathub doctor
+strathub up
 ```
 
-### 2. Run Standalone CLI Tool
-```powershell
-# List saved compressed backtest runs
-.\strathub-cli.exe list
+`strathub up` builds `ui/dist` when it is missing or older than the UI sources, starts the engine and dashboard on `http://127.0.0.1:8765`, and opens the browser. Use `strathub up --no-open` to suppress browser launch, `--port 9000` to select a port, or `--dataset path/to/data.ndjson.gz` to replay a dataset at startup.
 
-# Inspect backtest details
-.\strathub-cli.exe inspect bt_arb_example_1784746816393
+For dashboard hot reload, run:
+
+```sh
+strathub up --dev
 ```
 
----
+The Vite dashboard runs at `http://127.0.0.1:5173` and proxies `/api` and `/ws` to the paper engine on port 8765. Ctrl-C stops both processes.
 
-## 📦 GitHub Actions CI & Multi-Platform Releases
+## Workspace
 
-Pushing a version tag automatically compiles and publishes desktop installers and standalone CLI binaries for **Windows (x86_64)** and **Linux (AMD64 x86_64)** to the GitHub Releases page:
+- `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.
+- `strathub-feeds`: Kalshi and Polymarket public APIs, normalized feed types, recording, and deterministic replay.
+- `strathub-engine`: independent HTTP/WebSocket paper daemon and Python worker supervisor.
+- `strathub-cli`: `fetch`, `fetch-pair`, `record`, `inspect-dataset`, `backtest`, `optimize`, `serve`, `up`, `doctor`, and `dev check`.
+- `sdk/python`: optional out-of-process Python strategy SDK using stdio JSON-RPC.
+- `ui`: React/Vite dashboard served by the engine or via the Vite development proxy.
 
-```bash
-git tag v2.0.0-alpha.1
-git push origin v2.0.0-alpha.1
+## CLI examples
+
+```sh
+# Inspect a checked-in sample
+strathub inspect-dataset data/samples/fed_decision_dec_2026.ndjson.gz
+
+# Fetch one venue's history
+strathub fetch --venue kalshi --series KXFEDDECISION \
+  --market KXFEDDECISION-26DEC-H25 --start-ts 1794000000 \
+  --end-ts 1796947200 --period-mins 60 --settled yes \
+  --output /tmp/fed-kalshi.ndjson.gz
+
+# Backtest and optimize recorded data
+strathub backtest --dataset data/samples/fed_decision_dec_2026.ndjson.gz \
+  --kalshi-market KXFEDDECISION-26DEC-H25 --poly-market 3215008
+strathub optimize --dataset data/samples/fed_decision_dec_2026.ndjson.gz \
+  --grid min_edge_usd:0.01:0.05:0.01
+
+# Run the pre-tag suite
+strathub dev check
 ```
 
-### Published Release Executables & Packages:
-- 🪟 **Windows (x86_64)**: `strathub_app.exe`, `strathub-cli-windows-amd64.exe`, `.msi` installer
-- 🐧 **Linux (AMD64 x86_64)**: `strathub_app-linux-amd64`, `strathub-cli-linux-amd64`, `.AppImage`, `.deb`
+`strathub fetch-pair --help` shows the options for fetching and merging one equivalent market from both venues. Exact commands and provenance for checked-in samples are in [data/samples/README.md](data/samples/README.md).
 
----
+## Data and accounting
 
-## 🐍 Writing Custom Python Strategies
+The checked-in sample datasets include resolved December 2026 Fed and NBA markets. Kalshi history contains bid and ask closes. Polymarket Data API v2 history provides a price series without historical order-book depth; replay builds a narrow synthetic book around each mid. These derived books are suitable for deterministic strategy tests, not an estimate of executable historical fills. The former hand-written sample lives under `data/fixtures/` for tests only.
 
-Create a subclass of `BaseStrategy` under `strategies/`:
+Dataset records are NDJSON or gzip-compressed NDJSON and carry monotonically increasing sequence numbers and timestamps. `fetch-pair` appends one settlement event for each venue after both histories.
 
-```python
-from base_strategy import BaseStrategy
+## Python strategies
 
-class MyPredictionStrategy(BaseStrategy):
-    def __init__(self, params=None):
-        super().__init__("my_strategy", params)
+Python strategies run out of process. See [`sdk/python/strathub_sdk`](sdk/python/strathub_sdk) and its example strategy. The engine uses explicit JSON-RPC errors and timeouts; it has no silent native-strategy fallback.
 
-    def on_tick(self, snapshot: dict) -> dict:
-        min_edge = float(self.get_param("min_spread", 0.015))
-        ask = float(snapshot.get("best_ask", 0.0))
-        ref_implied = snapshot.get("ref_implied_yes")
+## Verification
 
-        if ref_implied and (ref_implied - ask) >= min_edge:
-            return {
-                "action": "BUY",
-                "ticker": snapshot["ticker"],
-                "size": 10,
-                "price": ask,
-                "reason": "Implied probability edge detected"
-            }
-        return None
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 -m unittest discover -s sdk/python/tests
+cd ui && npm test && npm run build
 ```
 
-Define parameter defaults in `strategies/<strategy_id>.params.json` to automatically generate UI sliders in the Live Parameter Tweaker!
+Issue branches also use the repository’s Nightwatch workflow: start a run with the issue number, scan changes, probe configured tests, and review the Nightwatch briefing before opening a pull request.

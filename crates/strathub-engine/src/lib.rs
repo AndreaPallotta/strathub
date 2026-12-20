@@ -8,7 +8,7 @@ pub mod runtime;
 pub mod types;
 pub mod webhooks;
 
-pub use api::{build_router, serve_on_listener};
+pub use api::{build_router, serve_on_listener, serve_on_listener_with_static};
 
 pub use metrics::{ProcessMetrics, ProcessMonitor};
 pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
