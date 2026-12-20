@@ -31,6 +31,11 @@ impl ExecutionSimulator {
         self
     }
 
+    /// Changes the fee schedule used for subsequent fills.
+    pub fn set_venue_fee(&mut self, venue: Venue, schedule: FeeSchedule) {
+        self.fee_schedules.insert(venue, schedule);
+    }
+
     /// Returns the configured fee schedule for `venue`.
     pub fn fee_schedule(&self, venue: Venue) -> FeeSchedule {
         self.fee_schedules

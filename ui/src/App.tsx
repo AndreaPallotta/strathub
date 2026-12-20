@@ -17,6 +17,7 @@ import { ParamOptimizerPanel } from './components/optimizer/ParamOptimizerPanel'
 import { WebhookSettingsPanel } from './components/settings/WebhookSettingsPanel';
 import { ShadowSessionPanel } from './components/status/ShadowSessionPanel';
 import { NflGamesPanel } from "./components/status/NflGamesPanel";
+import { NflCandidatesPanel } from "./components/status/NflCandidatesPanel";
 
 import { useEngineStream } from './hooks/useEngineStream';
 import { useEngineStore } from './state/engineStore';
@@ -145,6 +146,7 @@ function App() {
 
             <ShadowSessionPanel />
             <NflGamesPanel />
+            <NflCandidatesPanel />
 
             {/* Middle Section: Full-Width PnL Performance Chart (Global or Selected Strategy) */}
             <Grid>

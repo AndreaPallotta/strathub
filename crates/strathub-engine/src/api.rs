@@ -40,6 +40,15 @@ async fn get_snapshot(State(engine): State<EngineHandle>) -> impl IntoResponse {
     Json(engine.snapshot())
 }
 
+async fn get_nfl_candidates(State(engine): State<EngineHandle>) -> Json<Value> {
+    Json(match engine.nfl_candidates() {
+        Some((paper_fills, candidates)) => {
+            json!({ "paper_fills": paper_fills, "candidates": candidates })
+        }
+        None => Value::Null,
+    })
+}
+
 async fn get_games(State(engine): State<EngineHandle>) -> impl IntoResponse {
     Json(engine.tracked_games())
 }
@@ -244,6 +253,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/api/version", get(get_version))
         .route("/api/health", get(get_health))
         .route("/api/snapshot", get(get_snapshot))
+        .route("/api/nfl-candidates", get(get_nfl_candidates))
         .route("/api/games", get(get_games))
         .route("/api/metrics", get(get_metrics))
         .route("/api/datasets", get(get_datasets))

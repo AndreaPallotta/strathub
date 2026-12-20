@@ -78,3 +78,29 @@ cd ui && npm test && npm run build
 ```
 
 Issue branches also use the repository’s Nightwatch workflow: start a run with the issue number, scan changes, probe configured tests, and review the Nightwatch briefing before opening a pull request.
+
+### NFL shadow sessions
+
+```bash
+cargo run -p strathub-cli -- nfl-scan --json
+cargo run -p strathub-cli -- shadow --nfl --nfl-fair-value --max-games 6
+```
+
+The scan compares available NFL game winner books by matchup and kickoff date.
+Shadow selects eligible games at startup. The dashboard shows the ESPN scoreboard
+and a ranked list of paper candidates. The same list is available as JSON at
+`http://127.0.0.1:8765/api/nfl-candidates`.
+
+The initial fair-value model assumes equally strong teams before kickoff. During
+regulation it applies a logistic curve to the score margin, scaled by
+`3 + 6 × sqrt(seconds remaining / 3600)`. It treats the outcomes as complements
+and does not model tie probability, possession, or team strength. It skips
+overtime, final games, missing data, and overdue quotes or scoreboard observations.
+Estimated edge subtracts modeled taker fees and the configured slippage buffer.
+Polymarket NFL fees use a fixed sports rate of 0.05 in the variance fee model.
+
+Add `--nfl-paper-fills` to simulate entries. A paper entry needs at least five
+contracts at the qualifying ask, at least 2¢ of estimated edge per contract, and
+another usable quote at the same price or better after the execution delay.
+The strategy opens at most one paper position per game. Session PnL uses market
+marks. The scoreboard does not settle positions.

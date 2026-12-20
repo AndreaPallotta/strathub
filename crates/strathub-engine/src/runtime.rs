@@ -1,4 +1,5 @@
 use crate::metrics::{ProcessMetrics, ProcessMonitor};
+use crate::nfl_fair::{Candidate, Inputs, NflFair, STRATEGY_ID};
 use crate::sports::TrackedGame;
 use crate::types::{
     EngineConfig, EngineEvent, EngineSnapshot, LogEntry, ShadowSessionStatus, StrategySummary,
@@ -39,6 +40,7 @@ struct EngineInner {
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
     tracked_games: Vec<TrackedGame>,
+    nfl_fair: Option<NflFair>,
     shadow_execution_delay_ms: u64,
     shadow_max_quote_age_ms: u64,
     shadow_slippage_bps: f64,
@@ -98,6 +100,7 @@ impl EngineHandle {
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
                 tracked_games: Vec::new(),
+                nfl_fair: None,
                 shadow_execution_delay_ms: 250,
                 shadow_max_quote_age_ms: 5_000,
                 shadow_slippage_bps: 50.0,
@@ -133,6 +136,51 @@ impl EngineHandle {
         handle.register_strategy(Box::new(arb), true);
         handle.register_strategy(Box::new(mm), true);
         Ok(handle)
+    }
+
+    pub fn enable_nfl_fair_value(&self, paper_fills: bool) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.nfl_fair = Some(NflFair::new(paper_fills));
+        inner.simulator.set_venue_fee(
+            Venue::Polymarket,
+            FeeSchedule::BinaryVariance {
+                maker_rate: 0.0,
+                taker_rate: 0.05,
+                round_up_cent: false,
+            },
+        );
+    }
+
+    pub(crate) fn nfl_candidates(&self) -> Option<(bool, Vec<Candidate>)> {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        let strategy = inner.nfl_fair.as_ref()?;
+        let inputs = Inputs {
+            games: &inner.tracked_games,
+            books: &inner.latest_books,
+            simulator: &inner.simulator,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            delay_ms: inner.shadow_execution_delay_ms,
+            max_age_ms: inner.shadow_max_quote_age_ms,
+            slippage_bps: inner.shadow_slippage_bps,
+        };
+        Some((strategy.paper_fills, NflFair::rank(&inputs)))
+    }
+
+    pub fn nfl_candidate_report(&self) -> Option<String> {
+        let (_, candidates) = self.nfl_candidates()?;
+        let mut report = String::from("NFL fair-value estimates at session end");
+        for candidate in candidates {
+            use std::fmt::Write;
+            let edge = candidate
+                .edge
+                .map_or_else(|| "—".into(), |edge| format!("{:+.1}¢", edge * 100.0));
+            let _ = write!(
+                report,
+                "\n{:?} {} {} · estimated edge {} · {}",
+                candidate.venue, candidate.market_id, candidate.proposition, edge, candidate.reason
+            );
+        }
+        Some(report)
     }
 
     pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
@@ -491,6 +539,29 @@ impl EngineHandle {
                             );
                         }
                     }
+                    if let Some(nfl) = inner.nfl_fair.as_mut() {
+                        if book.venue == Venue::Kalshi {
+                            inner.simulator.update_mark(&book.complement_book());
+                        }
+                        if nfl.paper_fills
+                            && !inner.kill_switch.is_halted()
+                            && inner
+                                .shadow_session
+                                .as_ref()
+                                .is_some_and(|session| session.status == "running")
+                        {
+                            let inputs = Inputs {
+                                games: &inner.tracked_games,
+                                books: &inner.latest_books,
+                                simulator: &inner.simulator,
+                                now_ms: chrono::Utc::now().timestamp_millis(),
+                                delay_ms: inner.shadow_execution_delay_ms,
+                                max_age_ms: inner.shadow_max_quote_age_ms,
+                                slippage_bps: inner.shadow_slippage_bps,
+                            };
+                            intents.extend(nfl.order(&inputs, &book));
+                        }
+                    }
                     for intent in intents {
                         let target = inner
                             .latest_books
@@ -525,7 +596,7 @@ impl EngineHandle {
                                 continue;
                             }
                             let mut assumed_intent = intent.clone();
-                            if is_shadow {
+                            if is_shadow && intent.strategy_id != STRATEGY_ID {
                                 if let Some(limit) = assumed_intent.limit_price {
                                     let slip = inner.shadow_slippage_bps / 10_000.0;
                                     let adjusted = match assumed_intent.side {
