@@ -102,6 +102,12 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
         .await
         .unwrap();
     assert_eq!(strategies.as_array().unwrap().len(), 2);
+    assert!(strategies
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["enabled"] == true));
+    assert!(engine.snapshot().running);
 
     // Strategy toggle & isolated per-strategy param update (+ 400 validation).
     let toggled = client
@@ -257,4 +263,44 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
         .unwrap();
     assert_eq!(snap["events_processed"], 19);
     assert!(snap["total_pnl_usd"].as_f64().unwrap() > 0.0);
+
+    // Verify WS broadcast carries exact kill-switch halted true/false transitions.
+    let mut rx = engine.subscribe();
+    engine.trigger_kill_switch("direct test".to_string());
+    let halted_evt = rx.recv().await.unwrap();
+    assert!(serde_json::to_string(&halted_evt)
+        .unwrap()
+        .contains("\"kill_switch_halted\":true"));
+    engine.reset_kill_switch();
+    let _ = rx.recv().await.unwrap(); // log entry from trigger_kill_switch
+    let reset_evt = rx.recv().await.unwrap();
+    assert!(serde_json::to_string(&reset_evt)
+        .unwrap()
+        .contains("\"kill_switch_halted\":false"));
+
+    // Verify direct register_strategy + process_feed_event APIs.
+    let standalone = EngineHandle::new(EngineConfig::default()).unwrap();
+    let arb = strathub_core::CrossVenueArbStrategy::new(
+        "solo_arb",
+        "KX",
+        "PM",
+        None,
+        strathub_core::StrategyParams::new(),
+    )
+    .unwrap();
+    standalone.register_strategy(Box::new(arb), true);
+    let fills = standalone
+        .process_feed_event(strathub_feeds::FeedEvent::TradeTick(
+            strathub_feeds::TradeTick {
+                venue: strathub_core::Venue::Kalshi,
+                market_id: "KX".to_string(),
+                outcome: strathub_core::Outcome::Yes,
+                price: strathub_core::Price::from_cents(50).unwrap(),
+                size: 1.0,
+                taker_side: None,
+                timestamp_ms: 1,
+            },
+        ))
+        .unwrap();
+    assert!(fills.is_empty());
 }
