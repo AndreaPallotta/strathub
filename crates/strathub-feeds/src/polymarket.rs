@@ -528,8 +528,10 @@ fn parse_history_offset(json: &str) -> Option<u64> {
 /// Live WebSocket [`MarketFeed`] connected to Polymarket's public CLOB market channel.
 pub struct PolymarketWsFeed {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws_url: String,
     token_map: HashMap<String, (String, Outcome)>,
     buffer: VecDeque<FeedEvent>,
+    reconnect_attempt: u32,
 }
 
 impl PolymarketWsFeed {
@@ -537,6 +539,20 @@ impl PolymarketWsFeed {
         ws_url: &str,
         token_map: HashMap<String, (String, Outcome)>,
     ) -> Result<Self, FeedError> {
+        let socket = Self::open_socket(ws_url, &token_map).await?;
+        Ok(Self {
+            socket,
+            ws_url: ws_url.to_string(),
+            token_map,
+            buffer: VecDeque::new(),
+            reconnect_attempt: 0,
+        })
+    }
+
+    async fn open_socket(
+        ws_url: &str,
+        token_map: &HashMap<String, (String, Outcome)>,
+    ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, FeedError> {
         let (mut socket, _) = connect_async(ws_url)
             .await
             .map_err(|e| FeedError::WebSocket(e.to_string()))?;
@@ -546,11 +562,24 @@ impl PolymarketWsFeed {
             .send(Message::Text(sub.into()))
             .await
             .map_err(|e| FeedError::WebSocket(e.to_string()))?;
-        Ok(Self {
-            socket,
-            token_map,
-            buffer: VecDeque::new(),
-        })
+        Ok(socket)
+    }
+
+    async fn reconnect(&mut self) {
+        loop {
+            let delay_ms = 1_000u64
+                .saturating_mul(2u64.saturating_pow(self.reconnect_attempt.min(4)))
+                .min(15_000);
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+            match Self::open_socket(&self.ws_url, &self.token_map).await {
+                Ok(socket) => {
+                    self.socket = socket;
+                    return;
+                }
+                Err(_) => eprintln!("Polymarket market feed reconnect failed; retrying"),
+            }
+        }
     }
 }
 
@@ -567,6 +596,7 @@ impl MarketFeed for PolymarketWsFeed {
             }
             match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => {
+                    self.reconnect_attempt = 0;
                     for evt in parse_clob_ws_message(text.as_str(), &self.token_map)? {
                         self.buffer.push_back(evt);
                     }
@@ -577,9 +607,12 @@ impl MarketFeed for PolymarketWsFeed {
                         .await
                         .map_err(|e| FeedError::WebSocket(e.to_string()))?;
                 }
-                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Ok(Message::Close(_))) | None => self.reconnect().await,
                 Some(Ok(_)) => continue,
-                Some(Err(e)) => return Err(FeedError::WebSocket(e.to_string())),
+                Some(Err(_)) => {
+                    eprintln!("Polymarket market feed disconnected; reconnecting");
+                    self.reconnect().await;
+                }
             }
         }
     }

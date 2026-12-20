@@ -96,7 +96,7 @@ fn cross_venue_arb_respects_fees_slippage_caps_expiry_and_kill_switch() {
     strat.on_start();
     assert_eq!(strat.id(), "arb1");
     assert_eq!(strat.name(), "Cross-Venue Binary Arbitrage");
-    assert_eq!(strat.param_schema().len(), 5);
+    assert_eq!(strat.param_schema().len(), 6);
     assert!(strat.update_params(strat.params().clone()).is_ok());
 
     let mut sim = ExecutionSimulator::new(1_000.0, 500.0).unwrap();
