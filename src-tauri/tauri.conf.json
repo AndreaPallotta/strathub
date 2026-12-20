@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "StratHub",
-  "version": "2.0.0",
+  "version": "3.0.0-alpha.1",
   "identifier": "com.strathub.desktop",
   "build": {
     "frontendDist": "../ui/dist",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "StratHub 2.0",
+        "title": "StratHub",
         "width": 1280,
         "height": 800,
         "resizable": true,

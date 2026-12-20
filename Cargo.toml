@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/strathub-core",
+  "crates/strathub-feeds",
+  "crates/strathub-engine",
+  "crates/strathub-cli",
+]
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "3.0.0-alpha.1"
+edition = "2021"
+authors = ["StratHub Contributors"]
+license = "MIT"
+repository = "https://github.com/AndreaPallotta/strathub"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
