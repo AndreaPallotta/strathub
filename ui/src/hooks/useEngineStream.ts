@@ -45,6 +45,7 @@ type DaemonWsEvent =
       realized_pnl_usd: number;
       unrealized_pnl_usd: number;
       exposure_usd: number;
+      strategy_id?: string;
     }
   | { type: 'metrics'; metrics: DaemonProcessMetrics }
   | { type: 'log'; entry: DaemonLogEntry };
@@ -58,6 +59,8 @@ export function useEngineStream() {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectDelay = INITIAL_RECONNECT_MS;
     let disposed = false;
+    let snapshotPending = true;
+    let queuedEvents: DaemonWsEvent[] = [];
 
     const store = useEngineStore.getState();
 
@@ -72,6 +75,11 @@ export function useEngineStream() {
           store.addLog(`[ws] Failed to fetch initial snapshot: ${String(err)}`);
         }
       }
+
+      snapshotPending = false;
+      const events = queuedEvents;
+      queuedEvents = [];
+      events.forEach(handleEvent);
 
       try {
         const datasets = await fetchDatasets();
@@ -111,7 +119,14 @@ export function useEngineStream() {
           );
           break;
         case 'pnl_update':
-          s.addPnlPoint({ t: evt.timestamp_ms, pnl: evt.total_pnl_usd });
+          if (evt.strategy_id) {
+            s.addStrategyPnlPoint(evt.strategy_id, {
+              t: evt.timestamp_ms,
+              pnl: evt.total_pnl_usd,
+            });
+          } else {
+            s.addPnlPoint({ t: evt.timestamp_ms, pnl: evt.total_pnl_usd });
+          }
           break;
         case 'metrics':
           s.setMetrics(
@@ -128,6 +143,8 @@ export function useEngineStream() {
 
     function connect() {
       if (disposed) return;
+      snapshotPending = true;
+      queuedEvents = [];
       store.setConnectionStatus('connecting');
 
       try {
@@ -152,7 +169,11 @@ export function useEngineStream() {
         try {
           const parsed = JSON.parse(String(message.data)) as DaemonWsEvent;
           if (parsed && typeof parsed === 'object' && 'type' in parsed) {
-            handleEvent(parsed);
+            if (snapshotPending) {
+              queuedEvents.push(parsed);
+            } else {
+              handleEvent(parsed);
+            }
           }
         } catch (err) {
           useEngineStore

@@ -18,13 +18,15 @@ import { WebhookSettingsPanel } from './components/settings/WebhookSettingsPanel
 
 import { useEngineStream } from './hooks/useEngineStream';
 import { useEngineStore } from './state/engineStore';
-import { loadPrefs } from './lib/prefs';
+import { loadPrefs, savePrefs } from './lib/prefs';
 
 function App() {
   useEngineStream();
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
 
   const strategies = useEngineStore((s) => s.strategies);
+  const selectedStrategyId = useEngineStore((s) => s.selectedStrategyId);
+  const setSelectedStrategy = useEngineStore((s) => s.setSelectedStrategy);
   const datasets = useEngineStore((s) => s.datasets);
   const positions = useEngineStore((s) => s.positions);
   const pnlSeries = useEngineStore((s) => s.pnlSeries);
@@ -38,9 +40,22 @@ function App() {
     }
   }, []);
 
-  const latestPnl = pnlSeries.length > 0 ? pnlSeries[pnlSeries.length - 1].pnl : 0;
+  useEffect(() => {
+    if (
+      strategies.length > 0 &&
+      selectedStrategyId &&
+      !strategies.some((strategy) => strategy.id === selectedStrategyId)
+    ) {
+      setSelectedStrategy(null);
+      savePrefs({ selectedStrategyId: null });
+    }
+  }, [strategies, selectedStrategyId, setSelectedStrategy]);
+
+  const latestPnl = pnlSeries.length > 0 ? pnlSeries[pnlSeries.length - 1].pnl : null;
   const activeStratsCount = strategies.filter((s) => s.enabled).length;
-  const totalOpenPositions = positions.reduce((sum, p) => sum + Math.abs(p.size), 0);
+  const totalOpenPositions = positions
+    .filter((position) => Math.abs(position.size) > 1e-9)
+    .reduce((sum, position) => sum + Math.abs(position.size), 0);
 
   return (
     <AppShellLayout activeTab={activeTab} onTabChange={setActiveTab}>
@@ -55,12 +70,21 @@ function App() {
                     <Text size="xs" c="dimmed" fw={600} tt="uppercase">
                       Net Portfolio PnL
                     </Text>
-                    <ThemeIcon size="sm" color={latestPnl >= 0 ? 'green' : 'red'} variant="light">
+                    <ThemeIcon
+                      size="sm"
+                      color={latestPnl === null ? 'gray' : latestPnl >= 0 ? 'green' : 'red'}
+                      variant="light"
+                    >
                       <IconTrendingUp size={14} />
                     </ThemeIcon>
                   </Group>
-                  <Text size="xl" fw={700} c={latestPnl >= 0 ? 'green' : 'red'} mt={2}>
-                    {latestPnl >= 0 ? '+' : ''}${latestPnl.toFixed(2)}
+                  <Text
+                    size="xl"
+                    fw={700}
+                    c={latestPnl === null ? 'dimmed' : latestPnl >= 0 ? 'green' : 'red'}
+                    mt={2}
+                  >
+                    {latestPnl === null ? '—' : `${latestPnl >= 0 ? '+' : ''}$${latestPnl.toFixed(2)}`}
                   </Text>
                 </Paper>
               </Grid.Col>
@@ -108,9 +132,9 @@ function App() {
                     </ThemeIcon>
                   </Group>
                   <Text size="xl" fw={700} c="teal" mt={2}>
-                    {metrics?.lastCpu ? `${metrics.lastCpu.toFixed(1)}%` : '1.2%'}
+                    {metrics ? `${metrics.lastCpu.toFixed(1)}%` : '—'}
                     <Text component="span" size="xs" c="dimmed" ml={6}>
-                      ({metrics?.lastMemGb ? `${metrics.lastMemGb.toFixed(2)} GB` : '0.18 GB'})
+                      ({metrics?.lastMemGb != null ? `${metrics.lastMemGb.toFixed(2)} GB` : 'no sample'})
                     </Text>
                   </Text>
                 </Paper>

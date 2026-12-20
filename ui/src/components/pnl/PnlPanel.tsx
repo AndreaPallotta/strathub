@@ -7,6 +7,11 @@ import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
 
 type TimeRange = 'all' | '5m' | '1h' | '1d';
+const TIME_RANGES: TimeRange[] = ['all', '5m', '1h', '1d'];
+
+function readRange(value?: string): TimeRange {
+  return TIME_RANGES.includes(value as TimeRange) ? (value as TimeRange) : 'all';
+}
 
 function rangeToMs(range: TimeRange): number | null {
   switch (range) {
@@ -28,34 +33,33 @@ export function PnlPanel() {
   const setSelectedStrategy = useEngineStore((s) => s.setSelectedStrategy);
   const strategies = useEngineStore((s) => s.strategies);
 
-  const prefs = loadPrefs();
-  const [range, setRange] = useState<TimeRange>(
-    (prefs.pnlRange as TimeRange) || 'all'
-  );
+  const [range, setRange] = useState<TimeRange>(() => readRange(loadPrefs().pnlRange));
 
   const selectedStrat = useMemo(() => {
     return strategies.find((s) => s.id === selectedStrategyId);
   }, [strategies, selectedStrategyId]);
 
-  const activeSeriesData = useMemo(() => {
-    if (selectedStrategyId && strategyPnl[selectedStrategyId] && strategyPnl[selectedStrategyId].length > 0) {
-      return strategyPnl[selectedStrategyId];
-    }
-    return pnlSeries;
-  }, [selectedStrategyId, strategyPnl, pnlSeries]);
+  const hasStrategySeries = Boolean(
+    selectedStrategyId && strategyPnl[selectedStrategyId]?.length
+  );
+  const activeSeriesData = hasStrategySeries
+    ? strategyPnl[selectedStrategyId!]
+    : pnlSeries;
 
   const filtered = useMemo(() => {
     const windowMs = rangeToMs(range);
     if (!windowMs) return activeSeriesData;
-    const now = Date.now();
-    return activeSeriesData.filter((p) => now - p.t <= windowMs);
+    const latestTimestamp = activeSeriesData.at(-1)?.t;
+    if (latestTimestamp === undefined) return [];
+    const cutoff = latestTimestamp - windowMs;
+    return activeSeriesData.filter((p) => p.t >= cutoff && p.t <= latestTimestamp);
   }, [activeSeriesData, range]);
 
   const options: ApexOptions = {
     chart: {
       id: 'global-pnl',
       toolbar: { show: false },
-      animations: { enabled: true },
+      animations: { enabled: true, speed: 180 },
     },
     xaxis: {
       type: 'datetime',
@@ -96,7 +100,9 @@ export function PnlPanel() {
         <Group justify="space-between">
           <Group gap="xs">
             <Text fw={600}>
-              {selectedStrat ? `${selectedStrat.name} PnL` : 'Global Portfolio PnL'}
+              {selectedStrat && hasStrategySeries
+                ? `${selectedStrat.name} PnL`
+                : 'Global Portfolio PnL'}
             </Text>
             {selectedStrat ? (
               <Badge
@@ -145,9 +151,21 @@ export function PnlPanel() {
           </Group>
         </Group>
 
+        <Text size="xs" c="dimmed">
+          Time windows use timestamps from the engine data, so replay ranges follow the dataset clock.
+        </Text>
+
+        {selectedStrat && !hasStrategySeries && (
+          <Text size="xs" c="dimmed">
+            The engine does not provide per-strategy PnL yet. This chart shows the global portfolio total.
+          </Text>
+        )}
+
         {filtered.length === 0 ? (
           <Text size="xs" c="dimmed">
-            Waiting for PnL data stream...
+            {activeSeriesData.length > 0 && range !== 'all'
+              ? `No PnL samples in the last ${range} of event time. Choose a wider range or All.`
+              : 'Waiting for PnL updates. Start a replay dataset or connect a feed to produce market events.'}
           </Text>
         ) : (
           <ReactApexChart options={options} series={series} type="line" height={280} />
