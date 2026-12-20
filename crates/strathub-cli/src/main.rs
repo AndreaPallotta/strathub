@@ -1,3 +1,4 @@
+use strathub_feeds::game_state::{EspnNflScoreboard, GameStateProvider};
 mod backtest_cmd;
 
 use backtest_cmd::{run_backtest_cmd, run_optimize_cmd, CliStrategy};
@@ -429,6 +430,7 @@ async fn run_shadow(
         max_exposure_usd,
         ..EngineConfig::default()
     };
+    let mut scoreboard_tasks = tokio::task::JoinSet::new();
     let (engine, tickers, polymarket_tokens, market_summary) =
         if let Some((kalshi, poly, yes, no)) = manual_pair {
             if yes == no {
@@ -477,6 +479,11 @@ async fn run_shadow(
                 .map(|g| g.event_key.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            engine.track_nfl_games(games.clone());
+            let scoreboard_engine = engine.clone();
+            let scoreboard_games = games.clone();
+            scoreboard_tasks
+                .spawn(async move { poll_nfl_scores(scoreboard_engine, scoreboard_games).await });
             let tokens = games
                 .into_iter()
                 .flat_map(|g| {
@@ -568,6 +575,7 @@ async fn run_shadow(
 
     engine.set_running(false);
     engine.finish_shadow_session(stop_reason);
+    scoreboard_tasks.shutdown().await;
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
     let snapshot = engine.snapshot();
@@ -599,6 +607,39 @@ async fn run_shadow(
     let _ = tokio::signal::ctrl_c().await;
     server_task.abort();
     Ok("Shadow dashboard stopped".to_string())
+}
+
+async fn poll_nfl_scores(engine: EngineHandle, pairs: Vec<strathub_feeds::NflMarketPair>) {
+    let Ok(provider) = EspnNflScoreboard::new() else {
+        eprintln!("Could not initialize the ESPN scoreboard client");
+        return;
+    };
+    let mut dates: Vec<_> = pairs
+        .iter()
+        .filter_map(|pair| chrono::DateTime::from_timestamp_millis(pair.kickoff_ms))
+        .map(|kickoff| (kickoff - chrono::TimeDelta::hours(5)).date_naive())
+        .collect();
+    dates.sort_unstable();
+    let (Some(&first), Some(&last)) = (dates.first(), dates.last()) else {
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut unavailable = false;
+    loop {
+        interval.tick().await;
+        match provider.scoreboard(first, last).await {
+            Ok(states) => {
+                unavailable = false;
+                engine.update_game_states(&states);
+            }
+            Err(_) if !unavailable => {
+                unavailable = true;
+                eprintln!("ESPN scoreboard unavailable. Retrying in 10 seconds.");
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 #[derive(serde::Serialize)]

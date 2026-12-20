@@ -1,0 +1,134 @@
+use crate::FeedError;
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameStatus {
+    Scheduled,
+    InProgress,
+    Final,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameState {
+    pub provider_id: String,
+    pub scheduled_start_ms: i64,
+    pub observed_at_ms: i64,
+    pub away_team: String,
+    pub home_team: String,
+    pub status: GameStatus,
+    pub period: Option<u8>,
+    pub clock_seconds: Option<u32>,
+    pub away_score: Option<u16>,
+    pub home_score: Option<u16>,
+}
+
+#[async_trait]
+pub trait GameStateProvider: Send + Sync {
+    async fn scoreboard(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<Vec<GameState>, FeedError>;
+}
+
+pub struct EspnNflScoreboard(reqwest::Client);
+
+impl EspnNflScoreboard {
+    pub fn new() -> Result<Self, FeedError> {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map(Self)
+            .map_err(|error| FeedError::Http(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl GameStateProvider for EspnNflScoreboard {
+    async fn scoreboard(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<Vec<GameState>, FeedError> {
+        let dates = format!("{}-{}", start.format("%Y%m%d"), end.format("%Y%m%d"));
+        let response = self
+            .0
+            .get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard")
+            .query(&[("dates", dates.as_str()), ("limit", "100")])
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| FeedError::Http(error.to_string()))?;
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| FeedError::Json(error.to_string()))?;
+        let events = body
+            .get("events")
+            .and_then(Value::as_array)
+            .ok_or_else(|| FeedError::SchemaDrift("ESPN scoreboard missing events".into()))?;
+        let observed_at_ms = Utc::now().timestamp_millis();
+        Ok(events
+            .iter()
+            .filter_map(|event| parse_game(event, observed_at_ms))
+            .collect())
+    }
+}
+
+fn parse_game(event: &Value, observed_at_ms: i64) -> Option<GameState> {
+    let scheduled_start_ms = DateTime::parse_from_rfc3339(event["date"].as_str()?)
+        .ok()?
+        .timestamp_millis();
+    let competition = event["competitions"].as_array()?.first()?;
+    let competitors = competition["competitors"].as_array()?;
+    let side = |name| {
+        competitors
+            .iter()
+            .find(|team| team["homeAway"].as_str() == Some(name))
+    };
+    let away = side("away")?;
+    let home = side("home")?;
+    let team = |side: &Value| {
+        let code = side["team"]["abbreviation"].as_str()?;
+        Some(
+            match code {
+                "WSH" => "WAS",
+                "JAX" => "JAC",
+                "LVR" => "LV",
+                other => other,
+            }
+            .to_owned(),
+        )
+    };
+    let status = &competition["status"];
+    let game_status = match status["type"]["name"].as_str()? {
+        "STATUS_SCHEDULED" => GameStatus::Scheduled,
+        "STATUS_IN_PROGRESS" | "STATUS_HALFTIME" | "STATUS_END_PERIOD" => GameStatus::InProgress,
+        "STATUS_FINAL" | "STATUS_FINAL_OVERTIME" => GameStatus::Final,
+        _ => GameStatus::Unavailable,
+    };
+    let clock_seconds = status["displayClock"].as_str().and_then(|clock| {
+        let (minutes, seconds) = clock.split_once(':')?;
+        let minutes: u32 = minutes.parse().ok()?;
+        let seconds: u32 = seconds.parse().ok()?;
+        (minutes <= 15 && seconds < 60).then_some(minutes * 60 + seconds)
+    });
+    Some(GameState {
+        provider_id: event["id"].as_str()?.into(),
+        scheduled_start_ms,
+        observed_at_ms,
+        away_team: team(away)?,
+        home_team: team(home)?,
+        status: game_status,
+        period: status["period"].as_u64().and_then(|n| u8::try_from(n).ok()),
+        clock_seconds,
+        away_score: away["score"].as_str().and_then(|score| score.parse().ok()),
+        home_score: home["score"].as_str().and_then(|score| score.parse().ok()),
+    })
+}

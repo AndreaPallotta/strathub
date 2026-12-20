@@ -1,4 +1,5 @@
 use crate::metrics::{ProcessMetrics, ProcessMonitor};
+use crate::sports::TrackedGame;
 use crate::types::{
     EngineConfig, EngineEvent, EngineSnapshot, LogEntry, ShadowSessionStatus, StrategySummary,
     TradingMode,
@@ -37,6 +38,7 @@ struct EngineInner {
     recent_logs: VecDeque<LogEntry>,
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
+    tracked_games: Vec<TrackedGame>,
     shadow_execution_delay_ms: u64,
     shadow_max_quote_age_ms: u64,
     shadow_slippage_bps: f64,
@@ -95,6 +97,7 @@ impl EngineHandle {
                 recent_logs: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
+                tracked_games: Vec::new(),
                 shadow_execution_delay_ms: 250,
                 shadow_max_quote_age_ms: 5_000,
                 shadow_slippage_bps: 50.0,
@@ -130,6 +133,32 @@ impl EngineHandle {
         handle.register_strategy(Box::new(arb), true);
         handle.register_strategy(Box::new(mm), true);
         Ok(handle)
+    }
+
+    pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .tracked_games = games.into_iter().map(TrackedGame::new).collect();
+    }
+
+    pub fn update_game_states(&self, states: &[strathub_feeds::game_state::GameState]) {
+        for game in &mut self
+            .inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .tracked_games
+        {
+            game.update(states);
+        }
+    }
+
+    pub(crate) fn tracked_games(&self) -> Vec<TrackedGame> {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .tracked_games
+            .clone()
     }
 
     pub(crate) fn dataset_dir(&self) -> PathBuf {

@@ -1,6 +1,7 @@
 //! Public prediction-market feed adapters, recorder, and replay store for StratHub v3.
 
 pub mod error;
+pub mod game_state;
 pub mod kalshi;
 pub mod nfl_discovery;
 pub mod paired;
