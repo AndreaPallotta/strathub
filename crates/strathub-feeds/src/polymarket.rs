@@ -94,6 +94,8 @@ struct GammaMarketRaw {
     closed: bool,
     #[serde(default, rename = "endDate")]
     end_date: Option<String>,
+    #[serde(default, rename = "gameStartTime")]
+    game_start: Option<String>,
     #[serde(default)]
     outcomes: Option<Value>,
     #[serde(default, rename = "clobTokenIds")]
@@ -156,6 +158,12 @@ pub fn parse_gamma_markets(json: &str) -> Result<Vec<MarketMetadata>, FeedError>
                 status: status.to_string(),
                 yes_token_id: token_ids.first().cloned(),
                 no_token_id: token_ids.get(1).cloned(),
+                game_start_ms: m
+                    .game_start
+                    .as_deref()
+                    .and_then(|s| s.parse::<DateTime<chrono::Utc>>().ok())
+                    .map(|dt| dt.timestamp_millis()),
+                outcome_labels: outcomes,
                 close_time_ms,
                 settled_outcome,
             }
@@ -422,6 +430,71 @@ impl PolymarketClient {
         }
         let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
         parse_gamma_markets(&body)
+    }
+
+    /// Discovers the active NFL game markets through Gamma's sports-series metadata.
+    pub async fn list_nfl_game_markets(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<MarketMetadata>, FeedError> {
+        let limit = limit.clamp(1, 50);
+        let sports_url = format!("{}/sports", self.gamma_url);
+        let sports_body =
+            get_text_with_retry(&self.http, Venue::Polymarket, &sports_url, &self.retry).await?;
+        let sports: Value =
+            serde_json::from_str(&sports_body).map_err(|e| FeedError::Json(e.to_string()))?;
+        let series = sports
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item.get("sport").and_then(Value::as_str) == Some("nfl"))
+            })
+            .and_then(|item| item.get("series").and_then(Value::as_str))
+            .ok_or_else(|| {
+                FeedError::SchemaDrift("Polymarket sports metadata has no NFL series".into())
+            })?;
+        let mut markets = Vec::new();
+        for offset in (0..200).step_by(limit) {
+            let url = format!(
+                "{}/events?series_id={series}&closed=false&limit={limit}&offset={offset}&order=startTime&ascending=true",
+                self.gamma_url
+            );
+            let body =
+                get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+            let events: Vec<Value> =
+                serde_json::from_str(&body).map_err(|e| FeedError::Json(e.to_string()))?;
+            for event in &events {
+                let Some(start) = event.get("startTime").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(slug) = event.get("slug").and_then(Value::as_str) else {
+                    continue;
+                };
+                for market in event
+                    .get("markets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if market.get("slug").and_then(Value::as_str) == Some(slug)
+                        && market.get("sportsMarketType").and_then(Value::as_str)
+                            == Some("moneyline")
+                        && market.get("acceptingOrders").and_then(Value::as_bool) == Some(true)
+                    {
+                        let mut market = market.clone();
+                        market["gameStartTime"] = Value::String(start.into());
+                        markets.push(market);
+                    }
+                }
+            }
+            if events.len() < limit {
+                break;
+            }
+        }
+        let markets_json =
+            serde_json::to_string(&markets).map_err(|e| FeedError::Json(e.to_string()))?;
+        parse_gamma_markets(&markets_json)
     }
 
     pub async fn fetch_orderbook(

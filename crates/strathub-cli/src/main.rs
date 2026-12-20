@@ -61,14 +61,19 @@ enum Command {
     },
     /// Run a duration-bounded local paper simulation from paired public market feeds.
     Shadow {
+        /// Discover and subscribe to eligible NFL games.
         #[arg(long)]
-        kalshi_market: String,
-        #[arg(long)]
-        polymarket_market: String,
-        #[arg(long)]
-        polymarket_yes_token: String,
-        #[arg(long)]
-        polymarket_no_token: String,
+        nfl: bool,
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=16))]
+        max_games: u8,
+        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        kalshi_market: Option<String>,
+        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        polymarket_market: Option<String>,
+        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        polymarket_yes_token: Option<String>,
+        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        polymarket_no_token: Option<String>,
         #[arg(long, default_value_t = 60)]
         duration_minutes: u64,
         #[arg(long, default_value_t = 1_000)]
@@ -89,6 +94,15 @@ enum Command {
         max_quote_age_ms: u64,
         #[arg(long, default_value_t = 50.0)]
         slippage_bps: f64,
+    },
+    /// Discover matching, liquid NFL game-winner contracts on Kalshi and Polymarket.
+    NflScan {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 1.0)]
+        min_top_depth: f64,
+        #[arg(long)]
+        json: bool,
     },
     /// Check the local Rust, Python and Node development tools.
     Doctor,
@@ -383,10 +397,8 @@ fn engine_for_dataset(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_shadow(
-    kalshi_market: String,
-    polymarket_market: String,
-    polymarket_yes_token: String,
-    polymarket_no_token: String,
+    manual_pair: Option<(String, String, String, String)>,
+    max_games: u8,
     duration_minutes: u64,
     kalshi_poll_interval_ms: u64,
     initial_cash_usd: f64,
@@ -400,9 +412,6 @@ async fn run_shadow(
 ) -> Result<String, String> {
     if duration_minutes == 0 {
         return Err("--duration-minutes must be greater than zero".into());
-    }
-    if polymarket_yes_token == polymarket_no_token {
-        return Err("Polymarket YES and NO token IDs must be different".into());
     }
     if !slippage_bps.is_finite() || slippage_bps < 0.0 || slippage_bps > 10_000.0 {
         return Err("--slippage-bps must be between 0 and 10000".into());
@@ -420,30 +429,76 @@ async fn run_shadow(
         max_exposure_usd,
         ..EngineConfig::default()
     };
-    let engine = EngineHandle::with_default_strategies_for_markets(
-        config,
-        kalshi_market.clone(),
-        polymarket_market.clone(),
-    )
-    .map_err(|e| e.to_string())?;
-
-    let kalshi_client =
-        KalshiClient::with_base_url(KALSHI_DEFAULT_BASE_URL.to_string(), RetryPolicy::default())
+    let (engine, tickers, polymarket_tokens, market_summary) =
+        if let Some((kalshi, poly, yes, no)) = manual_pair {
+            if yes == no {
+                return Err("Polymarket YES and NO token IDs must be different".into());
+            }
+            let engine = EngineHandle::with_default_strategies_for_markets(
+                config,
+                kalshi.clone(),
+                poly.clone(),
+            )
             .map_err(|e| e.to_string())?;
+            let summary = format!("Kalshi {kalshi} / Polymarket {poly}");
+            (
+                engine,
+                vec![kalshi],
+                HashMap::from([
+                    (yes, (poly.clone(), Outcome::Yes)),
+                    (no, (poly, Outcome::No)),
+                ]),
+                summary,
+            )
+        } else {
+            let mut seen = BTreeSet::new();
+            let games: Vec<_> = scan_nfl(50, 1.0)
+                .await?
+                .into_iter()
+                .filter(|row| row.usable && seen.insert(row.pair.event_key.clone()))
+                .take(usize::from(max_games))
+                .map(|row| row.pair)
+                .collect();
+            if games.is_empty() {
+                return Err(
+                    "No NFL games with usable books. Run nfl-scan for quote diagnostics.".into(),
+                );
+            }
+            let engine = EngineHandle::new(config).map_err(|e| e.to_string())?;
+            let strategy = strathub_core::MeanReversionMmStrategy::new(
+                "mean_reversion_mm",
+                Default::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            engine.register_strategy(Box::new(strategy), true);
+            let tickers = games.iter().map(|g| g.kalshi_market_id.clone()).collect();
+            let summary = games
+                .iter()
+                .map(|g| g.event_key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let tokens = games
+                .into_iter()
+                .flat_map(|g| {
+                    [
+                        (
+                            g.polymarket_yes_token_id,
+                            (g.polymarket_market_id.clone(), Outcome::Yes),
+                        ),
+                        (
+                            g.polymarket_no_token_id,
+                            (g.polymarket_market_id, Outcome::No),
+                        ),
+                    ]
+                })
+                .collect();
+            (engine, tickers, tokens, summary)
+        };
     let kalshi = KalshiPollingFeed::new(
-        kalshi_client,
-        vec![kalshi_market.clone()],
+        KalshiClient::new().map_err(|e| e.to_string())?,
+        tickers,
         Duration::from_millis(kalshi_poll_interval_ms),
         None,
-    );
-    let mut polymarket_tokens = HashMap::new();
-    polymarket_tokens.insert(
-        polymarket_yes_token,
-        (polymarket_market.clone(), Outcome::Yes),
-    );
-    polymarket_tokens.insert(
-        polymarket_no_token,
-        (polymarket_market.clone(), Outcome::No),
     );
     let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, polymarket_tokens)
         .await
@@ -474,8 +529,8 @@ async fn run_shadow(
     engine.start_shadow_session(duration_minutes.saturating_mul(60_000));
 
     println!(
-        "Starting local paper shadow run for {} minute(s) on Kalshi {} and Polymarket {}. No venue orders will be submitted.",
-        duration_minutes, kalshi_market, polymarket_market
+        "Starting local paper shadow run for {} minute(s) on {}. No venue orders will be submitted.",
+        duration_minutes, market_summary
     );
     let start_instant = Instant::now();
     let deadline =
@@ -520,11 +575,10 @@ async fn run_shadow(
     let total_pnl = snapshot.total_pnl_usd;
     let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
     let report = format!(
-        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: Kalshi {} / Polymarket {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)\nDashboard at {url}; press Ctrl-C to stop the dashboard.",
+        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)\nDashboard at {url}; press Ctrl-C to stop the dashboard.",
         started_at.to_rfc3339(),
         elapsed / 60.0,
-        kalshi_market,
-        polymarket_market,
+        market_summary,
         initial_cash_usd,
         snapshot.events_processed,
         simulated_fills,
@@ -545,6 +599,115 @@ async fn run_shadow(
     let _ = tokio::signal::ctrl_c().await;
     server_task.abort();
     Ok("Shadow dashboard stopped".to_string())
+}
+
+#[derive(serde::Serialize)]
+struct NflScanRow {
+    #[serde(flatten)]
+    pair: strathub_feeds::NflMarketPair,
+    quotes: [Option<NflQuote>; 3],
+    usable: bool,
+}
+
+#[derive(serde::Serialize)]
+struct NflQuote {
+    bid: f64,
+    ask: f64,
+    ask_depth: f64,
+    age_ms: i64,
+}
+
+async fn scan_nfl(limit: usize, min_top_depth: f64) -> Result<Vec<NflScanRow>, String> {
+    if !(1..=50).contains(&limit) {
+        return Err("--limit must be between 1 and 50".into());
+    }
+    if !min_top_depth.is_finite() || min_top_depth <= 0.0 {
+        return Err("--min-top-depth must be positive".into());
+    }
+    let kalshi = KalshiClient::new().map_err(|e| e.to_string())?;
+    let poly = PolymarketClient::new().map_err(|e| e.to_string())?;
+    let (ks, ps) = tokio::try_join!(
+        kalshi.list_series_markets("KXNFLGAME", Some("open"), 1_000),
+        poly.list_nfl_game_markets(limit),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut pairs = strathub_feeds::pair_nfl_markets(&ks, &ps);
+    pairs.sort_by_key(|pair| pair.kickoff_ms);
+    let mut rows = Vec::new();
+    for pair in pairs {
+        let (k, y, n) = tokio::join!(
+            kalshi.fetch_orderbook(
+                &pair.kalshi_market_id,
+                chrono::Utc::now().timestamp_millis()
+            ),
+            poly.fetch_orderbook(
+                &pair.polymarket_market_id,
+                &pair.polymarket_yes_token_id,
+                Outcome::Yes
+            ),
+            poly.fetch_orderbook(
+                &pair.polymarket_market_id,
+                &pair.polymarket_no_token_id,
+                Outcome::No
+            ),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        let quotes = [k, y, n].map(|result| {
+            let book = result.ok()?;
+            let ask = book.best_ask()?;
+            Some(NflQuote {
+                bid: book.best_bid()?.price.value(),
+                ask: ask.price.value(),
+                ask_depth: ask.size,
+                age_ms: now.saturating_sub(book.timestamp_ms),
+            })
+        });
+        let usable = quotes.iter().all(|q| {
+            q.as_ref().is_some_and(|q| {
+                (0..=30_000).contains(&q.age_ms)
+                    && q.ask - q.bid <= 0.10
+                    && q.ask_depth >= min_top_depth
+            })
+        });
+        rows.push(NflScanRow {
+            pair,
+            quotes,
+            usable,
+        });
+    }
+    Ok(rows)
+}
+
+async fn run_nfl_scan(limit: usize, min_top_depth: f64, json: bool) -> Result<String, String> {
+    let rows = scan_nfl(limit, min_top_depth).await?;
+    if json {
+        return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
+    }
+    if rows.is_empty() {
+        return Ok("No matching open NFL game markets found.".into());
+    }
+    let mut output = String::from("KALSHI MARKET                      POLY ID   ASK/DEPTH (Kalshi YES | Poly YES | Poly NO)    STATUS\n");
+    for row in rows {
+        let quotes = row
+            .quotes
+            .map(|q| match q {
+                Some(q) => format!("{:.3}/{:.1}", q.ask, q.ask_depth),
+                None => "unavailable".into(),
+            })
+            .join(" | ");
+        output.push_str(&format!(
+            "{:<34} {:<9} {:<42} {}\n",
+            row.pair.kalshi_market_id,
+            row.pair.polymarket_market_id,
+            quotes,
+            if row.usable {
+                "eligible"
+            } else {
+                "thin, stale, or unavailable"
+            }
+        ));
+    }
+    Ok(output)
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
@@ -767,6 +930,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             dev,
         }) => run_up(dataset, port, no_open, dev).await,
         Some(Command::Shadow {
+            nfl: _,
+            max_games,
             kalshi_market,
             polymarket_market,
             polymarket_yes_token,
@@ -782,11 +947,13 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_quote_age_ms,
             slippage_bps,
         }) => {
+            let manual_pair = kalshi_market
+                .zip(polymarket_market)
+                .zip(polymarket_yes_token.zip(polymarket_no_token))
+                .map(|((kalshi, poly), (yes, no))| (kalshi, poly, yes, no));
             run_shadow(
-                kalshi_market,
-                polymarket_market,
-                polymarket_yes_token,
-                polymarket_no_token,
+                manual_pair,
+                max_games,
                 duration_minutes,
                 kalshi_poll_interval_ms,
                 initial_cash_usd,
@@ -800,6 +967,11 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             )
             .await
         }
+        Some(Command::NflScan {
+            limit,
+            min_top_depth,
+            json,
+        }) => run_nfl_scan(limit, min_top_depth, json).await,
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
             venue,

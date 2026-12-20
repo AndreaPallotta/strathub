@@ -1322,6 +1322,8 @@ version = "3.0.0-alpha.1"
 dependencies = [
  "chrono",
  "clap",
+ "serde",
+ "serde_json",
  "strathub-core",
  "strathub-engine",
  "strathub-feeds",
