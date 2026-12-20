@@ -1,14 +1,4 @@
-import {
-  Card,
-  Text,
-  TextInput,
-  Button,
-  Group,
-  Stack,
-  Switch,
-  Badge,
-  Paper,
-} from '@mantine/core';
+import { Alert, Button, Card, Stack, Text, TextInput } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconBrandDiscord, IconBrandSlack, IconSend } from '@tabler/icons-react';
 import { useState } from 'react';
@@ -17,123 +7,84 @@ import { sendTestWebhook } from '../../api/engine';
 export function WebhookSettingsPanel() {
   const [slackUrl, setSlackUrl] = useState('');
   const [discordUrl, setDiscordUrl] = useState('');
-  const [notifyFills, setNotifyFills] = useState(true);
-  const [notifyRisk, setNotifyRisk] = useState(true);
-  const [notifyBacktest, setNotifyBacktest] = useState(true);
-
-  const [testingSlack, setTestingSlack] = useState(false);
-  const [testingDiscord, setTestingDiscord] = useState(false);
+  const [testing, setTesting] = useState<'slack' | 'discord' | null>(null);
 
   const handleTestWebhook = async (platform: 'slack' | 'discord', url: string) => {
-    if (!url) return;
-    const setTesting = platform === 'slack' ? setTestingSlack : setTestingDiscord;
     const label = platform === 'slack' ? 'Slack' : 'Discord';
-    setTesting(true);
+    setTesting(platform);
     try {
-      await sendTestWebhook(url, platform);
+      await sendTestWebhook(url.trim(), platform);
       notifications.show({
-        title: `${label} Webhook Test Sent`,
-        message: `Successfully dispatched test notification payload to ${label}`,
+        title: `${label} test sent`,
+        message: 'The engine accepted the test notification.',
         color: 'green',
       });
     } catch (err) {
       notifications.show({
-        title: `${label} Test Failed`,
+        title: `${label} test failed`,
         message: String(err),
         color: 'red',
       });
     } finally {
-      setTesting(false);
+      setTesting(null);
     }
   };
 
   return (
     <Card withBorder radius="md" p="md">
-      <Group justify="space-between" mb="sm">
-        <Text fw={600} size="md">
-          Slack & Discord Webhook Alert Integration
-        </Text>
-        <Badge color="violet" variant="filled">
-          Real-Time Push Alerts
-        </Badge>
-      </Group>
-
       <Stack gap="md">
-        <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
-          <Group justify="space-between" mb="xs">
-            <Group gap="xs">
-              <IconBrandSlack size={20} color="#e01e5a" />
-              <Text size="xs" fw={600}>
-                Slack Incoming Webhook URL
-              </Text>
-            </Group>
+        <div>
+          <Text fw={600} size="md">Webhook test</Text>
+          <Text size="sm" c="dimmed">
+            Send a one-time test message to check a Slack or Discord webhook.
+          </Text>
+        </div>
+
+        <Alert color="blue" variant="light">
+          These URLs are used only for the test request and are not saved. Event alerts are not configured from this dashboard.
+        </Alert>
+
+        <TextInput
+          label="Slack incoming webhook URL"
+          placeholder="https://hooks.slack.com/services/..."
+          value={slackUrl}
+          onChange={(event) => setSlackUrl(event.currentTarget.value)}
+          rightSection={
             <Button
               size="xs"
               variant="light"
               color="pink"
-              leftSection={<IconSend size={14} />}
-              onClick={() => handleTestWebhook('slack', slackUrl)}
-              disabled={!slackUrl}
-              loading={testingSlack}
+              aria-label="Send Slack test"
+              onClick={() => void handleTestWebhook('slack', slackUrl)}
+              disabled={!slackUrl.trim() || testing !== null}
+              loading={testing === 'slack'}
             >
-              Test Slack Alert
+              <IconSend size={14} />
             </Button>
-          </Group>
-          <TextInput
-            size="xs"
-            placeholder="https://hooks.slack.com/services/T00/B00/XXXX"
-            value={slackUrl}
-            onChange={(e) => setSlackUrl(e.currentTarget.value)}
-          />
-        </Paper>
+          }
+          leftSection={<IconBrandSlack size={16} color="#e01e5a" />}
+        />
 
-        <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
-          <Group justify="space-between" mb="xs">
-            <Group gap="xs">
-              <IconBrandDiscord size={20} color="#5865f2" />
-              <Text size="xs" fw={600}>
-                Discord Webhook URL
-              </Text>
-            </Group>
+        <TextInput
+          label="Discord webhook URL"
+          placeholder="https://discord.com/api/webhooks/..."
+          value={discordUrl}
+          onChange={(event) => setDiscordUrl(event.currentTarget.value)}
+          rightSection={
             <Button
               size="xs"
               variant="light"
               color="indigo"
-              leftSection={<IconSend size={14} />}
-              onClick={() => handleTestWebhook('discord', discordUrl)}
-              disabled={!discordUrl}
-              loading={testingDiscord}
+              aria-label="Send Discord test"
+              onClick={() => void handleTestWebhook('discord', discordUrl)}
+              disabled={!discordUrl.trim() || testing !== null}
+              loading={testing === 'discord'}
             >
-              Test Discord Alert
+              <IconSend size={14} />
             </Button>
-          </Group>
-          <TextInput
-            size="xs"
-            placeholder="https://discord.com/api/webhooks/123456/abcdef"
-            value={discordUrl}
-            onChange={(e) => setDiscordUrl(e.currentTarget.value)}
-          />
-        </Paper>
-
-        <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
-          <Text size="xs" fw={600} mb="xs" c="dimmed">
-            Notification Trigger Preferences
-          </Text>
-          <Stack gap="xs">
-            <Group justify="space-between">
-              <Text size="xs">Notify on Order Fills & Trades</Text>
-              <Switch size="xs" checked={notifyFills} onChange={(e) => setNotifyFills(e.currentTarget.checked)} />
-            </Group>
-            <Group justify="space-between">
-              <Text size="xs">Notify on Risk Limits / Circuit Breakers</Text>
-              <Switch size="xs" checked={notifyRisk} onChange={(e) => setNotifyRisk(e.currentTarget.checked)} />
-            </Group>
-            <Group justify="space-between">
-              <Text size="xs">Notify on Backtest Completion</Text>
-              <Switch size="xs" checked={notifyBacktest} onChange={(e) => setNotifyBacktest(e.currentTarget.checked)} />
-            </Group>
-          </Stack>
-        </Paper>
+          }
+          leftSection={<IconBrandDiscord size={16} color="#5865f2" />}
+        />
       </Stack>
     </Card>
   );

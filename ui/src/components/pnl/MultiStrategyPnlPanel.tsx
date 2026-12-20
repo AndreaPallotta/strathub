@@ -87,8 +87,7 @@ export function MultiStrategyPnlPanel() {
 
         {series.length === 0 ? (
           <Text size="xs" c="dimmed">
-            No per-strategy PnL data yet. Make sure your engine sends
-            <code> pnl_update </code> events with <code>strategy_id</code>.
+            The current engine stream provides portfolio PnL, not separate PnL series for each strategy.
           </Text>
         ) : (
           <ReactApexChart

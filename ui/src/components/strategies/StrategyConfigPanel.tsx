@@ -23,8 +23,8 @@ export function StrategyConfigPanel() {
   );
 
   useEffect(() => {
-    setRawConfig('');
-  }, [selectedStrategyId]);
+    setRawConfig(JSON.stringify(currentStrategy?.params ?? {}, null, 2));
+  }, [selectedStrategyId, currentStrategy?.params]);
 
   const handleApply = async () => {
     if (!selectedStrategyId) {
@@ -38,8 +38,8 @@ export function StrategyConfigPanel() {
 
     let parsed: unknown;
     try {
-      parsed = rawConfig.trim() ? JSON.parse(rawConfig) : {};
-    } catch (err) {
+      parsed = JSON.parse(rawConfig);
+    } catch {
       notifications.show({
         title: 'Invalid JSON',
         message: 'Fix the JSON before applying.',
@@ -60,7 +60,7 @@ export function StrategyConfigPanel() {
       console.error('Failed to update strategy config', err);
       notifications.show({
         title: 'Failed to update config',
-        message: 'Check engine logs / REST endpoint.',
+        message: String(err),
         color: 'red',
       });
     } finally {
@@ -84,15 +84,15 @@ export function StrategyConfigPanel() {
       ) : (
         <>
           <Text size="xs" c="dimmed" mb="xs">
-            Edit JSON config for{' '}
+            Edit numeric parameter overrides for{' '}
             <strong>{currentStrategy?.name ?? selectedStrategyId}</strong>.
-            This is sent as <code>{`{ config: ... }`}</code> to the engine REST API.
+            Parameter names and valid ranges are listed above.
           </Text>
 
           <Textarea
             minRows={8}
             autosize
-            placeholder='e.g. { "threshold": 2.0, "lookback": 60 }'
+            placeholder='e.g. { "min_edge_usd": 0.02 }'
             value={rawConfig}
             onChange={(e) => setRawConfig(e.currentTarget.value)}
             mb="xs"
@@ -103,7 +103,7 @@ export function StrategyConfigPanel() {
               size="xs"
               variant="light"
               onClick={handleApply}
-              disabled={busy}
+              disabled={busy || !currentStrategy}
             >
               Apply to engine
             </Button>

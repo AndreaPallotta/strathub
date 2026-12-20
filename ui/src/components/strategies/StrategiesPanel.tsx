@@ -12,6 +12,7 @@ import {
 } from '@mantine/core';
 import { IconX } from '@tabler/icons-react';
 import { useState, useMemo } from 'react';
+import { notifications } from '@mantine/notifications';
 import { useEngineStore } from '../../state/engineStore';
 import { toggleStrategy } from '../../api/engine';
 import { savePrefs } from '../../lib/prefs';
@@ -20,17 +21,28 @@ type StatusFilter = 'all' | 'enabled' | 'disabled';
 
 export function StrategiesPanel() {
   const strategies = useEngineStore((s) => s.strategies);
+  const connectionStatus = useEngineStore((s) => s.connectionStatus);
   const selectedStrategyId = useEngineStore((s) => s.selectedStrategyId);
   const setSelectedStrategy = useEngineStore((s) => s.setSelectedStrategy);
+  const upsertStrategy = useEngineStore((s) => s.upsertStrategy);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [pendingIds, setPendingIds] = useState<string[]>([]);
 
   async function handleToggle(id: string, enabled: boolean) {
+    setPendingIds((ids) => [...ids, id]);
     try {
-      await toggleStrategy(id, enabled);
+      upsertStrategy(await toggleStrategy(id, enabled));
     } catch (e) {
       console.error('Failed to toggle strategy', e);
+      notifications.show({
+        title: 'Could not update strategy',
+        message: String(e),
+        color: 'red',
+      });
+    } finally {
+      setPendingIds((ids) => ids.filter((pendingId) => pendingId !== id));
     }
   }
 
@@ -90,7 +102,11 @@ export function StrategiesPanel() {
 
       {filtered.length === 0 ? (
         <Text size="xs" c="dimmed" mt="xs">
-          No strategies match current filters.
+          {strategies.length === 0
+            ? connectionStatus === 'connected'
+              ? 'The engine returned no strategies. Refresh engine state or restart the engine.'
+              : 'Waiting for the engine connection before loading strategies.'
+            : 'No strategies match the current filters.'}
         </Text>
       ) : (
         <Table striped highlightOnHover withTableBorder>
@@ -136,6 +152,7 @@ export function StrategiesPanel() {
                       <Switch
                         size="xs"
                         checked={row.enabled}
+                        disabled={pendingIds.includes(row.id)}
                         onChange={(e) =>
                           handleToggle(row.id, e.currentTarget.checked)
                         }

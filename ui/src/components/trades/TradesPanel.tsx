@@ -15,6 +15,11 @@ import { loadPrefs, savePrefs } from '../../lib/prefs';
 
 type SideFilter = 'all' | 'buy' | 'sell';
 type TimeRange = 'all' | '5m' | '1h' | '1d';
+const TIME_RANGES: TimeRange[] = ['all', '5m', '1h', '1d'];
+
+function readRange(value?: string): TimeRange {
+  return TIME_RANGES.includes(value as TimeRange) ? (value as TimeRange) : 'all';
+}
 
 function rangeToMs(range: TimeRange): number | null {
   switch (range) {
@@ -36,17 +41,19 @@ export function TradesPanel() {
 
   const [instrumentFilter, setInstrumentFilter] = useState('');
   const [sideFilter, setSideFilter] = useState<SideFilter>('all');
-  const [range, setRange] = useState<TimeRange>(
-    (prefs.tradesRange as TimeRange) || 'all'
+  const [range, setRange] = useState<TimeRange>(() => readRange(prefs.tradesRange));
+
+  const latestTradeTimestamp = trades.reduce(
+    (latest, trade) => Math.max(latest, trade.ts ?? Number.NEGATIVE_INFINITY),
+    Number.NEGATIVE_INFINITY
   );
 
   const filtered = useMemo(() => {
-    const now = Date.now();
     const windowMs = rangeToMs(range);
+    const cutoff = windowMs === null ? null : latestTradeTimestamp - windowMs;
 
     return trades.filter((t) => {
       const inst = t.instrument || t.kalshi_ticker || '';
-      const timestamp = t.ts || Date.now();
       if (selectedStrategyId && t.strategy_id !== selectedStrategyId) {
         return false;
       }
@@ -59,12 +66,12 @@ export function TradesPanel() {
       if (sideFilter !== 'all' && t.side.toLowerCase() !== sideFilter.toLowerCase()) {
         return false;
       }
-      if (windowMs != null && now - timestamp > windowMs) {
+      if (cutoff !== null && (t.ts === undefined || t.ts < cutoff)) {
         return false;
       }
       return true;
     });
-  }, [trades, selectedStrategyId, instrumentFilter, sideFilter, range]);
+  }, [trades, latestTradeTimestamp, selectedStrategyId, instrumentFilter, sideFilter, range]);
 
   const title = selectedStrategyId
     ? `Trades – ${selectedStrategyId}`
@@ -115,11 +122,16 @@ export function TradesPanel() {
             ]}
           />
         </Group>
+        <Text size="xs" c="dimmed">
+          Time windows use event timestamps, including recorded replay time.
+        </Text>
       </Stack>
 
       {filtered.length === 0 ? (
         <Text size="xs" c="dimmed" mt="xs">
-          No trades match filters.
+          {trades.length > 0 && range !== 'all'
+            ? `No trades in the last ${range} of event time.`
+            : 'No trades match the current filters.'}
         </Text>
       ) : (
         <ScrollArea h={260} type="always" offsetScrollbars>
@@ -142,7 +154,7 @@ export function TradesPanel() {
                   <Table.Tr key={t.id ?? idx}>
                     <Table.Td>
                       <Text size="xs" c="dimmed">
-                        {new Date(t.ts || Date.now()).toLocaleTimeString()}
+                        {t.ts ? new Date(t.ts).toLocaleTimeString() : '—'}
                       </Text>
                     </Table.Td>
                     <Table.Td>{t.strategy_id}</Table.Td>

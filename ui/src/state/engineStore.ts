@@ -12,6 +12,7 @@ import type {
 } from '../types/engine';
 
 const BACKTESTS_STORAGE_KEY = 'strathub_persistent_backtests';
+const MAX_PNL_POINTS = 20_000;
 
 function loadPersistedBacktests(): BacktestRun[] {
   try {
@@ -49,6 +50,7 @@ interface EngineState {
   running: boolean;
   killSwitchHalted: boolean;
   killSwitchReason: string | null;
+  eventsProcessed: number;
   datasets: string[];
   pnlSeries: PnlPoint[];
   strategyPnl: Record<string, PnlPoint[]>;
@@ -92,6 +94,7 @@ export const useEngineStore = create<EngineStore>((set) => ({
   running: false,
   killSwitchHalted: false,
   killSwitchReason: null,
+  eventsProcessed: 0,
   datasets: [],
   pnlSeries: [],
   strategyPnl: {},
@@ -129,9 +132,10 @@ export const useEngineStore = create<EngineStore>((set) => ({
       running: snapshot.running,
       killSwitchHalted: snapshot.kill_switch_halted,
       killSwitchReason: snapshot.kill_switch_reason,
+      eventsProcessed: snapshot.events_processed,
       strategies: snapshot.strategies ?? [],
       positions: (snapshot.positions ?? []).map(mapDaemonPosition),
-      trades: (snapshot.recent_fills ?? []).map(mapDaemonFill).slice(0, 200),
+      trades: (snapshot.recent_fills ?? []).map(mapDaemonFill).slice(-200).reverse(),
       logs: (snapshot.recent_logs ?? [])
         .map((entry) => `[${entry.level}] ${entry.message}`)
         .slice(-500),
@@ -147,7 +151,8 @@ export const useEngineStore = create<EngineStore>((set) => ({
 
   addPnlPoint(point) {
     set((state) => ({
-      pnlSeries: [...state.pnlSeries, point],
+      eventsProcessed: state.eventsProcessed + 1,
+      pnlSeries: [...state.pnlSeries, point].slice(-MAX_PNL_POINTS),
     }));
   },
 
@@ -157,7 +162,7 @@ export const useEngineStore = create<EngineStore>((set) => ({
       return {
         strategyPnl: {
           ...state.strategyPnl,
-          [strategyId]: [...existing, point],
+          [strategyId]: [...existing, point].slice(-MAX_PNL_POINTS),
         },
       };
     });
@@ -202,6 +207,9 @@ export const useEngineStore = create<EngineStore>((set) => ({
   addTrade(trade) {
     const MAX_TRADES = 200;
     set((state) => {
+      if (trade.id && state.trades.some((existing) => existing.id === trade.id)) {
+        return state;
+      }
       const next = [trade, ...state.trades];
       if (next.length > MAX_TRADES) next.length = MAX_TRADES;
       return { trades: next };
@@ -246,6 +254,7 @@ export const useEngineStore = create<EngineStore>((set) => ({
       running: false,
       killSwitchHalted: false,
       killSwitchReason: null,
+      eventsProcessed: 0,
       datasets: [],
       pnlSeries: [],
       strategyPnl: {},

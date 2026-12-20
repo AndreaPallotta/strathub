@@ -17,7 +17,7 @@ import {
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconPrinter } from '@tabler/icons-react';
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import Chart from 'react-apexcharts';
 import type { ApexOptions } from 'apexcharts';
 import { useEngineStore } from '../../state/engineStore';
@@ -37,6 +37,12 @@ export function BacktestPanel() {
   const [strategyId, setStrategyId] = useState<string | null>(null);
   const [dataset, setDataset] = useState<string | null>(availableDatasets[0]);
   const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    if (datasets.length > 0 && (!dataset || !datasets.includes(dataset))) {
+      setDataset(datasets[0]);
+    }
+  }, [datasets, dataset]);
 
   // Modal State
   const [selectedRun, setSelectedRun] = useState<BacktestRun | null>(null);

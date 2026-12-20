@@ -5,6 +5,10 @@ import { useEngineStore } from '../../state/engineStore';
 export function PositionsPanel() {
   const positions = useEngineStore((s) => s.positions);
   const strategies = useEngineStore((s) => s.strategies);
+  const openPositions = useMemo(
+    () => positions.filter((position) => Math.abs(position.size) > 1e-9),
+    [positions]
+  );
 
   const [instrumentFilter, setInstrumentFilter] = useState('');
   const [strategyFilter, setStrategyFilter] = useState<string | null>(null);
@@ -15,7 +19,7 @@ export function PositionsPanel() {
   ];
 
   const filtered = useMemo(() => {
-    return positions.filter((p) => {
+    return openPositions.filter((p) => {
       if (
         instrumentFilter &&
         !p.instrument.toLowerCase().includes(instrumentFilter.toLowerCase())
@@ -25,7 +29,7 @@ export function PositionsPanel() {
       if (strategyFilter && p.strategy_id !== strategyFilter) return false;
       return true;
     });
-  }, [positions, instrumentFilter, strategyFilter]);
+  }, [openPositions, instrumentFilter, strategyFilter]);
 
   return (
     <Card withBorder radius="md" h="100%">
@@ -33,7 +37,7 @@ export function PositionsPanel() {
         <Group justify="space-between">
           <Text fw={500}>Open Positions</Text>
           <Badge size="sm" variant="light">
-            {positions.length} total
+            {openPositions.length} open
           </Badge>
         </Group>
         <Group gap="xs">
@@ -56,7 +60,9 @@ export function PositionsPanel() {
 
       {filtered.length === 0 ? (
         <Text size="xs" c="dimmed">
-          No positions match filters.
+          {openPositions.length === 0
+            ? 'No open positions yet. A strategy needs a fill before inventory appears here.'
+            : 'No open positions match the current filters.'}
         </Text>
       ) : (
         <Table striped highlightOnHover withTableBorder>

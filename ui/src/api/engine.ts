@@ -58,7 +58,7 @@ interface DaemonBacktestReport {
   trade_pnls: number[];
 }
 
-export type EngineCommand = 'pause_all' | 'resume_all' | 'reload_config';
+export type EngineCommand = 'pause_all' | 'resume_all';
 
 export type WebhookPlatform = 'discord' | 'slack' | 'generic';
 
@@ -80,7 +80,7 @@ export function mapDaemonPosition(p: DaemonPosition): Position {
 export function mapDaemonFill(f: DaemonFill): Trade {
   const instrument = `${f.venue}:${f.market_id}:${f.outcome}`;
   return {
-    id: `${f.timestamp_ms}-${f.strategy_id}-${f.market_id}`,
+    id: `${f.timestamp_ms}-${f.strategy_id}-${f.venue}-${f.market_id}-${f.outcome}-${f.side}`,
     strategy_id: f.strategy_id,
     kalshi_ticker: f.venue === 'kalshi' ? f.market_id : undefined,
     instrument,
@@ -150,9 +150,14 @@ export async function updateStrategyConfig(
   strategyId: string,
   config: unknown
 ): Promise<void> {
-  if (typeof config === 'object' && config !== null) {
-    await updateStrategyParams(strategyId, config as Record<string, number>);
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new Error('Strategy parameters must be a JSON object of numbers.');
   }
+  const entries = Object.entries(config);
+  if (entries.some(([, value]) => typeof value !== 'number' || !Number.isFinite(value))) {
+    throw new Error('Every strategy parameter must have a finite numeric value.');
+  }
+  await updateStrategyParams(strategyId, Object.fromEntries(entries) as Record<string, number>);
 }
 
 export async function sendEngineCommand(command: EngineCommand): Promise<void> {
@@ -166,8 +171,6 @@ export async function sendEngineCommand(command: EngineCommand): Promise<void> {
       method: 'POST',
       body: JSON.stringify({ running: true }),
     });
-  } else if (command === 'reload_config') {
-    await fetchEngineSnapshot();
   }
 }
 

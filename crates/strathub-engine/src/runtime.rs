@@ -97,11 +97,20 @@ impl EngineHandle {
 
     /// Creates an engine pre-loaded with the default native arb and mean-reversion strategies.
     pub fn with_default_strategies(config: EngineConfig) -> Result<Self, CoreError> {
+        Self::with_default_strategies_for_markets(config, "KXFED-25DEC-T425", "pm-fed-dec-2025")
+    }
+
+    /// Creates an engine with default strategies bound to the supplied paired markets.
+    pub fn with_default_strategies_for_markets(
+        config: EngineConfig,
+        kalshi_market_id: impl Into<String>,
+        polymarket_market_id: impl Into<String>,
+    ) -> Result<Self, CoreError> {
         let handle = Self::new(config)?;
         let arb = CrossVenueArbStrategy::new(
             "cross_venue_arb",
-            "KXFED-25DEC-T425",
-            "pm-fed-dec-2025",
+            kalshi_market_id,
+            polymarket_market_id,
             None,
             StrategyParams::new().with_param("min_edge_usd", 0.01),
         )?;

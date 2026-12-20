@@ -13,7 +13,7 @@ import {
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconFlame, IconPlayerPlay } from '@tabler/icons-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { runOptimization } from '../../api/engine';
 import { useEngineStore } from '../../state/engineStore';
 import type { OptimizationReport } from '../../types/engine';
@@ -56,6 +56,23 @@ export function ParamOptimizerPanel() {
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<OptimizationReport | null>(null);
 
+  useEffect(() => {
+    if (datasets.length > 0 && (!dataset || !datasets.includes(dataset))) {
+      setDataset(datasets[0]);
+    }
+  }, [datasets, dataset]);
+
+  useEffect(() => {
+    if (strategies.length > 0 && (!strategyId || !strategies.some((s) => s.id === strategyId))) {
+      const nextStrategy = strategies[0];
+      setStrategyId(nextStrategy.id);
+      if (nextStrategy.param_schema && nextStrategy.param_schema.length >= 2) {
+        setParamAName(nextStrategy.param_schema[0].name);
+        setParamBName(nextStrategy.param_schema[1].name);
+      }
+    }
+  }, [strategies, strategyId]);
+
   const selectedStrategy = strategies.find((s) => s.id === strategyId);
   const paramOptions = (selectedStrategy?.param_schema ?? []).map((p) => ({
     value: p.name,
@@ -80,10 +97,12 @@ export function ParamOptimizerPanel() {
     if (!strategyId || !dataset) return;
     const valuesA = buildGridValues(paramAStart, paramAEnd, paramAStep);
     const valuesB = buildGridValues(paramBStart, paramBEnd, paramBStep);
-    if (valuesA.length === 0 || valuesB.length === 0) {
+    if (valuesA.length === 0 || valuesB.length === 0 || paramAName === paramBName) {
       notifications.show({
-        title: 'Invalid Grid Bounds',
-        message: 'Ensure start <= end and step > 0 for both axes',
+        title: 'Invalid optimization grid',
+        message: paramAName === paramBName
+          ? 'Choose two different parameters for the grid axes.'
+          : 'Ensure start is no greater than end and step is greater than zero for both axes.',
         color: 'red',
       });
       return;
@@ -140,7 +159,7 @@ export function ParamOptimizerPanel() {
 
       <Stack gap="md">
         <Grid>
-          <Grid.Col span={4}>
+          <Grid.Col span={{ base: 12, lg: 4 }}>
             <Stack gap="xs">
               <Select
                 label="Target Strategy"
@@ -166,7 +185,7 @@ export function ParamOptimizerPanel() {
             </Stack>
           </Grid.Col>
 
-          <Grid.Col span={4}>
+          <Grid.Col span={{ base: 12, lg: 4 }}>
             <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
               <Select
                 size="xs"
@@ -184,7 +203,7 @@ export function ParamOptimizerPanel() {
             </Paper>
           </Grid.Col>
 
-          <Grid.Col span={4}>
+          <Grid.Col span={{ base: 12, lg: 4 }}>
             <Paper p="xs" radius="sm" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
               <Select
                 size="xs"
