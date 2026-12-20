@@ -12,6 +12,11 @@ pub struct MarketMetadata {
     pub status: String,
     pub yes_token_id: Option<String>,
     pub no_token_id: Option<String>,
+    /// Labels corresponding to `yes_token_id` and `no_token_id` for multi-outcome markets.
+    #[serde(default)]
+    pub outcome_labels: Vec<String>,
+    #[serde(default)]
+    pub game_start_ms: Option<i64>,
     pub close_time_ms: Option<i64>,
     pub settled_outcome: Option<Outcome>,
 }

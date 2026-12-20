@@ -81,6 +81,8 @@ pub fn parse_markets_response(json: &str) -> Result<Vec<MarketMetadata>, FeedErr
                 status: m.status,
                 yes_token_id: None,
                 no_token_id: None,
+                game_start_ms: None,
+                outcome_labels: vec!["Yes".into(), "No".into()],
                 close_time_ms: m.close_time.as_deref().and_then(parse_rfc3339_ms),
                 settled_outcome,
             }
@@ -374,6 +376,24 @@ impl KalshiClient {
         let mut url = format!("{}/markets?limit={limit}", self.base_url);
         if let Some(st) = status {
             url.push_str(&format!("&status={st}"));
+        }
+        let body = get_text_with_retry(&self.http, Venue::Kalshi, &url, &self.retry).await?;
+        parse_markets_response(&body)
+    }
+
+    /// Lists markets within one Kalshi series using the public market endpoint.
+    pub async fn list_series_markets(
+        &self,
+        series_ticker: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MarketMetadata>, FeedError> {
+        let mut url = format!(
+            "{}/markets?series_ticker={series_ticker}&limit={limit}",
+            self.base_url
+        );
+        if let Some(status) = status {
+            url.push_str(&format!("&status={status}"));
         }
         let body = get_text_with_retry(&self.http, Venue::Kalshi, &url, &self.retry).await?;
         parse_markets_response(&body)
