@@ -1,7 +1,7 @@
 {
   "name": "ui",
   "private": true,
-  "version": "0.0.0",
+  "version": "3.0.0-alpha.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -17,7 +17,6 @@
     "@mantine/hooks": "^8.3.9",
     "@mantine/notifications": "^8.3.9",
     "@tabler/icons-react": "^3.35.0",
-    "@tauri-apps/api": "^2.3.0",
     "apexcharts": "^5.3.6",
     "luxon": "^3.7.2",
     "react": "^19.2.0",
