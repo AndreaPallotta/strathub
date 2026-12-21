@@ -1,5 +1,10 @@
 use strathub_feeds::game_state::{EspnNflScoreboard, GameStateProvider};
 mod backtest_cmd;
+mod shadow_bundle;
+
+use shadow_bundle::{
+    BundleWriter, Event as BundleEvent, Manifest, Markets, Summary as BundleSummary,
+};
 
 use backtest_cmd::{run_backtest_cmd, run_optimize_cmd, CliStrategy};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
@@ -9,7 +14,7 @@ use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::time::{Duration, Instant};
 use strathub_core::Outcome;
-use strathub_engine::{EngineConfig, EngineHandle};
+use strathub_engine::EngineConfig;
 use strathub_feeds::{
     fetch_kalshi_history, fetch_paired_history, fetch_polymarket_history_range,
     load_recorded_events, record_feed, DatasetWriter, FeedEvent, KalshiClient, KalshiPollingFeed,
@@ -203,7 +208,11 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Inspect a recorded NDJSON or .ndjson.gz dataset
+    /// Print the manifest and summary of a shadow run bundle.
+    InspectRun { path: PathBuf },
+    /// Reproduce paper fills and PnL from a completed shadow run bundle.
+    ReplayRun { path: PathBuf },
+    /// Inspect a legacy market-data recording.
     InspectDataset {
         /// Path to recorded dataset file
         path: PathBuf,
@@ -454,21 +463,22 @@ async fn run_shadow(
         max_exposure_usd,
         ..EngineConfig::default()
     };
+    let max_drawdown_pct = config.max_drawdown_pct;
     let mut background_tasks = tokio::task::JoinSet::new();
-    let (engine, tickers, polymarket_tokens, market_summary) =
+    let (scores_tx, mut scores_rx) = tokio::sync::mpsc::channel(16);
+    let (markets, tickers, polymarket_tokens, market_summary) =
         if let Some((kalshi, poly, yes, no)) = manual_pair {
             if yes == no {
                 return Err("Polymarket YES and NO token IDs must be different".into());
             }
-            let engine = EngineHandle::with_default_strategies_for_markets(
-                config,
-                kalshi.clone(),
-                poly.clone(),
-            )
-            .map_err(|e| e.to_string())?;
             let summary = format!("Kalshi {kalshi} / Polymarket {poly}");
             (
-                engine,
+                Markets::Manual {
+                    kalshi: kalshi.clone(),
+                    polymarket: poly.clone(),
+                    yes_token: yes.clone(),
+                    no_token: no.clone(),
+                },
                 vec![kalshi],
                 HashMap::from([
                     (yes, (poly.clone(), Outcome::Yes)),
@@ -490,45 +500,42 @@ async fn run_shadow(
                     "No NFL games with usable books. Run nfl-scan for quote diagnostics.".into(),
                 );
             }
-            let engine = EngineHandle::new(config).map_err(|e| e.to_string())?;
-            if nfl_fair_value {
-                engine.enable_nfl_fair_value(nfl_paper_fills);
-            } else {
-                let strategy = strathub_core::MeanReversionMmStrategy::new(
-                    "mean_reversion_mm",
-                    Default::default(),
-                )
-                .map_err(|e| e.to_string())?;
-                engine.register_strategy(Box::new(strategy), true);
-            }
             let tickers = games.iter().map(|g| g.kalshi_market_id.clone()).collect();
             let summary = games
                 .iter()
                 .map(|g| g.event_key.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            engine.track_nfl_games(games.clone());
-            let scoreboard_engine = engine.clone();
             let scoreboard_games = games.clone();
             background_tasks
-                .spawn(async move { poll_nfl_scores(scoreboard_engine, scoreboard_games).await });
+                .spawn(async move { poll_nfl_scores(scores_tx, scoreboard_games).await });
             let tokens = games
-                .into_iter()
+                .iter()
                 .flat_map(|g| {
                     [
                         (
-                            g.polymarket_yes_token_id,
+                            g.polymarket_yes_token_id.clone(),
                             (g.polymarket_market_id.clone(), Outcome::Yes),
                         ),
                         (
-                            g.polymarket_no_token_id,
-                            (g.polymarket_market_id, Outcome::No),
+                            g.polymarket_no_token_id.clone(),
+                            (g.polymarket_market_id.clone(), Outcome::No),
                         ),
                     ]
                 })
                 .collect();
-            (engine, tickers, tokens, summary)
+            (
+                Markets::Nfl {
+                    pairs: games,
+                    fair_value: nfl_fair_value,
+                    paper_fills: nfl_paper_fills,
+                },
+                tickers,
+                tokens,
+                summary,
+            )
         };
+    let engine = markets.engine(config).map_err(|error| error.to_string())?;
     let kalshi = KalshiPollingFeed::new(
         KalshiClient::new().map_err(|e| e.to_string())?,
         tickers,
@@ -540,8 +547,6 @@ async fn run_shadow(
         .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
     let mut feed = PairedMarketFeed::new(kalshi, polymarket);
     engine.configure_shadow_execution(execution_delay_ms, max_quote_age_ms, slippage_bps);
-    let mut writer = DatasetWriter::create(&output).map_err(|e| e.to_string())?;
-
     if ui_build_is_stale() {
         build_ui()?;
     }
@@ -549,6 +554,36 @@ async fn run_shadow(
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
         .await
         .map_err(|e| format!("failed to bind shadow dashboard at {url}: {e}"))?;
+    let session_started_at = chrono::Utc::now().timestamp_millis();
+    let duration_ms = duration_minutes.saturating_mul(60_000);
+    if output.try_exists().map_err(|error| error.to_string())? {
+        return Err(format!(
+            "shadow recording already exists at {}",
+            output.display()
+        ));
+    }
+    let mut bundle = BundleWriter::create(
+        &output,
+        Manifest {
+            schema_version: shadow_bundle::SCHEMA_VERSION,
+            run_id: String::new(),
+            engine_version: strathub_core::VERSION.to_string(),
+            started_at_ms: session_started_at,
+            duration_ms,
+            initial_cash_usd,
+            max_exposure_usd,
+            max_drawdown_pct,
+            delay_ms: execution_delay_ms,
+            max_quote_age_ms,
+            slippage_bps,
+            kalshi_poll_interval_ms,
+            markets,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let mut writer = DatasetWriter::create_new(&output).map_err(|e| e.to_string())?;
+    let control_revision = engine.control_revision();
+    engine.start_shadow_session_at(duration_ms, session_started_at);
     if !no_open {
         let _ = open_browser(&url);
     }
@@ -561,7 +596,6 @@ async fn run_shadow(
         )
         .await
     });
-    engine.start_shadow_session(duration_minutes.saturating_mul(60_000));
 
     println!(
         "Starting local paper shadow run for {} minute(s) on {}. No venue orders will be submitted.",
@@ -570,15 +604,23 @@ async fn run_shadow(
     let start_instant = Instant::now();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(duration_minutes.saturating_mul(60));
-    let exit_engine = engine.clone();
+    let interval = Duration::from_secs(5);
+    let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel(1);
     background_tasks.spawn(async move {
-        let interval = Duration::from_secs(5);
-        let mut samples =
-            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            samples.tick().await;
-            exit_engine.sample_shadow_exit();
+            // Keep the pending feed read alive when a scoreboard or exit sample arrives.
+            let result = feed.next_event().await;
+            let ended = !matches!(&result, Ok(Some(_)));
+            if feed_tx
+                .send((chrono::Utc::now().timestamp_millis(), result))
+                .await
+                .is_err()
+                || ended
+            {
+                break;
+            }
         }
     });
     let mut stop_reason = "completed";
@@ -592,12 +634,38 @@ async fn run_shadow(
                     break;
                 }
             }
-            event = feed.next_event() => {
+            _ = samples.tick() => {
+                let received_at_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(sample) = engine.sample_shadow_exit_at(received_at_ms) {
+                    bundle.append(received_at_ms, BundleEvent::Exit { sample }).map_err(|e| e.to_string())?;
+                }
+            }
+            Some(scoreboard) = scores_rx.recv() => {
+                let received_at_ms = chrono::Utc::now().timestamp_millis();
+                if let BundleEvent::GameStates { keys, states } = &scoreboard {
+                    engine.update_game_states(keys, states);
+                }
+                bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
+            }
+            next = feed_rx.recv() => {
+                let Some((received_at_ms, event)) = next else {
+                    stop_reason = "feed_ended";
+                    break;
+                };
                 match event {
                     Ok(Some(event)) => {
+                        let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
                         writer.write_event(event.clone()).map_err(|e| e.to_string())?;
-                        let fills = engine.process_feed_event(event).map_err(|e| e.to_string())?;
+                        let (fills, processing_error) = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
                         simulated_fills = simulated_fills.saturating_add(fills.len() as u64);
+                        let failed = processing_error.is_some();
+                        bundle.append(received_at_ms, BundleEvent::Market {
+                            event, source_at_ms, fills, processing_error, pnl_usd: engine.total_pnl_usd(),
+                        }).map_err(|e| e.to_string())?;
+                        if failed {
+                            stop_reason = "processing_error";
+                            break;
+                        }
                     }
                     Ok(None) => {
                         stop_reason = "feed_ended";
@@ -605,6 +673,9 @@ async fn run_shadow(
                     }
                     Err(_) => {
                         stop_reason = "feed_error";
+                        bundle.append(chrono::Utc::now().timestamp_millis(), BundleEvent::Gap {
+                            source: "paired_market_feed".into(),
+                        }).map_err(|e| e.to_string())?;
                         break;
                     }
                 }
@@ -612,11 +683,17 @@ async fn run_shadow(
         }
     }
 
+    let finished_at_ms = chrono::Utc::now().timestamp_millis();
+    engine.finish_shadow_session_at(stop_reason, finished_at_ms);
+    let controls_changed = engine.control_revision() != control_revision;
     engine.set_running(false);
-    engine.finish_shadow_session(stop_reason);
     background_tasks.shutdown().await;
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
+    let bundle_summary = BundleSummary::from_engine(&engine, controls_changed, 0, simulated_fills)
+        .map_err(|e| e.to_string())?;
+    let bundle_path = bundle.finish(bundle_summary).map_err(|e| e.to_string())?;
+    println!("Shadow run bundle: {}", bundle_path.display());
     let snapshot = engine.snapshot();
     let elapsed = start_instant.elapsed().as_secs_f64();
     let total_pnl = snapshot.total_pnl_usd;
@@ -689,7 +766,10 @@ fn print_exit_estimate(label: &str, sample: &strathub_engine::ShadowExitSample) 
     }
 }
 
-async fn poll_nfl_scores(engine: EngineHandle, pairs: Vec<strathub_feeds::NflMarketPair>) {
+async fn poll_nfl_scores(
+    sender: tokio::sync::mpsc::Sender<BundleEvent>,
+    pairs: Vec<strathub_feeds::NflMarketPair>,
+) {
     let Ok(provider) = EspnNflScoreboard::new() else {
         eprintln!("Could not initialize the ESPN scoreboard client");
         return;
@@ -710,10 +790,28 @@ async fn poll_nfl_scores(engine: EngineHandle, pairs: Vec<strathub_feeds::NflMar
             match provider.scoreboard(date).await {
                 Ok(states) => {
                     unavailable.remove(&date);
-                    engine.update_game_states(keys, &states);
+                    if sender
+                        .send(BundleEvent::GameStates {
+                            keys: keys.clone(),
+                            states,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 Err(_) if unavailable.insert(date) => {
                     eprintln!("ESPN scoreboard unavailable for {date}. The next poll will retry.");
+                    if sender
+                        .send(BundleEvent::Gap {
+                            source: format!("espn_nfl:{date}"),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 Err(_) => {}
             }
@@ -1097,6 +1195,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             min_top_depth,
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
+        Some(Command::InspectRun { path }) => {
+            shadow_bundle::inspect(&path).map_err(|e| e.to_string())
+        }
+        Some(Command::ReplayRun { path }) => {
+            shadow_bundle::replay(&path).map_err(|e| e.to_string())
+        }
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
             venue,

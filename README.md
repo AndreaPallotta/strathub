@@ -109,6 +109,20 @@ and a ranked list of paper candidates. The same list is available as JSON at
 All other shadow options remain available, and explicitly supplied values override
 their defaults (for example, `--max-games 12`).
 
+Each shadow run writes a `.bundle` directory beside its market capture. Use the
+path printed at shutdown to inspect the manifest and final accounting or replay
+the recorded feed and scoreboard inputs offline.
+
+```sh
+cargo run -p strathub-cli -- inspect-run data/shadow/<capture>.ndjson.gz.bundle
+cargo run -p strathub-cli -- replay-run data/shadow/<capture>.ndjson.gz.bundle
+```
+
+The timeline uses sequential IDs to link market inputs to fills and PnL.
+A missing summary means the bundle did not finalize. Replay reports a mismatch
+or an unsupported session explicitly, including sessions with dashboard control
+changes during recording.
+
 The initial fair-value model assumes equally strong teams before kickoff. During
 regulation it applies a logistic curve to the score margin, scaled by
 `3 + 6 × sqrt(seconds remaining / 3600)`. It treats the outcomes as complements
