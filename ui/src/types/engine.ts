@@ -201,6 +201,9 @@ export interface ExecutionReport {
   status: 'filled' | 'partial_fill' | 'no_fill' | 'rejected' | 'skipped_stale' | string;
   rejection_reason: string | null;
   quote_age_ms: number;
+  quote_timestamp_ms: number | null;
+  complementary_book: boolean;
+  intent_reason: string;
   latency_ms: number;
   exposure_after_usd: number;
 }

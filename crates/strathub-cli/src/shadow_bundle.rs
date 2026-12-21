@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use strathub_core::{Fill, MeanReversionMmStrategy};
-use strathub_engine::{EngineConfig, EngineHandle, ShadowExitSample};
+use strathub_engine::{types::ExecutionReport, EngineConfig, EngineHandle, ShadowExitSample};
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -65,6 +65,8 @@ pub(crate) struct Manifest {
     pub max_exposure_usd: f64,
     pub max_drawdown_pct: f64,
     pub delay_ms: u64,
+    #[serde(default)]
+    pub shared_execution_depth: bool,
     pub max_quote_age_ms: u64,
     pub slippage_bps: f64,
     pub kalshi_poll_interval_ms: u64,
@@ -79,6 +81,7 @@ impl Manifest {
             max_drawdown_pct: self.max_drawdown_pct,
             ..EngineConfig::default()
         })?;
+        engine.set_shared_execution_depth(self.shared_execution_depth);
         engine.configure_shadow_execution(self.delay_ms, self.max_quote_age_ms, self.slippage_bps);
         engine.start_shadow_session_at(self.duration_ms, self.started_at_ms);
         Ok(engine)
@@ -100,6 +103,8 @@ pub(crate) enum Event {
         source_at_ms: i64,
         event: FeedEvent,
         fills: Vec<Fill>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_reports: Option<Vec<ExecutionReport>>,
         pnl_usd: f64,
         processing_error: Option<String>,
     },
@@ -295,16 +300,30 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
             Event::Market {
                 event,
                 fills,
+                execution_reports,
                 pnl_usd,
                 processing_error,
                 ..
             } => {
-                let (actual, error) = apply_market(&engine, event, received_at_ms);
-                if actual != fills || error != processing_error || engine.total_pnl_usd() != pnl_usd
+                let actual = apply_market(&engine, event, received_at_ms);
+                let different_routes = execution_reports.is_some_and(|expected| {
+                    expected.len() != actual.execution_reports.len()
+                        || expected.into_iter().zip(&actual.execution_reports).any(
+                            |(mut expected, actual)| {
+                                // CPU timing is diagnostic; routing decisions use the receipt clock.
+                                expected.latency_ms = actual.latency_ms;
+                                &expected != actual
+                            },
+                        )
+                });
+                if actual.fills != fills
+                    || actual.error != processing_error
+                    || engine.total_pnl_usd() != pnl_usd
+                    || different_routes
                 {
                     return Err(format!("replay mismatch at timeline entry {id}").into());
                 }
-                total_fills += actual.len() as u64;
+                total_fills += actual.fills.len() as u64;
             }
             Event::GameStates { keys, states } => engine.update_game_states(&keys, &states),
             Event::Gap { .. } => {}
@@ -327,14 +346,28 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
     }))?)
 }
 
+pub(crate) struct MarketResult {
+    pub fills: Vec<Fill>,
+    pub execution_reports: Vec<ExecutionReport>,
+    pub error: Option<String>,
+}
+
 pub(crate) fn apply_market(
     engine: &EngineHandle,
     event: FeedEvent,
     received_at_ms: i64,
-) -> (Vec<Fill>, Option<String>) {
-    match engine.process_feed_event_at(event, received_at_ms) {
-        Ok(fills) => (fills, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
+) -> MarketResult {
+    match engine.process_feed_event_with_reports_at(event, received_at_ms) {
+        Ok((fills, execution_reports)) => MarketResult {
+            fills,
+            execution_reports,
+            error: None,
+        },
+        Err(error) => MarketResult {
+            fills: Vec::new(),
+            execution_reports: Vec::new(),
+            error: Some(error.to_string()),
+        },
     }
 }
 
@@ -357,6 +390,7 @@ mod tests {
             max_exposure_usd: 5_000.0,
             max_drawdown_pct: 0.25,
             delay_ms: 250,
+            shared_execution_depth: true,
             max_quote_age_ms: 5_000,
             slippage_bps: 50.0,
             kalshi_poll_interval_ms: 1_000,
@@ -387,16 +421,17 @@ mod tests {
                 vec![PriceLevel::new(Price::new(bid)?, 20.0)?],
                 vec![PriceLevel::new(Price::new(ask)?, 20.0)?],
             )?);
-            let (fills, processing_error) = apply_market(&engine, event.clone(), now);
-            fill_count += fills.len() as u64;
+            let result = apply_market(&engine, event.clone(), now);
+            fill_count += result.fills.len() as u64;
             writer.append(
                 now,
                 Event::Market {
                     source_at_ms: now,
                     event,
-                    fills,
+                    fills: result.fills,
+                    execution_reports: Some(result.execution_reports),
                     pnl_usd: engine.total_pnl_usd(),
-                    processing_error,
+                    processing_error: result.error,
                 },
             )?;
         }

@@ -577,6 +577,7 @@ async fn run_shadow(
             max_exposure_usd,
             max_drawdown_pct,
             delay_ms: execution_delay_ms,
+            shared_execution_depth: true,
             max_quote_age_ms,
             slippage_bps,
             kalshi_poll_interval_ms,
@@ -660,11 +661,15 @@ async fn run_shadow(
                     Ok(Some(event)) => {
                         let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
                         writer.write_event(event.clone()).map_err(|e| e.to_string())?;
-                        let (fills, processing_error) = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
-                        simulated_fills = simulated_fills.saturating_add(fills.len() as u64);
-                        let failed = processing_error.is_some();
+                        let result = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
+                        simulated_fills = simulated_fills.saturating_add(result.fills.len() as u64);
+                        let failed = result.error.is_some();
                         bundle.append(received_at_ms, BundleEvent::Market {
-                            event, source_at_ms, fills, processing_error, pnl_usd: engine.total_pnl_usd(),
+                            event, source_at_ms,
+                            fills: result.fills,
+                            execution_reports: Some(result.execution_reports),
+                            processing_error: result.error,
+                            pnl_usd: engine.total_pnl_usd(),
                         }).map_err(|e| e.to_string())?;
                         if failed {
                             stop_reason = "processing_error";

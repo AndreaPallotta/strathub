@@ -55,7 +55,7 @@ pub struct LogEntry {
 }
 
 /// Auditable result of one paper execution attempt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionReport {
     pub feed_event_index: u64,
     pub strategy_id: String,
@@ -69,6 +69,11 @@ pub struct ExecutionReport {
     pub status: String,
     pub rejection_reason: Option<String>,
     pub quote_age_ms: u64,
+    pub quote_timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub complementary_book: bool,
+    #[serde(default)]
+    pub intent_reason: String,
     pub latency_ms: u64,
     pub exposure_after_usd: f64,
 }
