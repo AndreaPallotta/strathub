@@ -1,15 +1,15 @@
 use serde::Serialize;
-use strathub_feeds::{game_state::GameState, NflMarketPair};
+use strathub_feeds::{game_state::GameState, SportsMarketPair};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TrackedGame {
-    pub pair: NflMarketPair,
+    pub pair: SportsMarketPair,
     pub state: Option<GameState>,
     pub mapping: &'static str,
 }
 
 impl TrackedGame {
-    pub(crate) fn new(pair: NflMarketPair) -> Self {
+    pub(crate) fn new(pair: SportsMarketPair) -> Self {
         Self {
             pair,
             state: None,
@@ -19,7 +19,8 @@ impl TrackedGame {
 
     pub(crate) fn update(&mut self, states: &[GameState]) {
         let mut matches = states.iter().filter(|state| {
-            state.away_team == self.pair.away_team
+            state.sport == self.pair.sport
+                && state.away_team == self.pair.away_team
                 && state.home_team == self.pair.home_team
                 && state.scheduled_start_ms.abs_diff(self.pair.kickoff_ms) <= 15 * 60_000
         });

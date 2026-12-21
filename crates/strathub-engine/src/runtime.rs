@@ -267,11 +267,16 @@ impl EngineHandle {
         Some(report)
     }
 
-    pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
+    pub fn track_sports_games(&self, games: Vec<strathub_feeds::SportsMarketPair>) {
         self.inner
             .lock()
             .expect("engine mutex poisoned")
             .tracked_games = games.into_iter().map(TrackedGame::new).collect();
+    }
+
+    /// Backward-compatible NFL-specific wrapper for existing callers.
+    pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
+        self.track_sports_games(games);
     }
 
     pub fn update_game_states(
