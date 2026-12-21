@@ -2,7 +2,7 @@ use strathub_feeds::game_state::{EspnNflScoreboard, GameStateProvider};
 mod backtest_cmd;
 
 use backtest_cmd::{run_backtest_cmd, run_optimize_cmd, CliStrategy};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
@@ -36,6 +36,12 @@ enum CliOutcome {
     No,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ShadowMode {
+    /// Discover NFL games, rank fair value, and simulate qualifying paper entries.
+    NflPaper,
+}
+
 impl From<CliOutcome> for Outcome {
     fn from(value: CliOutcome) -> Self {
         match value {
@@ -61,25 +67,32 @@ enum Command {
         dev: bool,
     },
     /// Run a duration-bounded local paper simulation from paired public market feeds.
+    #[command(
+        group(ArgGroup::new("nfl_source").args(["nfl", "mode"]).multiple(true)),
+        group(ArgGroup::new("fair_value_source").args(["nfl_fair_value", "mode"]).multiple(true))
+    )]
     Shadow {
+        /// Apply a named set of shadow options. Explicit options can be added alongside it.
+        #[arg(long, value_enum)]
+        mode: Option<ShadowMode>,
         /// Discover and subscribe to eligible NFL games.
         #[arg(long)]
         nfl: bool,
         /// Rank NFL contracts using the scoreboard and a simple fair-value model.
-        #[arg(long, requires = "nfl")]
+        #[arg(long, requires = "nfl_source")]
         nfl_fair_value: bool,
         /// Simulate qualifying NFL fair-value entries after an execution delay.
-        #[arg(long, requires = "nfl_fair_value")]
+        #[arg(long, requires = "fair_value_source")]
         nfl_paper_fills: bool,
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=16))]
         max_games: u8,
-        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        #[arg(long, required_unless_present_any = ["nfl", "mode"], conflicts_with_all = ["nfl", "mode"])]
         kalshi_market: Option<String>,
-        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        #[arg(long, required_unless_present_any = ["nfl", "mode"], conflicts_with_all = ["nfl", "mode"])]
         polymarket_market: Option<String>,
-        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        #[arg(long, required_unless_present_any = ["nfl", "mode"], conflicts_with_all = ["nfl", "mode"])]
         polymarket_yes_token: Option<String>,
-        #[arg(long, required_unless_present = "nfl", conflicts_with = "nfl")]
+        #[arg(long, required_unless_present_any = ["nfl", "mode"], conflicts_with_all = ["nfl", "mode"])]
         polymarket_no_token: Option<String>,
         #[arg(long, default_value_t = 60)]
         duration_minutes: u64,
@@ -986,6 +999,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         }) => run_up(dataset, port, no_open, dev).await,
         Some(Command::Shadow {
             nfl: _,
+            mode,
             max_games,
             nfl_fair_value,
             nfl_paper_fills,
@@ -1011,8 +1025,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             run_shadow(
                 manual_pair,
                 max_games,
-                nfl_fair_value,
-                nfl_paper_fills,
+                nfl_fair_value || mode == Some(ShadowMode::NflPaper),
+                nfl_paper_fills || mode == Some(ShadowMode::NflPaper),
                 duration_minutes,
                 kalshi_poll_interval_ms,
                 initial_cash_usd,
@@ -1305,6 +1319,63 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn shadow_mode_accepts_explicit_overrides_and_keeps_manual_validation() {
+        let parsed = Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "nfl-paper",
+            "--max-games",
+            "12",
+            "--duration-minutes",
+            "30",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Shadow {
+                mode: Some(ShadowMode::NflPaper),
+                max_games: 12,
+                duration_minutes: 30,
+                nfl_fair_value: false,
+                nfl_paper_fills: false,
+                ..
+            })
+        ));
+
+        assert!(Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "nfl-paper",
+            "--nfl-fair-value",
+            "--nfl-paper-fills",
+            "--no-open",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "nfl-paper",
+            "--kalshi-market",
+            "example",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["strathub", "shadow", "--nfl", "--nfl-paper-fills"]).is_err());
+        assert!(Cli::try_parse_from(["strathub", "shadow"]).is_err());
+        assert!(Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "nfl-paper",
+            "--max-games",
+            "0",
+        ])
+        .is_err());
+    }
 
     #[test]
     fn parses_fetch_record_and_version_commands() {
