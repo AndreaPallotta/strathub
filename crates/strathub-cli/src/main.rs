@@ -463,6 +463,7 @@ async fn run_shadow(
         max_exposure_usd,
         ..EngineConfig::default()
     };
+    let risk_limits = config.risk_limits.clone();
     let max_drawdown_pct = config.max_drawdown_pct;
     let mut background_tasks = tokio::task::JoinSet::new();
     let (scores_tx, mut scores_rx) = tokio::sync::mpsc::channel(16);
@@ -576,6 +577,7 @@ async fn run_shadow(
             initial_cash_usd,
             max_exposure_usd,
             max_drawdown_pct,
+            risk_limits: Some(risk_limits),
             delay_ms: execution_delay_ms,
             shared_execution_depth: true,
             max_quote_age_ms,
@@ -1435,6 +1437,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 max_drawdown_pct: max_drawdown,
                 dataset_dir,
                 webhook: None,
+                risk_limits: strathub_engine::types::RiskLimits::default(),
+                risk_limits_enabled: true,
             };
             let engine = engine_for_dataset(cfg, dataset.as_deref())?;
             if let Some(path) = dataset {

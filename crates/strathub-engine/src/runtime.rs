@@ -1,5 +1,6 @@
 use crate::metrics::{ProcessMetrics, ProcessMonitor};
 use crate::nfl_fair::{Candidate, Inputs, NflFair, STRATEGY_ID};
+use crate::risk;
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
@@ -51,6 +52,8 @@ struct EngineInner {
     shadow_execution_delay_ms: u64,
     shadow_max_quote_age_ms: u64,
     shadow_slippage_bps: f64,
+    risk_day: Option<i64>,
+    risk_day_start_equity_usd: f64,
 }
 
 fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: bool) {
@@ -140,9 +143,15 @@ pub struct EngineHandle {
 impl EngineHandle {
     /// Creates a new paper-trading engine with no strategies registered yet.
     pub fn new(config: EngineConfig) -> Result<Self, CoreError> {
+        risk::validate_limits(&config.risk_limits).map_err(|reason| CoreError::InvalidParam {
+            name: "risk_limits".into(),
+            value: 0.0,
+            reason,
+        })?;
         let simulator = ExecutionSimulator::new(config.initial_cash_usd, config.max_exposure_usd)?;
         let kill_switch =
             DrawdownKillSwitch::new(config.initial_cash_usd, config.max_drawdown_pct)?;
+        let initial_cash_usd = config.initial_cash_usd;
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             inner: Arc::new(Mutex::new(EngineInner {
@@ -167,10 +176,18 @@ impl EngineHandle {
                 shadow_execution_delay_ms: 250,
                 shadow_max_quote_age_ms: 5_000,
                 shadow_slippage_bps: 50.0,
+                risk_day: None,
+                risk_day_start_equity_usd: initial_cash_usd,
             })),
             events_tx,
             notifier: WebhookNotifier::new(),
         })
+    }
+
+    /// Reports the checks required before any venue demo integration can be enabled.
+    pub fn demo_readiness(&self) -> crate::DemoReadiness {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        risk::demo_readiness(&inner.config)
     }
 
     /// Creates an engine pre-loaded with the default native arb and mean-reversion strategies.
@@ -695,6 +712,11 @@ impl EngineHandle {
                     inner.latest_books.insert(key.clone(), book.clone());
                     inner.execution_books.insert(key, book.clone());
                     inner.simulator.update_mark(&book);
+                    let feed_day = received_at_ms.div_euclid(86_400_000);
+                    if inner.risk_day != Some(feed_day) {
+                        inner.risk_day = Some(feed_day);
+                        inner.risk_day_start_equity_usd = inner.simulator.ledger().equity_usd();
+                    }
                     let ids: Vec<String> = inner
                         .strategies
                         .iter()
@@ -825,69 +847,98 @@ impl EngineHandle {
                                         strathub_core::Price::new(adjusted).ok();
                                 }
                             }
-                            match inner.simulator.execute(&assumed_intent, &exec_book) {
-                                Ok(Some(fill)) => {
-                                    if inner.shared_execution_depth {
-                                        if let Some(book) = inner.execution_books.get_mut(&source) {
-                                            consume_executed_depth(book, &fill, complementary);
+                            let daily_loss = (inner.risk_day_start_equity_usd
+                                - inner.simulator.ledger().equity_usd())
+                            .max(0.0);
+                            let risk_rejection = if is_shadow && inner.config.risk_limits_enabled {
+                                risk::order_rejection(
+                                    &assumed_intent,
+                                    &exec_book,
+                                    &inner.config.risk_limits,
+                                    received_at_ms,
+                                    daily_loss,
+                                    inner
+                                        .simulator
+                                        .ledger()
+                                        .strategy_exposure_usd(&intent.strategy_id),
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = risk_rejection {
+                                report.status = "rejected".to_string();
+                                report.rejection_reason = Some(reason);
+                            } else {
+                                match inner.simulator.execute(&assumed_intent, &exec_book) {
+                                    Ok(Some(fill)) => {
+                                        if inner.shared_execution_depth {
+                                            if let Some(book) =
+                                                inner.execution_books.get_mut(&source)
+                                            {
+                                                consume_executed_depth(book, &fill, complementary);
+                                            }
                                         }
-                                    }
-                                    report.filled_quantity = fill.filled_quantity;
-                                    report.vwap_price = Some(fill.vwap_price.value());
-                                    report.status =
-                                        if fill.filled_quantity + 1e-9 < fill.requested_quantity {
+                                        report.filled_quantity = fill.filled_quantity;
+                                        report.vwap_price = Some(fill.vwap_price.value());
+                                        report.status = if fill.filled_quantity + 1e-9
+                                            < fill.requested_quantity
+                                        {
                                             "partial_fill"
                                         } else {
                                             "filled"
                                         }
                                         .to_string();
-                                    report.rejection_reason = None;
-                                    if is_shadow {
-                                        if let Some(session) = inner.shadow_session.as_mut() {
-                                            let reference = exec_book
-                                                .mid_price()
-                                                .or(intent.limit_price)
-                                                .unwrap_or(fill.vwap_price);
-                                            let adverse = match fill.side {
-                                                strathub_core::OrderSide::Buy => {
-                                                    fill.vwap_price.value() - reference.value()
+                                        report.rejection_reason = None;
+                                        if is_shadow {
+                                            if let Some(session) = inner.shadow_session.as_mut() {
+                                                let reference = exec_book
+                                                    .mid_price()
+                                                    .or(intent.limit_price)
+                                                    .unwrap_or(fill.vwap_price);
+                                                let adverse = match fill.side {
+                                                    strathub_core::OrderSide::Buy => {
+                                                        fill.vwap_price.value() - reference.value()
+                                                    }
+                                                    strathub_core::OrderSide::Sell => {
+                                                        reference.value() - fill.vwap_price.value()
+                                                    }
                                                 }
-                                                strathub_core::OrderSide::Sell => {
-                                                    reference.value() - fill.vwap_price.value()
-                                                }
+                                                .max(0.0);
+                                                session.estimated_slippage_cost_usd +=
+                                                    adverse * fill.filled_quantity;
                                             }
-                                            .max(0.0);
-                                            session.estimated_slippage_cost_usd +=
-                                                adverse * fill.filled_quantity;
                                         }
+                                        if let Some(reg) =
+                                            inner.strategies.get_mut(&fill.strategy_id)
+                                        {
+                                            reg.strategy.on_fill(&fill);
+                                        }
+                                        if let Some(pos) =
+                                            inner.simulator.ledger().position(&PositionKey::new(
+                                                &fill.strategy_id,
+                                                fill.venue,
+                                                &fill.market_id,
+                                                fill.outcome,
+                                            ))
+                                        {
+                                            positions.push(pos.clone());
+                                        }
+                                        if inner.recent_fills.len() >= MAX_RECENT_FILLS {
+                                            inner.recent_fills.pop_front();
+                                        }
+                                        inner.recent_fills.push_back(fill.clone());
+                                        fills.push(fill);
                                     }
-                                    if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
-                                        reg.strategy.on_fill(&fill);
+                                    Ok(None) => {
+                                        report.status = "no_fill".to_string();
+                                        report.rejection_reason = Some(
+                                            "no executable depth within limit price".to_string(),
+                                        );
                                     }
-                                    if let Some(pos) =
-                                        inner.simulator.ledger().position(&PositionKey::new(
-                                            &fill.strategy_id,
-                                            fill.venue,
-                                            &fill.market_id,
-                                            fill.outcome,
-                                        ))
-                                    {
-                                        positions.push(pos.clone());
+                                    Err(error) => {
+                                        report.status = "rejected".to_string();
+                                        report.rejection_reason = Some(error.to_string());
                                     }
-                                    if inner.recent_fills.len() >= MAX_RECENT_FILLS {
-                                        inner.recent_fills.pop_front();
-                                    }
-                                    inner.recent_fills.push_back(fill.clone());
-                                    fills.push(fill);
-                                }
-                                Ok(None) => {
-                                    report.status = "no_fill".to_string();
-                                    report.rejection_reason =
-                                        Some("no executable depth within limit price".to_string());
-                                }
-                                Err(error) => {
-                                    report.status = "rejected".to_string();
-                                    report.rejection_reason = Some(error.to_string());
                                 }
                             }
                             report.exposure_after_usd = inner

@@ -3,7 +3,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use strathub_core::{Fill, MeanReversionMmStrategy};
-use strathub_engine::{types::ExecutionReport, EngineConfig, EngineHandle, ShadowExitSample};
+use strathub_engine::{
+    types::ExecutionReport, EngineConfig, EngineHandle, RiskLimits, ShadowExitSample,
+};
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -64,6 +66,8 @@ pub(crate) struct Manifest {
     pub initial_cash_usd: f64,
     pub max_exposure_usd: f64,
     pub max_drawdown_pct: f64,
+    #[serde(default)]
+    pub risk_limits: Option<RiskLimits>,
     pub delay_ms: u64,
     #[serde(default)]
     pub shared_execution_depth: bool,
@@ -79,6 +83,8 @@ impl Manifest {
             initial_cash_usd: self.initial_cash_usd,
             max_exposure_usd: self.max_exposure_usd,
             max_drawdown_pct: self.max_drawdown_pct,
+            risk_limits: self.risk_limits.clone().unwrap_or_default(),
+            risk_limits_enabled: self.risk_limits.is_some(),
             ..EngineConfig::default()
         })?;
         engine.set_shared_execution_depth(self.shared_execution_depth);
@@ -389,6 +395,7 @@ mod tests {
             initial_cash_usd: 10_000.0,
             max_exposure_usd: 5_000.0,
             max_drawdown_pct: 0.25,
+            risk_limits: Some(RiskLimits::default()),
             delay_ms: 250,
             shared_execution_depth: true,
             max_quote_age_ms: 5_000,
@@ -449,6 +456,44 @@ mod tests {
         let error = replay(&path).unwrap_err();
         fs::remove_dir_all(temp)?;
         assert!(error.to_string().contains("summary differs"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_bundle_without_risk_limits_keeps_the_new_overlay_disabled() -> BundleResult<()> {
+        let value = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "legacy-run",
+            "engine_version": strathub_core::VERSION,
+            "git_revision": null,
+            "started_at_ms": 1_000_000,
+            "duration_ms": 60_000,
+            "initial_cash_usd": 10_000.0,
+            "max_exposure_usd": 5_000.0,
+            "max_drawdown_pct": 0.25,
+            "delay_ms": 250,
+            "max_quote_age_ms": 5_000,
+            "slippage_bps": 50.0,
+            "kalshi_poll_interval_ms": 1_000,
+            "markets": {
+                "type": "manual",
+                "kalshi": "kalshi-game",
+                "polymarket": "poly-game",
+                "yes_token": "yes",
+                "no_token": "no"
+            }
+        });
+        let manifest: Manifest = serde_json::from_value(value)?;
+        assert!(manifest.risk_limits.is_none());
+        let engine = manifest.engine()?;
+        let check = engine
+            .demo_readiness()
+            .checks
+            .into_iter()
+            .find(|check| check.name == "risk_limits_valid")
+            .expect("risk limit readiness check");
+        assert!(!check.passed);
+        assert!(check.detail.contains("disabled"));
         Ok(())
     }
 }

@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod metrics;
 mod nfl_fair;
 pub mod python_worker;
+mod risk;
 pub mod runtime;
 mod shadow_exits;
 pub mod sports;
@@ -18,8 +19,9 @@ pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
 pub use runtime::EngineHandle;
 pub use shadow_exits::{ShadowExitComparison, ShadowExitSample};
 pub use types::{
-    BacktestJobRequest, EngineConfig, EngineEvent, EngineSnapshot, LogEntry, OptimizeJobRequest,
-    ShadowSessionStatus, StrategySummary, TradingMode,
+    BacktestJobRequest, DemoReadiness, EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport,
+    LogEntry, OptimizeJobRequest, ReadinessCheck, RiskLimits, ShadowSessionStatus, StrategySummary,
+    TradingMode,
 };
 pub use webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 

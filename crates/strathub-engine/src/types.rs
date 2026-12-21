@@ -20,6 +20,42 @@ pub struct EngineConfig {
     pub max_drawdown_pct: f64,
     pub dataset_dir: PathBuf,
     pub webhook: Option<WebhookConfig>,
+    pub risk_limits: RiskLimits,
+    pub risk_limits_enabled: bool,
+}
+
+/// Fail-closed limits applied before paper execution; defaults are intentionally small.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskLimits {
+    pub max_order_notional_usd: f64,
+    pub max_strategy_exposure_usd: f64,
+    pub max_daily_loss_usd: f64,
+    pub max_quote_age_ms: u64,
+}
+
+impl Default for RiskLimits {
+    fn default() -> Self {
+        Self {
+            max_order_notional_usd: 100.0,
+            max_strategy_exposure_usd: 1_000.0,
+            max_daily_loss_usd: 100.0,
+            max_quote_age_ms: 5_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadinessCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoReadiness {
+    pub ready_for_demo: bool,
+    pub trading_mode: TradingMode,
+    pub checks: Vec<ReadinessCheck>,
 }
 
 impl Default for EngineConfig {
@@ -30,6 +66,8 @@ impl Default for EngineConfig {
             max_drawdown_pct: 0.25,
             dataset_dir: PathBuf::from("data/samples"),
             webhook: None,
+            risk_limits: RiskLimits::default(),
+            risk_limits_enabled: true,
         }
     }
 }

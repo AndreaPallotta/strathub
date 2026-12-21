@@ -160,6 +160,19 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
         .unwrap();
     assert_eq!(health["status"], "ok");
 
+    let readiness: Value = client
+        .get(format!("{base}/api/risk/readiness"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readiness["trading_mode"], "paper");
+    assert_eq!(readiness["ready_for_demo"], false);
+    assert_eq!(readiness["checks"][2]["name"], "demo_adapter_available");
+    assert_eq!(readiness["checks"][3]["name"], "restart_reconciliation");
+
     let metrics: Value = client
         .get(format!("{base}/api/metrics"))
         .send()
