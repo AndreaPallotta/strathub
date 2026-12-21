@@ -903,3 +903,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "shadow_restart_tests.rs"]
+mod restart_tests;
