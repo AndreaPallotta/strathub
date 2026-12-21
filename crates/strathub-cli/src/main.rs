@@ -72,12 +72,84 @@ enum CliOutcome {
 enum ShadowMode {
     /// Discover NFL games, rank fair value, and simulate qualifying paper entries.
     NflPaper,
+    /// Discover all supported leagues and run all sports paper strategies.
+    AllPaper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ShadowStrategy {
     MeanReversion,
     NflFairValue,
+}
+
+struct ShadowSelection {
+    sports: Vec<Sport>,
+    nfl_fair_value: bool,
+    nfl_paper_fills: bool,
+    mean_reversion: Option<bool>,
+}
+
+impl ShadowSelection {
+    fn resolve(
+        mode: Option<ShadowMode>,
+        nfl: bool,
+        sports: Vec<CliSport>,
+        strategies: &[ShadowStrategy],
+        nfl_fair_value: bool,
+        nfl_paper_fills: bool,
+    ) -> Result<Self, String> {
+        if nfl && !sports.is_empty() {
+            return Err("--nfl cannot be combined with --sports; use --sports nfl,...".into());
+        }
+        let sports = if !sports.is_empty() {
+            sports
+        } else if nfl || mode == Some(ShadowMode::NflPaper) {
+            vec![CliSport::Nfl]
+        } else if mode == Some(ShadowMode::AllPaper) {
+            CliSport::value_variants().to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut seen = BTreeSet::new();
+        let sports: Vec<_> = sports
+            .into_iter()
+            .map(Sport::from)
+            .filter(|sport| seen.insert(*sport))
+            .collect();
+        let all = mode == Some(ShadowMode::AllPaper);
+        let preset_nfl =
+            mode == Some(ShadowMode::NflPaper) || (all && sports.contains(&Sport::Nfl));
+        let explicit = !strategies.is_empty();
+        let selected_nfl = strategies.contains(&ShadowStrategy::NflFairValue);
+        Ok(Self {
+            sports,
+            nfl_fair_value: selected_nfl || (!explicit && (nfl_fair_value || preset_nfl)),
+            nfl_paper_fills: selected_nfl || (!explicit && (nfl_paper_fills || preset_nfl)),
+            mean_reversion: if explicit {
+                Some(strategies.contains(&ShadowStrategy::MeanReversion))
+            } else {
+                all.then_some(true)
+            },
+        })
+    }
+}
+
+fn select_shadow_games(
+    mut games: Vec<strathub_feeds::SportsMarketPair>,
+    limit: usize,
+) -> Vec<strathub_feeds::SportsMarketPair> {
+    games.sort_by_key(|pair| pair.kickoff_ms);
+    let mut leagues = BTreeSet::new();
+    let (first_per_league, other_games): (Vec<_>, Vec<_>) = games
+        .into_iter()
+        .partition(|pair| leagues.insert(pair.sport));
+    let mut selected: Vec<_> = first_per_league
+        .into_iter()
+        .chain(other_games)
+        .take(limit)
+        .collect();
+    selected.sort_by_key(|pair| pair.kickoff_ms);
+    selected
 }
 
 impl From<CliOutcome> for Outcome {
@@ -571,19 +643,25 @@ async fn run_shadow(
         };
         let mut seen = BTreeSet::new();
         let mut games = Vec::new();
+        let multiple_sports = selected_sports.len() > 1;
         for sport in selected_sports {
+            let rows = match scan_sports(sport, 50, 1.0).await {
+                Ok(rows) => rows,
+                Err(error) if multiple_sports => {
+                    eprintln!("Skipping {sport:?} discovery for this session: {error}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             games.extend(
-                scan_sports(sport, 50, 1.0)
-                    .await?
-                    .into_iter()
+                rows.into_iter()
                     .filter(|row| {
                         row.usable && seen.insert((row.pair.sport, row.pair.event_key.clone()))
                     })
                     .map(|row| row.pair),
             );
         }
-        games.sort_by_key(|pair| pair.kickoff_ms);
-        games.truncate(usize::from(max_games));
+        let games = select_shadow_games(games, usize::from(max_games));
         if games.is_empty() {
             return Err("No selected sports games with usable books. Run nfl-scan for NFL quote diagnostics.".into());
         }
@@ -1465,31 +1543,22 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 .zip(polymarket_market)
                 .zip(polymarket_yes_token.zip(polymarket_no_token))
                 .map(|((kalshi, poly), (yes, no))| (kalshi, poly, yes, no));
-            if nfl && !sports.is_empty() {
-                return Err("--nfl cannot be combined with --sports; use --sports nfl,...".into());
-            }
-            let sports = if !sports.is_empty() {
-                sports
-            } else if nfl || mode.is_some() {
-                vec![CliSport::Nfl]
-            } else {
-                Vec::new()
-            }
-            .into_iter()
-            .map(Sport::from)
-            .collect();
-            let preset_nfl = mode == Some(ShadowMode::NflPaper);
-            let explicit = !strategies.is_empty();
-            let selected_nfl = strategies.contains(&ShadowStrategy::NflFairValue);
-            let selected_mm = explicit.then(|| strategies.contains(&ShadowStrategy::MeanReversion));
+            let selection = ShadowSelection::resolve(
+                mode,
+                nfl,
+                sports,
+                &strategies,
+                nfl_fair_value,
+                nfl_paper_fills,
+            )?;
             run_shadow(
                 manual_pair,
-                sports,
+                selection.sports,
                 max_games,
-                selected_nfl || (!explicit && (nfl_fair_value || preset_nfl)),
-                selected_mm,
+                selection.nfl_fair_value,
+                selection.mean_reversion,
                 headless,
-                selected_nfl || (!explicit && (nfl_paper_fills || preset_nfl)),
+                selection.nfl_paper_fills,
                 sportsbook_prior,
                 duration_minutes,
                 kalshi_poll_interval_ms,
@@ -1826,6 +1895,86 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn all_paper_defaults_to_all_sports_and_honors_overrides() {
+        let default =
+            ShadowSelection::resolve(Some(ShadowMode::AllPaper), false, vec![], &[], false, false)
+                .unwrap();
+        assert_eq!(
+            default.sports,
+            vec![Sport::Nfl, Sport::Nba, Sport::Nhl, Sport::Mls]
+        );
+        assert_eq!(default.mean_reversion, Some(true));
+        assert!(default.nfl_fair_value && default.nfl_paper_fills);
+
+        let nba = ShadowSelection::resolve(
+            Some(ShadowMode::AllPaper),
+            false,
+            vec![CliSport::Nba],
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(nba.sports, vec![Sport::Nba]);
+        assert_eq!(nba.mean_reversion, Some(true));
+        assert!(!nba.nfl_fair_value && !nba.nfl_paper_fills);
+
+        let cli = Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "all-paper",
+            "--sports",
+            "nba,nfl",
+            "--strategies",
+            "nfl-fair-value",
+            "--duration-minutes",
+            "120",
+        ])
+        .unwrap();
+        let Some(Command::Shadow {
+            mode,
+            sports,
+            strategies,
+            duration_minutes,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected a shadow command");
+        };
+        let selected =
+            ShadowSelection::resolve(mode, false, sports, &strategies, false, false).unwrap();
+        assert_eq!(duration_minutes, 120);
+        assert_eq!(selected.sports, vec![Sport::Nba, Sport::Nfl]);
+        assert_eq!(selected.mean_reversion, Some(false));
+        assert!(selected.nfl_paper_fills);
+    }
+
+    #[test]
+    fn shared_game_cap_reserves_a_slot_for_each_eligible_league() {
+        let game = |sport, id, kickoff_ms| {
+            serde_json::from_value(serde_json::json!({
+                "sport": sport, "event_key": id, "away_team": "away",
+                "home_team": "home", "kickoff_ms": kickoff_ms, "kalshi_market_id": id,
+                "polymarket_market_id": id, "kalshi_yes_team": "home",
+                "polymarket_yes_token_id": "1", "polymarket_no_token_id": "2"
+            }))
+            .unwrap()
+        };
+        let games = vec![
+            game(Sport::Nba, "nba-first", 100),
+            game(Sport::Nba, "nba-second", 101),
+            game(Sport::Nfl, "nfl-first", 200),
+        ];
+        let selected = select_shadow_games(games, 2);
+        let keys: Vec<_> = selected
+            .iter()
+            .map(|game| game.event_key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["nba-first", "nfl-first"]);
+    }
 
     #[test]
     fn shadow_mode_accepts_explicit_overrides_and_keeps_manual_validation() {
