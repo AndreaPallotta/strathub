@@ -136,6 +136,13 @@ export async function toggleStrategy(id: string, enabled: boolean): Promise<Stra
   });
 }
 
+export async function setStrategyObserveOnly(id: string, observeOnly: boolean): Promise<Strategy> {
+  return requestJson<Strategy>(`/strategies/${encodeURIComponent(id)}/observe-only`, {
+    method: 'POST',
+    body: JSON.stringify({ observe_only: observeOnly }),
+  });
+}
+
 export async function updateStrategyParams(
   strategyId: string,
   params: Record<string, number>

@@ -97,3 +97,28 @@ fn shadow_routes_against_remaining_depth_and_reports_stale_quotes() {
         reports.last()
     );
 }
+
+#[test]
+fn observe_only_evaluates_and_reports_without_filling_other_strategies_orders() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    engine.register_strategy(Box::new(Buyer("held", StrategyParams::new())), true);
+    engine.register_strategy(Box::new(Buyer("active", StrategyParams::new())), true);
+    let summary = engine.set_strategy_observe_only("held", true).unwrap();
+    assert!(summary.enabled && summary.routing_hold.is_some());
+
+    let (fills, reports) = engine
+        .process_feed_event_with_reports_at(book("game", 1_000), 1_001)
+        .unwrap();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].strategy_id, "active");
+    assert!(reports.iter().any(|report| report.strategy_id == "held"
+        && report.status == "observe_only"
+        && report.filled_quantity == 0.0));
+
+    let summary = engine.set_strategy_observe_only("held", false).unwrap();
+    assert!(summary.routing_hold.is_none());
+    let (fills, _) = engine
+        .process_feed_event_with_reports_at(book("game", 2_000), 2_001)
+        .unwrap();
+    assert!(fills.iter().any(|fill| fill.strategy_id == "held"));
+}

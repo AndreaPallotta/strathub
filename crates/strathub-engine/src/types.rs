@@ -80,8 +80,18 @@ pub struct StrategySummary {
     pub enabled: bool,
     #[serde(default)]
     pub shadow_only: bool,
+    #[serde(default)]
+    pub routing_hold: Option<RoutingHold>,
     pub params: StrategyParams,
     pub param_schema: Vec<ParamSpec>,
+}
+
+/// A paper strategy continues evaluating while its orders are blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingHold {
+    pub since_ms: i64,
+    pub reason: String,
+    pub requires_review: bool,
 }
 
 /// Timestamped engine diagnostic log entry.

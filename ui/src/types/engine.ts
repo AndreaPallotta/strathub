@@ -31,6 +31,7 @@ export interface Strategy {
   name: string;
   enabled: boolean;
   shadow_only?: boolean;
+  routing_hold?: { reason: string; since_ms: number; requires_review: boolean } | null;
   params?: Record<string, number>;
   param_schema?: ParamSpec[];
 }
