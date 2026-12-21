@@ -2,7 +2,6 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
-mod live_settlement;
 mod shadow_bundle;
 
 use shadow_bundle::{
@@ -27,6 +26,8 @@ use strathub_feeds::{
 };
 
 mod scorecard;
+
+mod live_settlement;
 
 #[derive(Debug, Parser)]
 #[command(name = "strathub", about = "StratHub v3 prediction-market CLI", version = strathub_core::VERSION)]
