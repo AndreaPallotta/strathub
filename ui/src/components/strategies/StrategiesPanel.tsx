@@ -16,6 +16,7 @@ import { notifications } from '@mantine/notifications';
 import { useEngineStore } from '../../state/engineStore';
 import { toggleStrategy } from '../../api/engine';
 import { savePrefs } from '../../lib/prefs';
+import { instrumentLeague, matchesLeague, strategyLeague, usePresentationFilters } from '../../state/presentationFilters';
 
 type StatusFilter = 'all' | 'enabled' | 'disabled';
 
@@ -25,6 +26,11 @@ export function StrategiesPanel() {
   const selectedStrategyId = useEngineStore((s) => s.selectedStrategyId);
   const setSelectedStrategy = useEngineStore((s) => s.setSelectedStrategy);
   const upsertStrategy = useEngineStore((s) => s.upsertStrategy);
+  const positions = useEngineStore((s) => s.positions);
+  const trades = useEngineStore((s) => s.trades);
+  const strategyIds = usePresentationFilters((s) => s.strategyIds);
+  const leagues = usePresentationFilters((s) => s.leagues);
+  const marketSports = usePresentationFilters((s) => s.marketSports);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -54,14 +60,24 @@ export function StrategiesPanel() {
 
   const filtered = useMemo(() => {
     return strategies.filter((s) => {
+      if (strategyIds.length > 0 && !strategyIds.includes(s.id)) return false;
+      if (!matchesLeague(
+        leagues,
+        s.id,
+        [
+          ...positions.filter((position) => position.strategy_id === s.id).map((position) => position.instrument),
+          ...trades.filter((trade) => trade.strategy_id === s.id).map((trade) => trade.instrument ?? trade.kalshi_ticker),
+        ],
+        marketSports,
+      )) return false;
       if (search && !s.name.toLowerCase().includes(search.toLowerCase()) && !s.id.toLowerCase().includes(search.toLowerCase())) {
         return false;
       }
       if (statusFilter === 'enabled' && !s.enabled) return false;
       if (statusFilter === 'disabled' && s.enabled) return false;
       return true;
-    });
-  }, [strategies, search, statusFilter]);
+    }).sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.name.localeCompare(b.name));
+  }, [strategies, positions, trades, strategyIds, leagues, marketSports, search, statusFilter]);
 
   return (
     <Card withBorder radius="md" h="100%">
@@ -113,12 +129,21 @@ export function StrategiesPanel() {
           <Table.Thead>
             <Table.Tr>
               <Table.Th>Strategy</Table.Th>
+              <Table.Th>League</Table.Th>
               <Table.Th>Status</Table.Th>
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
             {filtered.map((row) => {
               const isSelected = row.id === selectedStrategyId;
+              const activeSports = new Set([
+                ...positions.filter((position) => position.strategy_id === row.id).map((position) => instrumentLeague(position.instrument, marketSports)),
+                ...trades.filter((trade) => trade.strategy_id === row.id).map((trade) => instrumentLeague(trade.instrument ?? trade.kalshi_ticker, marketSports)),
+              ].filter((sport): sport is string => sport !== null));
+              if (activeSports.size === 0 && strategyLeague(row.id)) activeSports.add(strategyLeague(row.id)!);
+              const leagueLabel = activeSports.size === 0
+                ? 'Unclassified'
+                : [...activeSports].map((sport) => sport.toUpperCase()).join(', ');
               return (
                 <Table.Tr
                   key={row.id}
@@ -146,6 +171,11 @@ export function StrategiesPanel() {
                         </Text>
                       </div>
                     </Group>
+                  </Table.Td>
+                  <Table.Td>
+                    <Badge size="xs" color="gray" variant="light">
+                      {leagueLabel}
+                    </Badge>
                   </Table.Td>
                   <Table.Td onClick={(e) => e.stopPropagation()}>
                     <Group gap="xs">

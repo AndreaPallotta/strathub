@@ -1,9 +1,21 @@
 import { useEffect, useState } from 'react';
 import { Alert, Card, Table, Text } from '@mantine/core';
 import { API_BASE_URL } from '../../config';
+import { usePresentationFilters } from '../../state/presentationFilters';
 
 interface TrackedGame {
-  pair: { event_key: string; away_team: string; home_team: string; kickoff_ms: number };
+  pair: {
+    event_key: string;
+    away_team: string;
+    home_team: string;
+    kickoff_ms: number;
+    sport?: string;
+    kalshi_market_id?: string | null;
+    polymarket_market_id?: string | null;
+    polymarket_yes_token_id?: string | null;
+    polymarket_no_token_id?: string | null;
+  };
+  sport?: string;
   mapping: string;
   state: {
     status: string;
@@ -18,6 +30,8 @@ interface TrackedGame {
 export function NflGamesPanel() {
   const [games, setGames] = useState<TrackedGame[]>([]);
   const [failed, setFailed] = useState(false);
+  const leagues = usePresentationFilters((state) => state.leagues);
+  const addMarketSports = usePresentationFilters((state) => state.addMarketSports);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -29,6 +43,13 @@ export function NflGamesPanel() {
         const next: TrackedGame[] = await response.json();
         if (!controller.signal.aborted) {
           setGames(next);
+          addMarketSports(next.flatMap((game) => {
+            const sport = game.sport ?? game.pair.sport ?? 'nfl';
+            return [game.pair.kalshi_market_id, game.pair.polymarket_market_id,
+              game.pair.polymarket_yes_token_id, game.pair.polymarket_no_token_id]
+              .filter((marketId): marketId is string => typeof marketId === 'string' && marketId.length > 0)
+              .map((marketId) => ({ marketId, sport }));
+          }));
           setFailed(false);
         }
       } catch {
@@ -42,13 +63,14 @@ export function NflGamesPanel() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [addMarketSports]);
 
-  if (!games.length) return null;
+  const filteredGames = games.filter((game) => leagues.length === 0 || leagues.includes(game.sport ?? game.pair.sport ?? 'nfl'));
+  if (!games.length || filteredGames.length === 0) return null;
 
   return (
     <Card withBorder radius="md" p="md">
-      <Text fw={600} mb="xs">NFL games</Text>
+      <Text fw={600} mb="xs">Tracked games</Text>
       {failed && <Alert color="yellow">Game updates are temporarily unavailable.</Alert>}
       <Table.ScrollContainer minWidth={420}>
         <Table>
@@ -56,7 +78,7 @@ export function NflGamesPanel() {
             <Table.Tr><Table.Th>Matchup</Table.Th><Table.Th>Score</Table.Th><Table.Th>Game state</Table.Th></Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {games.map(({ pair, state, mapping }) => {
+            {filteredGames.map(({ pair, state, mapping }) => {
               const stale = state && Date.now() - state.observed_at_ms > 30_000;
               const seconds = state?.clock_seconds;
               const clock = seconds == null ? '' : ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;

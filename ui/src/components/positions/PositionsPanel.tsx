@@ -1,13 +1,19 @@
 import { Card, Text, Table, Badge, TextInput, Group, Select, Stack } from '@mantine/core';
 import { useState, useMemo } from 'react';
 import { useEngineStore } from '../../state/engineStore';
+import { matchesLeague, usePresentationFilters } from '../../state/presentationFilters';
 
 export function PositionsPanel() {
   const positions = useEngineStore((s) => s.positions);
   const strategies = useEngineStore((s) => s.strategies);
+  const strategyIds = usePresentationFilters((s) => s.strategyIds);
+  const leagues = usePresentationFilters((s) => s.leagues);
+  const marketSports = usePresentationFilters((s) => s.marketSports);
   const openPositions = useMemo(
-    () => positions.filter((position) => Math.abs(position.size) > 1e-9),
-    [positions]
+    () => positions.filter((position) => Math.abs(position.size) > 1e-9
+      && (strategyIds.length === 0 || strategyIds.includes(position.strategy_id ?? ''))
+      && matchesLeague(leagues, position.strategy_id, [position.instrument], marketSports)),
+    [positions, strategyIds, leagues, marketSports]
   );
 
   const [instrumentFilter, setInstrumentFilter] = useState('');
@@ -60,9 +66,9 @@ export function PositionsPanel() {
 
       {filtered.length === 0 ? (
         <Text size="xs" c="dimmed">
-          {openPositions.length === 0
-            ? 'No open positions yet. A strategy needs a fill before inventory appears here.'
-            : 'No open positions match the current filters.'}
+          {positions.some((position) => Math.abs(position.size) > 1e-9)
+            ? 'No open positions match the current filters.'
+            : 'No open positions yet. A strategy needs a fill before inventory appears here.'}
         </Text>
       ) : (
         <Table striped highlightOnHover withTableBorder>
