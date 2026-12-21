@@ -10,6 +10,7 @@ pub mod polymarket;
 pub mod recorder;
 pub mod replay;
 pub mod retry;
+pub mod sportsbook;
 pub mod types;
 
 pub use error::FeedError;

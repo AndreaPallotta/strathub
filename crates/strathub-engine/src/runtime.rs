@@ -296,6 +296,13 @@ impl EngineHandle {
         }
     }
 
+    pub fn update_sportsbook_quotes(&self, quotes: &[strathub_feeds::sportsbook::SportsbookQuote]) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        for game in &mut inner.tracked_games {
+            game.update_sportsbook(quotes);
+        }
+    }
+
     pub(crate) fn tracked_games(&self) -> Vec<TrackedGame> {
         self.inner
             .lock()
