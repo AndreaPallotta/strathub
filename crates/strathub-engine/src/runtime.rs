@@ -48,6 +48,7 @@ struct EngineInner {
     recent_execution_reports: VecDeque<ExecutionReport>,
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
+    shadow_restart_at_ms: Option<i64>,
     shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
     nfl_fair: Option<NflFair>,
@@ -154,6 +155,8 @@ pub struct EngineHandle {
     inner: Arc<Mutex<EngineInner>>,
     events_tx: broadcast::Sender<EngineEvent>,
     notifier: WebhookNotifier,
+    pub(crate) shadow_controls:
+        Option<tokio::sync::mpsc::Sender<crate::shadow_control::ShadowControlRequest>>,
 }
 
 impl EngineHandle {
@@ -188,6 +191,7 @@ impl EngineHandle {
                 recent_execution_reports: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
+                shadow_restart_at_ms: None,
                 shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
                 nfl_fair: None,
@@ -199,6 +203,7 @@ impl EngineHandle {
             })),
             events_tx,
             notifier: WebhookNotifier::new(),
+            shadow_controls: None,
         })
     }
 
@@ -302,22 +307,35 @@ impl EngineHandle {
         event_keys: &[String],
         states: &[strathub_feeds::game_state::GameState],
     ) {
-        for game in &mut self
-            .inner
-            .lock()
-            .expect("engine mutex poisoned")
-            .tracked_games
-        {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let restart = inner.shadow_restart_at_ms;
+        for game in &mut inner.tracked_games {
             if event_keys.contains(&game.pair.event_key) {
                 game.update(states);
+                if restart.is_some_and(|cutoff| {
+                    game.state
+                        .as_ref()
+                        .is_some_and(|state| state.observed_at_ms < cutoff)
+                }) {
+                    game.state = None;
+                    game.mapping = "waiting for scoreboard after restart";
+                }
             }
         }
     }
 
     pub fn update_sportsbook_quotes(&self, quotes: &[strathub_feeds::sportsbook::SportsbookQuote]) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let restart = inner.shadow_restart_at_ms;
         for game in &mut inner.tracked_games {
             game.update_sportsbook(quotes);
+            if restart.is_some_and(|cutoff| {
+                game.sportsbook_quote
+                    .as_ref()
+                    .is_some_and(|quote| quote.received_at_ms < cutoff)
+            }) {
+                game.sportsbook_quote = None;
+            }
         }
     }
 
@@ -458,6 +476,7 @@ impl EngineHandle {
                 duration_ms,
                 status: "running".to_string(),
                 feed_events: 0,
+                restart_warmup: false,
                 execution_delay_ms: inner.shadow_execution_delay_ms,
                 max_quote_age_ms: inner.shadow_max_quote_age_ms,
                 slippage_bps: inner.shadow_slippage_bps,
@@ -476,6 +495,28 @@ impl EngineHandle {
             session
         };
         let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
+    }
+
+    /// Retains paper accounting and controls but requires fresh venue quotes before routing.
+    pub fn prepare_shadow_restart(&self, timestamp_ms: i64) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.shadow_restart_at_ms = Some(timestamp_ms);
+        inner.latest_books.clear();
+        inner.execution_books.clear();
+        for game in &mut inner.tracked_games {
+            game.state = None;
+            game.mapping = "waiting for scoreboard after restart";
+            game.sportsbook_quote = None;
+        }
+        for registered in inner.strategies.values_mut() {
+            registered.strategy.on_feed_reset();
+        }
+        if let Some(strategy) = inner.nfl_fair.as_mut() {
+            strategy.clear_pending();
+        }
+        if let Some(session) = inner.shadow_session.as_mut() {
+            session.restart_warmup = true;
+        }
     }
 
     pub fn finish_shadow_session(&self, status: &str) {
@@ -591,6 +632,15 @@ impl EngineHandle {
         id: &str,
         observe_only: bool,
     ) -> Result<StrategySummary, String> {
+        self.set_strategy_observe_only_at(id, observe_only, chrono::Utc::now().timestamp_millis())
+    }
+
+    pub(crate) fn set_strategy_observe_only_at(
+        &self,
+        id: &str,
+        observe_only: bool,
+        timestamp_ms: i64,
+    ) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         let summary = if id == STRATEGY_ID {
             inner.nfl_fair.as_ref().map(NflFair::summary)
@@ -603,7 +653,7 @@ impl EngineHandle {
                 .routing_holds
                 .entry(id.to_owned())
                 .or_insert_with(|| RoutingHold {
-                    since_ms: chrono::Utc::now().timestamp_millis(),
+                    since_ms: timestamp_ms,
                     reason: "Paused by operator".into(),
                     requires_review: true,
                 });
@@ -780,6 +830,11 @@ impl EngineHandle {
                     session.feed_events = session.feed_events.saturating_add(1);
                 }
             }
+            if matches!(&event, FeedEvent::OrderBookSnapshot(book) if inner.shadow_restart_at_ms
+                .is_some_and(|restart| book.timestamp_ms < restart))
+            {
+                return Ok((Vec::new(), Vec::new()));
+            }
             let mut fills = Vec::new();
             let mut settlements = Vec::new();
             let mut positions = Vec::new();
@@ -790,6 +845,30 @@ impl EngineHandle {
                     let key = (book.venue, book.market_id.clone(), book.outcome);
                     inner.latest_books.insert(key.clone(), book.clone());
                     inner.execution_books.insert(key, book.clone());
+                    let warming_up = inner
+                        .shadow_session
+                        .as_ref()
+                        .is_some_and(|session| session.restart_warmup);
+                    if warming_up
+                        && [Venue::Kalshi, Venue::Polymarket].into_iter().all(|venue| {
+                            inner.latest_books.values().any(|quote| {
+                                let age = received_at_ms.saturating_sub(quote.timestamp_ms);
+                                quote.venue == venue
+                                    && age >= 0
+                                    && (age as u64).saturating_add(inner.shadow_execution_delay_ms)
+                                        <= inner.shadow_max_quote_age_ms
+                                    && quote.best_bid().is_some()
+                                    && quote.best_ask().is_some()
+                            })
+                        })
+                    {
+                        if let Some(session) = inner.shadow_session.as_mut() {
+                            session.restart_warmup = false;
+                        }
+                        if let Some(strategy) = inner.nfl_fair.as_mut() {
+                            strategy.clear_pending();
+                        }
+                    }
                     inner.simulator.update_mark(&book);
                     let feed_day = received_at_ms.div_euclid(86_400_000);
                     if inner.risk_day != Some(feed_day) {
@@ -908,9 +987,21 @@ impl EngineHandle {
                                 .ledger()
                                 .strategy_exposure_usd(&intent.strategy_id),
                         };
-                        if let Some(hold) = inner.routing_hold(&intent.strategy_id) {
+                        let routing_block = inner
+                            .routing_hold(&intent.strategy_id)
+                            .map(|hold| hold.reason.as_str())
+                            .or_else(|| {
+                                inner
+                                    .shadow_session
+                                    .as_ref()
+                                    .filter(|session| session.restart_warmup)
+                                    .map(|_| {
+                                        "Waiting for fresh books from both venues after restart"
+                                    })
+                            });
+                        if let Some(reason) = routing_block {
                             report.status = "observe_only".into();
-                            report.rejection_reason = Some(hold.reason.clone());
+                            report.rejection_reason = Some(reason.into());
                             inner.push_execution_report(&report);
                             execution_reports.push(report);
                             continue;

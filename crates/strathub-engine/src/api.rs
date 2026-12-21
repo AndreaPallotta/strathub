@@ -1,4 +1,5 @@
 use crate::runtime::EngineHandle;
+use crate::shadow_control::ShadowControl;
 use crate::types::{BacktestJobRequest, EngineEvent, OptimizeJobRequest, TradingMode};
 use crate::webhooks::WebhookPlatform;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -83,8 +84,14 @@ async fn toggle_strategy(
     Path(id): Path<String>,
     Json(req): Json<ToggleRequest>,
 ) -> impl IntoResponse {
-    match engine.toggle_strategy(&id, req.enabled) {
-        Ok(summary) => (StatusCode::OK, Json(json!(summary))),
+    match engine
+        .dispatch_control(ShadowControl::Toggle {
+            id,
+            enabled: req.enabled,
+        })
+        .await
+    {
+        Ok(summary) => (StatusCode::OK, Json(summary)),
         Err(msg) => err_response(StatusCode::NOT_FOUND, msg),
     }
 }
@@ -99,8 +106,14 @@ async fn set_strategy_observe_only(
     Path(id): Path<String>,
     Json(req): Json<ObserveOnlyRequest>,
 ) -> impl IntoResponse {
-    match engine.set_strategy_observe_only(&id, req.observe_only) {
-        Ok(summary) => (StatusCode::OK, Json(json!(summary))),
+    match engine
+        .dispatch_control(ShadowControl::ObserveOnly {
+            id,
+            observe_only: req.observe_only,
+        })
+        .await
+    {
+        Ok(summary) => (StatusCode::OK, Json(summary)),
         Err(msg) => err_response(StatusCode::NOT_FOUND, msg),
     }
 }
@@ -115,8 +128,14 @@ async fn update_strategy_params(
     Path(id): Path<String>,
     Json(req): Json<UpdateParamsRequest>,
 ) -> impl IntoResponse {
-    match engine.update_strategy_params(&id, StrategyParams::from_map(req.params)) {
-        Ok(summary) => (StatusCode::OK, Json(json!(summary))),
+    match engine
+        .dispatch_control(ShadowControl::Params {
+            id,
+            params: StrategyParams::from_map(req.params),
+        })
+        .await
+    {
+        Ok(summary) => (StatusCode::OK, Json(summary)),
         Err(msg) => {
             let status = if msg.contains("not found") {
                 StatusCode::NOT_FOUND
@@ -136,9 +155,16 @@ struct RunningRequest {
 async fn set_running(
     State(engine): State<EngineHandle>,
     Json(req): Json<RunningRequest>,
-) -> Json<Value> {
-    engine.set_running(req.running);
-    Json(json!({ "running": req.running, "mode": "paper" }))
+) -> impl IntoResponse {
+    match engine
+        .dispatch_control(ShadowControl::Running {
+            running: req.running,
+        })
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => err_response(StatusCode::SERVICE_UNAVAILABLE, error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -150,16 +176,16 @@ struct KillSwitchRequest {
 async fn set_kill_switch(
     State(engine): State<EngineHandle>,
     Json(req): Json<KillSwitchRequest>,
-) -> Json<Value> {
-    if req.halted {
-        let reason = req
-            .reason
-            .unwrap_or_else(|| "manual emergency kill switch".to_string());
-        engine.trigger_kill_switch(reason.clone());
-        Json(json!({ "kill_switch_halted": true, "reason": reason }))
-    } else {
-        engine.reset_kill_switch();
-        Json(json!({ "kill_switch_halted": false, "reason": null }))
+) -> impl IntoResponse {
+    match engine
+        .dispatch_control(ShadowControl::KillSwitch {
+            halted: req.halted,
+            reason: req.reason,
+        })
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => err_response(StatusCode::SERVICE_UNAVAILABLE, error),
     }
 }
 

@@ -158,6 +158,8 @@ pub struct ShadowSessionStatus {
     pub started_at_ms: i64,
     pub duration_ms: u64,
     pub status: String,
+    #[serde(default)]
+    pub restart_warmup: bool,
     pub feed_events: u64,
     pub execution_delay_ms: u64,
     pub max_quote_age_ms: u64,

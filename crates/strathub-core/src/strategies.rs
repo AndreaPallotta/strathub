@@ -206,6 +206,11 @@ impl Strategy for CrossVenueArbStrategy {
         Ok(())
     }
 
+    fn on_feed_reset(&mut self) {
+        self.kalshi_yes_book = None;
+        self.polymarket_yes_book = None;
+    }
+
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, book: &OrderBook) -> Vec<OrderIntent> {
         let yes_book = if book.outcome == Outcome::Yes {
             book.clone()

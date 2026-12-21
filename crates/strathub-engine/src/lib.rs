@@ -7,6 +7,7 @@ mod nfl_fair;
 pub mod python_worker;
 mod risk;
 pub mod runtime;
+pub mod shadow_control;
 mod shadow_exits;
 pub mod sports;
 pub mod types;

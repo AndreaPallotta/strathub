@@ -130,6 +130,9 @@ export function ShadowSessionPanel() {
           <Text fw={600}>Live shadow session</Text>
           <Badge color={statusColor} variant="light">{statusLabel}</Badge>
         </Group>
+        {session.status === 'running' && session.restart_warmup && (
+          <Alert color="yellow">Paper routing is waiting for fresh order books from both venues after restart.</Alert>
+        )}
         <Text size="xs" c="dimmed">
           Assumptions: {session.execution_delay_ms}ms execution delay · {session.max_quote_age_ms}ms max quote age · {session.slippage_bps.toFixed(1)} bps adverse slippage
         </Text>
