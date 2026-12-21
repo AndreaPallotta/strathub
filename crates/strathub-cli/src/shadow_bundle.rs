@@ -564,4 +564,105 @@ mod tests {
         assert!(check.detail.contains("disabled"));
         Ok(())
     }
+
+    #[test]
+    fn compares_sportsbook_and_scoreboard_on_the_same_inputs() -> BundleResult<()> {
+        let now = 1_000_000;
+        let kickoff = now + 60_000;
+        let pair = serde_json::from_value(serde_json::json!({
+            "event_key": "fixture",
+            "away_team": "NYJ",
+            "home_team": "BUF",
+            "kickoff_ms": kickoff,
+            "kalshi_market_id": "kalshi",
+            "kalshi_yes_team": "BUF",
+            "polymarket_market_id": "poly",
+            "polymarket_yes_token_id": "yes",
+            "polymarket_no_token_id": "no"
+        }))?;
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            run_id: String::new(),
+            engine_version: strathub_core::VERSION.to_string(),
+            git_revision: None,
+            started_at_ms: now,
+            duration_ms: 60_000,
+            initial_cash_usd: 1_000.0,
+            max_exposure_usd: 500.0,
+            max_drawdown_pct: 0.25,
+            risk_limits: None,
+            delay_ms: 0,
+            shared_execution_depth: true,
+            max_quote_age_ms: 5_000,
+            slippage_bps: 0.0,
+            kalshi_poll_interval_ms: 1_000,
+            sportsbook_prior: true,
+            markets: Markets::Nfl {
+                pairs: vec![pair],
+                fair_value: true,
+                paper_fills: true,
+            },
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "strathub-sportsbook-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let engine = manifest.engine()?;
+        let mut writer = BundleWriter::create(&temp.join("sportsbook.ndjson.gz"), manifest)?;
+        let keys = vec!["fixture".into()];
+        let states = vec![serde_json::from_value(serde_json::json!({
+            "provider_id": "fixture",
+            "scheduled_start_ms": kickoff,
+            "observed_at_ms": now,
+            "away_team": "NYJ",
+            "home_team": "BUF",
+            "status": "scheduled"
+        }))?];
+        engine.update_game_states(&keys, &states);
+        writer.append(now, Event::GameStates { keys, states })?;
+        let quotes = vec![SportsbookQuote {
+            bookmaker: "draftkings".into(),
+            event_id: "fixture".into(),
+            kickoff_ms: kickoff,
+            away_team: "NYJ".into(),
+            home_team: "BUF".into(),
+            source_at_ms: now - 1,
+            received_at_ms: now,
+            home_probability: 0.72,
+        }];
+        engine.update_sportsbook_quotes(&quotes);
+        writer.append(now, Event::Sportsbook { quotes })?;
+        let mut fills = 0;
+        for received_at_ms in [now + 1, now + 2] {
+            let event = FeedEvent::OrderBookSnapshot(OrderBook::new(
+                Venue::Kalshi,
+                "kalshi",
+                Outcome::Yes,
+                received_at_ms,
+                vec![PriceLevel::new(Price::new(0.44)?, 20.0)?],
+                vec![PriceLevel::new(Price::new(0.60)?, 20.0)?],
+            )?);
+            let result = apply_market(&engine, event.clone(), received_at_ms);
+            fills += result.fills.len() as u64;
+            writer.append(
+                received_at_ms,
+                Event::Market {
+                    event,
+                    source_at_ms: received_at_ms,
+                    fills: result.fills,
+                    execution_reports: Some(result.execution_reports),
+                    pnl_usd: engine.total_pnl_usd(),
+                    processing_error: result.error,
+                },
+            )?;
+        }
+        engine.finish_shadow_session_at("completed", now + 200);
+        let path = writer.finish(Summary::from_engine(&engine, false, 0, fills)?)?;
+        let comparison: serde_json::Value = serde_json::from_str(&compare_signals(&path)?)?;
+        fs::remove_dir_all(temp)?;
+        assert_eq!(comparison["sportsbook_prior"]["fills"], 1);
+        assert_eq!(comparison["scoreboard_only"]["fills"], 0);
+        Ok(())
+    }
 }
