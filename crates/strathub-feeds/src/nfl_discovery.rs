@@ -49,10 +49,13 @@ pub struct NflMarketPair {
     pub polymarket_market_id: String,
     /// The affirmative proposition: a team code, or `DRAW` for an MLS regulation draw.
     pub kalshi_yes_team: String,
-    /// The YES outcome is the selected team's match winner proposition.
+    /// Whether the proposition is a two-way winner or regulation-specific market outcome.
     #[serde(default = "default_outcome_semantics")]
     pub outcome_semantics: OutcomeSemantics,
-    /// Token IDs are normalized to the Kalshi YES proposition and its complement.
+    /// Venue settlement boundary represented by the matched proposition.
+    #[serde(default = "default_settlement_semantics")]
+    pub settlement_semantics: SettlementSemantics,
+    /// Token IDs corresponding to the Polymarket YES and NO sides of the proposition.
     pub polymarket_yes_token_id: String,
     pub polymarket_no_token_id: String,
 }
@@ -67,12 +70,24 @@ pub enum OutcomeSemantics {
     RegulationMatchOutcome,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementSemantics {
+    GameWinnerIncludingOvertime,
+    GameWinnerIncludingOvertimeAndShootout,
+    RegulationFirstNinetyMinutes,
+}
+
 fn default_nfl() -> Sport {
     Sport::Nfl
 }
 
 fn default_outcome_semantics() -> OutcomeSemantics {
     OutcomeSemantics::TwoWayMatchWinner
+}
+
+fn default_settlement_semantics() -> SettlementSemantics {
+    SettlementSemantics::GameWinnerIncludingOvertime
 }
 
 fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, String, String)> {
@@ -353,6 +368,11 @@ pub fn pair_sports_markets(
             } else {
                 OutcomeSemantics::TwoWayMatchWinner
             },
+            settlement_semantics: match sport {
+                Sport::Nfl | Sport::Nba => SettlementSemantics::GameWinnerIncludingOvertime,
+                Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
+                Sport::Mls => SettlementSemantics::RegulationFirstNinetyMinutes,
+            },
             polymarket_yes_token_id: yes_token.clone(),
             polymarket_no_token_id: no_token.clone(),
         });
@@ -466,6 +486,12 @@ mod tests {
                 pairs[0].outcome_semantics,
                 OutcomeSemantics::TwoWayMatchWinner
             );
+            let expected_settlement = match sport {
+                Sport::Nfl | Sport::Nba => SettlementSemantics::GameWinnerIncludingOvertime,
+                Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
+                Sport::Mls => unreachable!(),
+            };
+            assert_eq!(pairs[0].settlement_semantics, expected_settlement);
         }
     }
 
@@ -501,6 +527,10 @@ mod tests {
             assert_eq!(
                 pair.outcome_semantics,
                 OutcomeSemantics::RegulationMatchOutcome
+            );
+            assert_eq!(
+                pair.settlement_semantics,
+                SettlementSemantics::RegulationFirstNinetyMinutes
             );
             assert_eq!(
                 pair.polymarket_yes_token_id,

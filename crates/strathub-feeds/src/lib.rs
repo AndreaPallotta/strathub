@@ -19,7 +19,8 @@ pub use kalshi::{
     parse_trades_response, KalshiClient, KalshiPollingFeed, KALSHI_DEFAULT_BASE_URL,
 };
 pub use nfl_discovery::{
-    pair_nfl_markets, pair_sports_markets, NflMarketPair, OutcomeSemantics, SportsMarketPair,
+    pair_nfl_markets, pair_sports_markets, NflMarketPair, OutcomeSemantics, SettlementSemantics,
+    SportsMarketPair,
 };
 pub use paired::PairedMarketFeed;
 pub use pairs::{MarketPair, PairRegistry};
