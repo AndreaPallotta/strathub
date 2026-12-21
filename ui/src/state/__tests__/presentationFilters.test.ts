@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { instrumentLeague, matchesLeague, matchesPnlLeague, pnlSeriesForStrategy } from '../presentationFilters';
+import { instrumentLeague, matchesLeague, matchesPnlLeague, pnlForView, pnlSeriesForStrategy } from '../presentationFilters';
 
 const markets = { 'game-123': 'nba', 'kxnflgame-a': 'nfl' };
 
@@ -27,4 +27,17 @@ it('uses portfolio PnL only when the engine has a sole strategy', () => {
   expect(pnlSeriesForStrategy('nfl', 'nfl', {}, portfolio)).toEqual(portfolio);
   expect(pnlSeriesForStrategy('nfl', undefined, {}, portfolio)).toEqual([]);
   expect(pnlSeriesForStrategy('nfl', 'nfl', { nfl: strategy }, portfolio)).toEqual(strategy);
+});
+
+it('scopes one strategy across multiple leagues without dropping its other-strategy peers', () => {
+  const point = { t: 100, pnl: 5, breakdown: [
+    { strategy_id: 'mean_reversion', sport: 'nfl', pnl_usd: 1 },
+    { strategy_id: 'mean_reversion', sport: 'nba', pnl_usd: -2 },
+    { strategy_id: 'nfl_fair', sport: 'nfl', pnl_usd: 6 },
+  ] };
+  expect(pnlForView(point, ['mean_reversion'], [])).toBe(-1);
+  expect(pnlForView(point, [], ['nfl'])).toBe(7);
+  expect(pnlForView(point, ['mean_reversion'], ['nba'])).toBe(-2);
+  expect(pnlForView(point, ['nfl_fair'], ['nba'])).toBe(0);
+  expect(pnlForView({ t: 100, pnl: 5 }, [], ['nfl'])).toBeUndefined();
 });

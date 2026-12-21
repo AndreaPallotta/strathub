@@ -4,8 +4,8 @@ use crate::risk;
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
-    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, RoutingHold,
-    ShadowSessionStatus, StrategySummary, TradingMode,
+    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, PnlBreakdown,
+    RoutingHold, ShadowSessionStatus, StrategySummary, TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 use std::collections::{BTreeMap, VecDeque};
@@ -34,6 +34,8 @@ struct EngineInner {
     config: EngineConfig,
     running: bool,
     events_processed: u64,
+    pnl_timestamp_ms: Option<i64>,
+    market_sports: BTreeMap<(Venue, String), strathub_feeds::Sport>,
     control_revision: u64,
     simulator: ExecutionSimulator,
     kill_switch: DrawdownKillSwitch,
@@ -95,6 +97,28 @@ impl EngineInner {
             self.shadow_exits.pop_front();
         }
         self.shadow_exits.push_back(sample);
+    }
+
+    fn pnl_breakdown(&self) -> Vec<PnlBreakdown> {
+        let mut groups = BTreeMap::new();
+        for position in self.simulator.ledger().all_positions() {
+            let sport = self
+                .market_sports
+                .get(&(position.key.venue, position.key.market_id.clone()))
+                .copied();
+            let amount = groups
+                .entry((&position.key.strategy_id, sport))
+                .or_insert(0.0);
+            *amount += position.realized_pnl_usd + position.unrealized_pnl();
+        }
+        groups
+            .into_iter()
+            .map(|((strategy_id, sport), pnl_usd)| PnlBreakdown {
+                strategy_id: strategy_id.clone(),
+                sport,
+                pnl_usd,
+            })
+            .collect()
     }
 
     fn push_execution_report(&mut self, report: &ExecutionReport) {
@@ -177,6 +201,8 @@ impl EngineHandle {
                 config,
                 running: true,
                 events_processed: 0,
+                pnl_timestamp_ms: None,
+                market_sports: BTreeMap::new(),
                 control_revision: 0,
                 simulator,
                 kill_switch,
@@ -291,10 +317,17 @@ impl EngineHandle {
     }
 
     pub fn track_sports_games(&self, games: Vec<strathub_feeds::SportsMarketPair>) {
-        self.inner
-            .lock()
-            .expect("engine mutex poisoned")
-            .tracked_games = games.into_iter().map(TrackedGame::new).collect();
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        for pair in &games {
+            inner
+                .market_sports
+                .insert((Venue::Kalshi, pair.kalshi_market_id.clone()), pair.sport);
+            inner.market_sports.insert(
+                (Venue::Polymarket, pair.polymarket_market_id.clone()),
+                pair.sport,
+            );
+        }
+        inner.tracked_games = games.into_iter().map(TrackedGame::new).collect();
     }
 
     /// Backward-compatible NFL-specific wrapper for existing callers.
@@ -429,6 +462,8 @@ impl EngineHandle {
             cash_usd: ledger.cash_usd(),
             equity_usd: equity,
             total_pnl_usd: equity - initial,
+            pnl_timestamp_ms: inner.pnl_timestamp_ms,
+            pnl_breakdown: inner.pnl_breakdown(),
             realized_pnl_usd: ledger.total_realized_pnl_usd(),
             unrealized_pnl_usd: ledger.total_unrealized_pnl_usd(),
             total_exposure_usd: ledger.total_exposure_usd(),
@@ -1207,9 +1242,12 @@ impl EngineHandle {
             } else {
                 None
             };
+            inner.pnl_timestamp_ms = Some(ts);
             let ledger = inner.simulator.ledger();
             let pnl = EngineEvent::PnlUpdate {
                 timestamp_ms: ts,
+                feed_event_index: inner.events_processed,
+                breakdown: inner.pnl_breakdown(),
                 equity_usd: equity,
                 total_pnl_usd: equity - ledger.initial_cash_usd(),
                 realized_pnl_usd: ledger.total_realized_pnl_usd(),

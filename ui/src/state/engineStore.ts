@@ -74,7 +74,7 @@ interface EngineActions {
   setEngineRuntimeState: (runtime: EngineRuntimeState) => void;
   setDatasets: (datasets: string[]) => void;
   hydrateFromSnapshot: (snapshot: EngineSnapshot) => void;
-  addPnlPoint: (point: PnlPoint) => void;
+  addPnlPoint: (point: PnlPoint, eventIndex?: number) => void;
   addStrategyPnlPoint: (strategyId: string, point: PnlPoint) => void;
   setStrategies: (strategies: Strategy[]) => void;
   upsertStrategy: (strategy: Strategy) => void;
@@ -131,34 +131,49 @@ export const useEngineStore = create<EngineStore>((set) => ({
   },
 
   hydrateFromSnapshot(snapshot) {
-    set({
-      mode: snapshot.mode,
-      running: snapshot.running,
-      killSwitchHalted: snapshot.kill_switch_halted,
-      killSwitchReason: snapshot.kill_switch_reason,
-      eventsProcessed: snapshot.events_processed,
-      strategies: snapshot.strategies ?? [],
-      positions: (snapshot.positions ?? []).map(mapDaemonPosition),
-      trades: (snapshot.recent_fills ?? []).map(mapDaemonFill).slice(-200).reverse(),
-      logs: (snapshot.recent_logs ?? [])
-        .map((entry) => `[${entry.level}] ${entry.message}`)
-        .slice(-500),
-      metrics: snapshot.metrics
-        ? {
-            lastCpu: snapshot.metrics.cpu_pct,
-            lastMemGb: snapshot.metrics.memory_gb,
-            ts: snapshot.metrics.timestamp_ms,
-          }
-        : undefined,
-      shadowSession: snapshot.shadow_session ?? null,
+    set((state) => {
+      let pnlSeries = snapshot.events_processed < state.eventsProcessed ? [] : state.pnlSeries;
+      if (snapshot.pnl_timestamp_ms != null && snapshot.pnl_breakdown !== undefined
+        && (snapshot.events_processed !== state.eventsProcessed || !pnlSeries.at(-1)?.breakdown)) {
+        pnlSeries = [...pnlSeries, {
+          t: snapshot.pnl_timestamp_ms,
+          pnl: snapshot.total_pnl_usd,
+          breakdown: snapshot.pnl_breakdown,
+        }].slice(-MAX_PNL_POINTS);
+      }
+      return {
+        pnlSeries,
+        mode: snapshot.mode,
+        running: snapshot.running,
+        killSwitchHalted: snapshot.kill_switch_halted,
+        killSwitchReason: snapshot.kill_switch_reason,
+        eventsProcessed: snapshot.events_processed,
+        strategies: snapshot.strategies ?? [],
+        positions: (snapshot.positions ?? []).map(mapDaemonPosition),
+        trades: (snapshot.recent_fills ?? []).map(mapDaemonFill).slice(-200).reverse(),
+        logs: (snapshot.recent_logs ?? [])
+          .map((entry) => `[${entry.level}] ${entry.message}`)
+          .slice(-500),
+        metrics: snapshot.metrics
+          ? {
+              lastCpu: snapshot.metrics.cpu_pct,
+              lastMemGb: snapshot.metrics.memory_gb,
+              ts: snapshot.metrics.timestamp_ms,
+            }
+          : undefined,
+        shadowSession: snapshot.shadow_session ?? null,
+      };
     });
   },
 
-  addPnlPoint(point) {
-    set((state) => ({
-      eventsProcessed: state.eventsProcessed + 1,
-      pnlSeries: [...state.pnlSeries, point].slice(-MAX_PNL_POINTS),
-    }));
+  addPnlPoint(point, eventIndex) {
+    set((state) => {
+      if (eventIndex !== undefined && eventIndex <= state.eventsProcessed) return state;
+      return {
+        eventsProcessed: eventIndex ?? state.eventsProcessed + 1,
+        pnlSeries: [...state.pnlSeries, point].slice(-MAX_PNL_POINTS),
+      };
+    });
   },
 
   addStrategyPnlPoint(strategyId, point) {

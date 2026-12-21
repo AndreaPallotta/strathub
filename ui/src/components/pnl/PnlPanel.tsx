@@ -5,7 +5,7 @@ import ReactApexChart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
-import { matchesPnlLeague, pnlSeriesForStrategy, usePresentationFilters } from '../../state/presentationFilters';
+import { matchesPnlLeague, pnlForView, pnlSeriesForStrategy, usePresentationFilters } from '../../state/presentationFilters';
 
 type TimeRange = 'all' | '5m' | '1h' | '1d';
 const TIME_RANGES: TimeRange[] = ['all', '5m', '1h', '1d'];
@@ -45,8 +45,19 @@ export function PnlPanel() {
     return strategies.find((s) => s.id === selectedStrategyId);
   }, [strategies, selectedStrategyId]);
 
+  const hasPresentationFilters = filterStrategyIds.length > 0 || leagues.length > 0;
+  const hasBreakdown = pnlSeries.at(-1)?.breakdown !== undefined;
+  const exactScope = hasBreakdown && (hasPresentationFilters || Boolean(selectedStrat));
+  const attributedSeries = useMemo(() => {
+    if (!exactScope) return [];
+    const ids = hasPresentationFilters ? filterStrategyIds : selectedStrategyId ? [selectedStrategyId] : [];
+    return pnlSeries.flatMap((point) => {
+      const pnl = pnlForView(point, ids, leagues);
+      return pnl === undefined ? [] : [{ t: point.t, pnl }];
+    });
+  }, [exactScope, filterStrategyIds, hasPresentationFilters, leagues, pnlSeries, selectedStrategyId]);
   const onlyStrategyId = strategies.length === 1 ? strategies[0].id : undefined;
-  const selectedSeries = selectedStrategyId
+  const selectedSeries = exactScope ? attributedSeries : selectedStrategyId
     ? pnlSeriesForStrategy(selectedStrategyId, onlyStrategyId, strategyPnl, pnlSeries)
     : [];
   const hasStrategySeries = selectedSeries.length > 0;
@@ -82,8 +93,7 @@ export function PnlPanel() {
     },
   };
 
-  const hasPresentationFilters = filterStrategyIds.length > 0 || leagues.length > 0;
-  const filteredStrategyIds = strategies
+  const filteredStrategyIds = hasPresentationFilters && !hasBreakdown ? strategies
     .filter((strategy) => filterStrategyIds.length === 0 || filterStrategyIds.includes(strategy.id))
     .filter((strategy) => {
       if (selectedStrategyId && filterStrategyIds.length === 0 && strategy.id !== selectedStrategyId) return false;
@@ -95,8 +105,10 @@ export function PnlPanel() {
       // A strategy-wide PnL series cannot be split safely across multiple leagues.
       return matchesPnlLeague(leagues, strategy.id, instruments, marketSports);
     })
-    .map((strategy) => strategy.id);
-  const scopedSeries = hasPresentationFilters
+    .map((strategy) => strategy.id) : [];
+  const scopedSeries = exactScope
+    ? [{ name: hasPresentationFilters ? 'PnL in view' : selectedStrat?.name ?? 'Strategy PnL', data: filtered.map((p) => [p.t, p.pnl] as [number, number]) }]
+    : hasPresentationFilters
     ? filteredStrategyIds.flatMap((id) => {
       const data = pnlSeriesForStrategy(id, onlyStrategyId, strategyPnl, pnlSeries);
       if (data.length === 0) return [];
@@ -195,9 +207,9 @@ export function PnlPanel() {
           </Text>
         )}
 
-        {hasPresentationFilters && (
+        {hasPresentationFilters && !hasBreakdown && (
           <Text size="xs" c="dimmed">
-            Filtered PnL shows the available strategy series. League filters omit strategies whose PnL spans multiple leagues.
+            This engine session provides limited filtered PnL. Start a session with the current engine to include league attribution.
           </Text>
         )}
 

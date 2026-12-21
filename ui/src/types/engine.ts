@@ -11,9 +11,16 @@ export interface ParamSpec {
   description: string;
 }
 
+export interface PnlBreakdown {
+  strategy_id: string;
+  sport: string | null;
+  pnl_usd: number;
+}
+
 export interface PnlPoint {
   t: number;
   pnl: number;
+  breakdown?: PnlBreakdown[];
 }
 
 export interface DrawdownPoint {
@@ -176,6 +183,8 @@ export interface EngineSnapshot {
   cash_usd: number;
   equity_usd: number;
   total_pnl_usd: number;
+  pnl_timestamp_ms?: number | null;
+  pnl_breakdown?: PnlBreakdown[];
   realized_pnl_usd: number;
   unrealized_pnl_usd: number;
   total_exposure_usd: number;
