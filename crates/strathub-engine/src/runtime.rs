@@ -3,8 +3,8 @@ use crate::nfl_fair::{Candidate, Inputs, NflFair, STRATEGY_ID};
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
-    EngineConfig, EngineEvent, EngineSnapshot, LogEntry, ShadowSessionStatus, StrategySummary,
-    TradingMode,
+    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, ShadowSessionStatus,
+    StrategySummary, TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 use std::collections::{BTreeMap, VecDeque};
@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 
 const MAX_RECENT_FILLS: usize = 200;
 const MAX_RECENT_LOGS: usize = 300;
+const MAX_RECENT_EXECUTION_REPORTS: usize = 200;
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 struct RegisteredStrategy {
@@ -39,6 +40,7 @@ struct EngineInner {
     latest_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     recent_fills: VecDeque<Fill>,
     recent_logs: VecDeque<LogEntry>,
+    recent_execution_reports: VecDeque<ExecutionReport>,
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
     shadow_exits: VecDeque<ShadowExitSample>,
@@ -124,6 +126,7 @@ impl EngineHandle {
                 latest_books: BTreeMap::new(),
                 recent_fills: VecDeque::new(),
                 recent_logs: VecDeque::new(),
+                recent_execution_reports: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
                 shadow_exits: VecDeque::new(),
@@ -330,6 +333,7 @@ impl EngineHandle {
             positions: ledger.all_positions().into_iter().cloned().collect(),
             recent_fills: inner.recent_fills.iter().cloned().collect(),
             recent_logs: inner.recent_logs.iter().cloned().collect(),
+            recent_execution_reports: inner.recent_execution_reports.iter().cloned().collect(),
             metrics,
         }
     }
@@ -612,7 +616,14 @@ impl EngineHandle {
         event: FeedEvent,
         received_at_ms: i64,
     ) -> Result<Vec<Fill>, CoreError> {
-        let (emitted_fills, emitted_settlements, emitted_positions, kill_alert, pnl_event) = {
+        let (
+            emitted_fills,
+            emitted_settlements,
+            emitted_positions,
+            execution_reports,
+            kill_alert,
+            pnl_event,
+        ) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             if !inner.running {
                 return Ok(Vec::new());
@@ -626,6 +637,7 @@ impl EngineHandle {
             let mut fills = Vec::new();
             let mut settlements = Vec::new();
             let mut positions = Vec::new();
+            let mut execution_reports = Vec::new();
 
             let ts = match event {
                 FeedEvent::OrderBookSnapshot(book) => {
@@ -683,6 +695,7 @@ impl EngineHandle {
                         }
                     }
                     for intent in intents {
+                        let attempt_started = std::time::Instant::now();
                         let target = inner
                             .latest_books
                             .get(&(intent.venue, intent.market_id.clone(), intent.outcome))
@@ -697,6 +710,25 @@ impl EngineHandle {
                                     ))
                                     .map(OrderBook::complement_book)
                             });
+                        let mut report = ExecutionReport {
+                            feed_event_index: inner.events_processed,
+                            strategy_id: intent.strategy_id.clone(),
+                            venue: intent.venue,
+                            market_id: intent.market_id.clone(),
+                            outcome: intent.outcome,
+                            side: intent.side,
+                            requested_quantity: intent.quantity,
+                            filled_quantity: 0.0,
+                            vwap_price: None,
+                            status: "rejected".to_string(),
+                            rejection_reason: Some("matching order book unavailable".to_string()),
+                            quote_age_ms: 0,
+                            latency_ms: 0,
+                            exposure_after_usd: inner
+                                .simulator
+                                .ledger()
+                                .strategy_exposure_usd(&intent.strategy_id),
+                        };
                         if let Some(exec_book) = target {
                             let is_shadow = inner
                                 .shadow_session
@@ -706,11 +738,23 @@ impl EngineHandle {
                                 received_at_ms.saturating_sub(exec_book.timestamp_ms).max(0) as u64;
                             let effective_age =
                                 quote_age_ms.saturating_add(inner.shadow_execution_delay_ms);
+                            report.quote_age_ms = quote_age_ms;
                             if is_shadow && effective_age > inner.shadow_max_quote_age_ms {
                                 if let Some(session) = inner.shadow_session.as_mut() {
                                     session.stale_opportunities =
                                         session.stale_opportunities.saturating_add(1);
                                 }
+                                report.status = "skipped_stale".to_string();
+                                report.rejection_reason = Some(format!(
+                                    "quote age {effective_age}ms exceeds {}ms limit",
+                                    inner.shadow_max_quote_age_ms
+                                ));
+                                report.latency_ms = attempt_started
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX))
+                                    as u64;
+                                execution_reports.push(report);
                                 continue;
                             }
                             let mut assumed_intent = intent.clone();
@@ -730,48 +774,81 @@ impl EngineHandle {
                                         strathub_core::Price::new(adjusted).ok();
                                 }
                             }
-                            if let Ok(Some(fill)) =
-                                inner.simulator.execute(&assumed_intent, &exec_book)
-                            {
-                                if is_shadow {
-                                    if let Some(session) = inner.shadow_session.as_mut() {
-                                        let reference = exec_book
-                                            .mid_price()
-                                            .or(intent.limit_price)
-                                            .unwrap_or(fill.vwap_price);
-                                        let adverse = match fill.side {
-                                            strathub_core::OrderSide::Buy => {
-                                                fill.vwap_price.value() - reference.value()
-                                            }
-                                            strathub_core::OrderSide::Sell => {
-                                                reference.value() - fill.vwap_price.value()
-                                            }
+                            match inner.simulator.execute(&assumed_intent, &exec_book) {
+                                Ok(Some(fill)) => {
+                                    report.filled_quantity = fill.filled_quantity;
+                                    report.vwap_price = Some(fill.vwap_price.value());
+                                    report.status =
+                                        if fill.filled_quantity + 1e-9 < fill.requested_quantity {
+                                            "partial_fill"
+                                        } else {
+                                            "filled"
                                         }
-                                        .max(0.0);
-                                        session.estimated_slippage_cost_usd +=
-                                            adverse * fill.filled_quantity;
+                                        .to_string();
+                                    report.rejection_reason = None;
+                                    if is_shadow {
+                                        if let Some(session) = inner.shadow_session.as_mut() {
+                                            let reference = exec_book
+                                                .mid_price()
+                                                .or(intent.limit_price)
+                                                .unwrap_or(fill.vwap_price);
+                                            let adverse = match fill.side {
+                                                strathub_core::OrderSide::Buy => {
+                                                    fill.vwap_price.value() - reference.value()
+                                                }
+                                                strathub_core::OrderSide::Sell => {
+                                                    reference.value() - fill.vwap_price.value()
+                                                }
+                                            }
+                                            .max(0.0);
+                                            session.estimated_slippage_cost_usd +=
+                                                adverse * fill.filled_quantity;
+                                        }
                                     }
+                                    if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
+                                        reg.strategy.on_fill(&fill);
+                                    }
+                                    if let Some(pos) =
+                                        inner.simulator.ledger().position(&PositionKey::new(
+                                            &fill.strategy_id,
+                                            fill.venue,
+                                            &fill.market_id,
+                                            fill.outcome,
+                                        ))
+                                    {
+                                        positions.push(pos.clone());
+                                    }
+                                    if inner.recent_fills.len() >= MAX_RECENT_FILLS {
+                                        inner.recent_fills.pop_front();
+                                    }
+                                    inner.recent_fills.push_back(fill.clone());
+                                    fills.push(fill);
                                 }
-                                if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
-                                    reg.strategy.on_fill(&fill);
+                                Ok(None) => {
+                                    report.status = "no_fill".to_string();
+                                    report.rejection_reason =
+                                        Some("no executable depth within limit price".to_string());
                                 }
-                                if let Some(pos) =
-                                    inner.simulator.ledger().position(&PositionKey::new(
-                                        &fill.strategy_id,
-                                        fill.venue,
-                                        &fill.market_id,
-                                        fill.outcome,
-                                    ))
-                                {
-                                    positions.push(pos.clone());
+                                Err(error) => {
+                                    report.status = "rejected".to_string();
+                                    report.rejection_reason = Some(error.to_string());
                                 }
-                                if inner.recent_fills.len() >= MAX_RECENT_FILLS {
-                                    inner.recent_fills.pop_front();
-                                }
-                                inner.recent_fills.push_back(fill.clone());
-                                fills.push(fill);
                             }
+                            report.exposure_after_usd = inner
+                                .simulator
+                                .ledger()
+                                .strategy_exposure_usd(&intent.strategy_id);
                         }
+                        report.latency_ms = attempt_started
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX))
+                            as u64;
+                        if inner.recent_execution_reports.len() >= MAX_RECENT_EXECUTION_REPORTS {
+                            inner.recent_execution_reports.pop_front();
+                        }
+                        inner.recent_execution_reports.push_back(report.clone());
+                        execution_reports.push(report);
                     }
                     book.timestamp_ms
                 }
@@ -809,7 +886,7 @@ impl EngineHandle {
                 unrealized_pnl_usd: ledger.total_unrealized_pnl_usd(),
                 exposure_usd: ledger.total_exposure_usd(),
             };
-            (fills, settlements, positions, alert, pnl)
+            (fills, settlements, positions, execution_reports, alert, pnl)
         };
 
         for pos in emitted_positions {
@@ -824,6 +901,9 @@ impl EngineHandle {
         }
         for record in emitted_settlements {
             let _ = self.events_tx.send(EngineEvent::Settlement { record });
+        }
+        for report in execution_reports {
+            let _ = self.events_tx.send(EngineEvent::ExecutionReport { report });
         }
         let _ = self.events_tx.send(pnl_event);
         if let Some(session) = self
