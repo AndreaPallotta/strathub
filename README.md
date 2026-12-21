@@ -24,6 +24,19 @@ strathub up --dev
 
 The Vite dashboard runs at `http://127.0.0.1:5173` and proxies `/api` and `/ws` to the paper engine on port 8765. Ctrl-C stops both processes.
 
+## Release downloads
+
+Pushing a version tag (`v*`) builds production CLI archives and desktop installers
+for Windows and Linux x64, and macOS on Apple Silicon and Intel. GitHub publishes
+the release assets after all platform builds pass. A manual run of the release
+workflow builds downloadable CI artifacts without publishing a GitHub release.
+
+Extract the CLI archive and run `./strathub up` (or `.\strathub.exe up` in PowerShell)
+from the extracted root. Keep the bundled `ui/dist` beside the binary. Node.js is
+only needed when building the dashboard from source. Desktop installers have no
+publisher certificate or notarization configured. Update the Cargo and Tauri app
+versions to match the intended tag before releasing.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.

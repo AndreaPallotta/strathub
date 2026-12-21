@@ -353,7 +353,9 @@ fn ui_build_is_stale() -> bool {
     else {
         return true;
     };
-    newest_ui_source(std::path::Path::new("ui")).is_none_or(|source| source > built)
+    let ui = std::path::Path::new("ui");
+    // Release archives ship a prebuilt dashboard without the npm source tree.
+    ui.join("package.json").is_file() && newest_ui_source(ui).is_some_and(|source| source > built)
 }
 
 fn paired_markets_in_dataset(path: &std::path::Path) -> Result<Option<(String, String)>, String> {
