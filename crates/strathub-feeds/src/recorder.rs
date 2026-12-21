@@ -62,13 +62,26 @@ pub struct DatasetWriter {
 impl DatasetWriter {
     /// Creates a writer at `path`, selecting gzip compression when the extension is `.gz`.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, FeedError> {
-        let path = path.as_ref();
+        Self::open(path.as_ref(), false)
+    }
+
+    /// Creates a dataset without replacing an existing recording.
+    pub fn create_new(path: impl AsRef<Path>) -> Result<Self, FeedError> {
+        Self::open(path.as_ref(), true)
+    }
+
+    fn open(path: &Path, exclusive: bool) -> Result<Self, FeedError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| FeedError::Io(e.to_string()))?;
             }
         }
-        let file = File::create(path).map_err(|e| FeedError::Io(e.to_string()))?;
+        let file = if exclusive {
+            File::create_new(path)
+        } else {
+            File::create(path)
+        }
+        .map_err(|e| FeedError::Io(e.to_string()))?;
         let buf = BufWriter::new(file);
         let is_gzip = path.extension().is_some_and(|ext| ext == "gz");
         let inner = if is_gzip {

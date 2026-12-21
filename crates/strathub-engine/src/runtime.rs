@@ -32,6 +32,7 @@ struct EngineInner {
     config: EngineConfig,
     running: bool,
     events_processed: u64,
+    control_revision: u64,
     simulator: ExecutionSimulator,
     kill_switch: DrawdownKillSwitch,
     strategies: BTreeMap<String, RegisteredStrategy>,
@@ -116,6 +117,7 @@ impl EngineHandle {
                 config,
                 running: true,
                 events_processed: 0,
+                control_revision: 0,
                 simulator,
                 kill_switch,
                 strategies: BTreeMap::new(),
@@ -296,6 +298,12 @@ impl EngineHandle {
         inner.strategy_summaries()
     }
 
+    pub fn total_pnl_usd(&self) -> f64 {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        let ledger = inner.simulator.ledger();
+        ledger.equity_usd() - ledger.initial_cash_usd()
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         let metrics = inner.monitor.sample();
@@ -339,10 +347,14 @@ impl EngineHandle {
     }
 
     pub fn start_shadow_session(&self, duration_ms: u64) {
+        self.start_shadow_session_at(duration_ms, chrono::Utc::now().timestamp_millis());
+    }
+
+    pub fn start_shadow_session_at(&self, duration_ms: u64, started_at_ms: i64) {
         let session = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             let session = ShadowSessionStatus {
-                started_at_ms: chrono::Utc::now().timestamp_millis(),
+                started_at_ms,
                 duration_ms,
                 status: "running".to_string(),
                 feed_events: 0,
@@ -367,6 +379,10 @@ impl EngineHandle {
     }
 
     pub fn finish_shadow_session(&self, status: &str) {
+        self.finish_shadow_session_at(status, chrono::Utc::now().timestamp_millis());
+    }
+
+    pub fn finish_shadow_session_at(&self, status: &str, completed_at_ms: i64) {
         let session = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             let ledger = inner.simulator.ledger();
@@ -374,7 +390,6 @@ impl EngineHandle {
             let final_realized_pnl_usd = ledger.total_realized_pnl_usd();
             let final_unrealized_pnl_usd = ledger.total_unrealized_pnl_usd();
             let total_fees_usd = ledger.total_fees_usd();
-            let completed_at_ms = chrono::Utc::now().timestamp_millis();
             let Some(session) = inner.shadow_session.as_mut() else {
                 return;
             };
@@ -393,14 +408,20 @@ impl EngineHandle {
     }
 
     pub fn sample_shadow_exit(&self) {
+        self.sample_shadow_exit_at(chrono::Utc::now().timestamp_millis());
+    }
+
+    pub fn sample_shadow_exit_at(&self, timestamp_ms: i64) -> Option<ShadowExitSample> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         if inner
             .shadow_session
             .as_ref()
             .is_some_and(|session| session.status == "running")
         {
-            inner.sample_shadow_exit(chrono::Utc::now().timestamp_millis());
+            inner.sample_shadow_exit(timestamp_ms);
+            return inner.shadow_exits.back().cloned();
         }
+        None
     }
 
     pub fn shadow_exit_comparison(&self) -> Option<ShadowExitComparison> {
@@ -432,8 +453,17 @@ impl EngineHandle {
             .collect()
     }
 
+    /// Identifies dashboard changes that affect the execution path.
+    pub fn control_revision(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .control_revision
+    }
+
     pub fn set_running(&self, running: bool) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.control_revision += u64::from(inner.running != running);
         inner.running = running;
         let halted = inner.kill_switch.is_halted();
         let reason = inner.kill_switch.trigger_reason().map(str::to_string);
@@ -471,6 +501,7 @@ impl EngineHandle {
                 EngineInner::strategy_summary(reg)
             }
         };
+        inner.control_revision += 1;
         let entry = inner.push_log(
             "INFO",
             format!(
@@ -503,6 +534,7 @@ impl EngineHandle {
             .update_params(params)
             .map_err(|e| e.to_string())?;
         let summary = EngineInner::strategy_summary(reg);
+        inner.control_revision += 1;
         let entry = inner.push_log("INFO", format!("updated isolated params for '{id}'"));
         drop(inner);
         let _ = self.events_tx.send(EngineEvent::StrategyStatus {
@@ -515,6 +547,7 @@ impl EngineHandle {
     pub fn trigger_kill_switch(&self, reason: String) {
         let (running, webhook_cfg, entry) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            inner.control_revision += 1;
             inner.kill_switch.trigger_manual(reason.clone());
             let entry = inner.push_log("CRITICAL", format!("kill switch engaged: {reason}"));
             (inner.running, inner.config.webhook.clone(), entry)
@@ -533,6 +566,7 @@ impl EngineHandle {
         let (running, entry) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             let eq = inner.simulator.ledger().equity_usd();
+            inner.control_revision += 1;
             inner.kill_switch.reset(eq);
             let entry = inner.push_log("INFO", "kill switch reset");
             (inner.running, entry)
@@ -569,6 +603,15 @@ impl EngineHandle {
 
     /// Processes a single normalized feed event through enabled strategies and the simulator.
     pub fn process_feed_event(&self, event: FeedEvent) -> Result<Vec<Fill>, CoreError> {
+        self.process_feed_event_at(event, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Evaluates freshness and delayed intents on the supplied receipt clock.
+    pub fn process_feed_event_at(
+        &self,
+        event: FeedEvent,
+        received_at_ms: i64,
+    ) -> Result<Vec<Fill>, CoreError> {
         let (emitted_fills, emitted_settlements, emitted_positions, kill_alert, pnl_event) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             if !inner.running {
@@ -631,7 +674,7 @@ impl EngineHandle {
                                 games: &inner.tracked_games,
                                 books: &inner.latest_books,
                                 simulator: &inner.simulator,
-                                now_ms: chrono::Utc::now().timestamp_millis(),
+                                now_ms: received_at_ms,
                                 delay_ms: inner.shadow_execution_delay_ms,
                                 max_age_ms: inner.shadow_max_quote_age_ms,
                                 slippage_bps: inner.shadow_slippage_bps,
@@ -659,10 +702,8 @@ impl EngineHandle {
                                 .shadow_session
                                 .as_ref()
                                 .is_some_and(|s| s.status == "running");
-                            let quote_age_ms = chrono::Utc::now()
-                                .timestamp_millis()
-                                .saturating_sub(exec_book.timestamp_ms)
-                                .max(0) as u64;
+                            let quote_age_ms =
+                                received_at_ms.saturating_sub(exec_book.timestamp_ms).max(0) as u64;
                             let effective_age =
                                 quote_age_ms.saturating_add(inner.shadow_execution_delay_ms);
                             if is_shadow && effective_age > inner.shadow_max_quote_age_ms {

@@ -1,6 +1,6 @@
 //! Counterfactual paper exits. These estimates never change the simulator's ledger.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use strathub_core::{ExecutionSimulator, LiquidityRole, OrderBook, Outcome, Price, Venue};
 
@@ -9,7 +9,7 @@ pub(crate) const MAX_SAMPLES: usize = 17_280; // 24 hours at one sample per five
 pub(crate) const COMPARISON_MS: i64 = 5 * 60 * 1_000;
 pub(crate) const COMPARISON_TOLERANCE_MS: i64 = 10_000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowExitSample {
     pub timestamp_ms: i64,
     /// Session profit or loss after estimated exit fees, available only for a full close.
