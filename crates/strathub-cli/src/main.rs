@@ -521,17 +521,14 @@ async fn run_shadow(
             summary,
         )
     } else {
-        let mut seen = BTreeSet::new();
-        let mut games = Vec::new();
-        for sport in if sports.is_empty() {
+        let selected_sports = if sports.is_empty() {
             vec![Sport::Nfl]
         } else {
             sports.clone()
-        } {
-            let remaining = usize::from(max_games).saturating_sub(games.len());
-            if remaining == 0 {
-                break;
-            }
+        };
+        let mut seen = BTreeSet::new();
+        let mut games = Vec::new();
+        for sport in selected_sports {
             games.extend(
                 scan_sports(sport, 50, 1.0)
                     .await?
@@ -539,10 +536,11 @@ async fn run_shadow(
                     .filter(|row| {
                         row.usable && seen.insert((row.pair.sport, row.pair.event_key.clone()))
                     })
-                    .take(remaining)
                     .map(|row| row.pair),
             );
         }
+        games.sort_by_key(|pair| pair.kickoff_ms);
+        games.truncate(usize::from(max_games));
         if games.is_empty() {
             return Err("No selected sports games with usable books. Run nfl-scan for NFL quote diagnostics.".into());
         }

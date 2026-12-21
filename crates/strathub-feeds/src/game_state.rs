@@ -167,13 +167,9 @@ fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Option<GameSt
     let team = |side: &Value| {
         let code = side["team"]["abbreviation"].as_str()?;
         Some(
-            match code {
-                "WSH" => "WAS",
-                "JAX" => "JAC",
-                "LVR" => "LV",
-                other => other,
-            }
-            .to_owned(),
+            crate::nfl_discovery::label_team(code, sport)
+                .unwrap_or(code)
+                .to_owned(),
         )
     };
     let status = &competition["status"];
@@ -236,5 +232,17 @@ mod tests {
             assert_eq!(state.away_score, Some(2));
             assert_eq!(state.home_score, Some(1));
         }
+        assert_eq!(
+            crate::nfl_discovery::label_team("WSH", Sport::Nfl),
+            Some("WAS")
+        );
+        assert_eq!(
+            crate::nfl_discovery::label_team("GS", Sport::Nba),
+            Some("GSW")
+        );
+        assert_eq!(
+            crate::nfl_discovery::label_team("LA", Sport::Nhl),
+            Some("LAK")
+        );
     }
 }
