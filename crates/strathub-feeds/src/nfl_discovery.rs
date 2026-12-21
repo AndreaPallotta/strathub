@@ -39,6 +39,7 @@ const NFL_TEAMS: &[(&str, &[&str])] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NflMarketPair {
+    #[serde(default = "default_nfl")]
     pub sport: Sport,
     pub event_key: String,
     pub away_team: String,
@@ -48,6 +49,7 @@ pub struct NflMarketPair {
     pub polymarket_market_id: String,
     pub kalshi_yes_team: String,
     /// The YES outcome is the selected team's match winner proposition.
+    #[serde(default = "default_outcome_semantics")]
     pub outcome_semantics: OutcomeSemantics,
     /// Token IDs are normalized to the Kalshi YES proposition and its complement.
     pub polymarket_yes_token_id: String,
@@ -61,6 +63,14 @@ pub type SportsMarketPair = NflMarketPair;
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeSemantics {
     TwoWayMatchWinner,
+}
+
+fn default_nfl() -> Sport {
+    Sport::Nfl
+}
+
+fn default_outcome_semantics() -> OutcomeSemantics {
+    OutcomeSemantics::TwoWayMatchWinner
 }
 
 fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, String, String)> {
@@ -236,7 +246,6 @@ pub fn pair_sports_markets(
         let matches: Vec<_> = polymarket
             .iter()
             .filter(|pm| pm.status == "active")
-            .filter(|pm| pm.title.to_ascii_lowercase().contains(" vs") && !pm.title.contains(':'))
             .filter_map(|pm| {
                 let kickoff_ms = pm.game_start_ms?;
                 let kickoff = chrono::DateTime::from_timestamp_millis(kickoff_ms)?;

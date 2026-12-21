@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// League identity shared by scoreboard and market adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sport {
     Nfl,
@@ -202,4 +202,39 @@ fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Option<GameSt
         away_score: away["score"].as_str().and_then(|score| score.parse().ok()),
         home_score: home["score"].as_str().and_then(|score| score.parse().ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoreboard_paths_and_game_states_cover_all_supported_sports() {
+        let expected_paths = [
+            (Sport::Nfl, "football/nfl"),
+            (Sport::Nba, "basketball/nba"),
+            (Sport::Nhl, "hockey/nhl"),
+            (Sport::Mls, "soccer/usa.1"),
+        ];
+        let event = serde_json::json!({
+            "id": "event-1",
+            "date": "2026-12-21T12:00Z",
+            "competitions": [{
+                "competitors": [
+                    {"homeAway": "away", "team": {"abbreviation": "AWY"}, "score": "2"},
+                    {"homeAway": "home", "team": {"abbreviation": "HME"}, "score": "1"}
+                ],
+                "status": {"type": {"name": "STATUS_IN_PROGRESS"}, "period": 1, "displayClock": "10:00"}
+            }]
+        });
+        for (sport, path) in expected_paths {
+            assert_eq!(sport.espn_path(), path);
+            let state = parse_game(&event, 42, sport).expect("valid scoreboard fixture");
+            assert_eq!(state.sport, sport);
+            assert_eq!(state.away_team, "AWY");
+            assert_eq!(state.home_team, "HME");
+            assert_eq!(state.away_score, Some(2));
+            assert_eq!(state.home_score, Some(1));
+        }
+    }
 }

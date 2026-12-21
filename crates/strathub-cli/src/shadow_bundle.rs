@@ -6,7 +6,7 @@ use strathub_core::{Fill, MeanReversionMmStrategy};
 use strathub_engine::{
     types::ExecutionReport, EngineConfig, EngineHandle, RiskLimits, ShadowExitSample,
 };
-use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair};
+use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 type BundleResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -25,6 +25,11 @@ pub(crate) enum Markets {
         fair_value: bool,
         paper_fills: bool,
     },
+    Sports {
+        pairs: Vec<SportsMarketPair>,
+        fair_value: bool,
+        paper_fills: bool,
+    },
 }
 
 impl Markets {
@@ -39,6 +44,11 @@ impl Markets {
                 pairs,
                 fair_value,
                 paper_fills,
+            }
+            | Self::Sports {
+                pairs,
+                fair_value,
+                paper_fills,
             } => {
                 let engine = EngineHandle::new(config)?;
                 if *fair_value {
@@ -48,7 +58,7 @@ impl Markets {
                         MeanReversionMmStrategy::new("mean_reversion_mm", Default::default())?;
                     engine.register_strategy(Box::new(strategy), true);
                 }
-                engine.track_nfl_games(pairs.clone());
+                engine.track_sports_games(pairs.clone());
                 Ok(engine)
             }
         }
