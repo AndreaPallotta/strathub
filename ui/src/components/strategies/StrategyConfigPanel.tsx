@@ -81,6 +81,8 @@ export function StrategyConfigPanel() {
         <Text size="xs" c="dimmed">
           Select a strategy from the list to edit its parameters.
         </Text>
+      ) : currentStrategy?.shadow_only ? (
+        <Text size="xs" c="dimmed">This strategy has no editable parameters.</Text>
       ) : (
         <>
           <Text size="xs" c="dimmed" mb="xs">

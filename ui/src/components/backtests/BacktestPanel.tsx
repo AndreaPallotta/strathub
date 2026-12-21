@@ -49,7 +49,7 @@ export function BacktestPanel() {
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [showCompareModal, setShowCompareModal] = useState(false);
 
-  const strategyOptions = strategies.map((s) => ({
+  const strategyOptions = strategies.filter((s) => !s.shadow_only).map((s) => ({
     value: s.id,
     label: s.name,
   }));

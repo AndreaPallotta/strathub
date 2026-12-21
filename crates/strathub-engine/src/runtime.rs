@@ -1,5 +1,6 @@
 use crate::metrics::{ProcessMetrics, ProcessMonitor};
 use crate::nfl_fair::{Candidate, Inputs, NflFair, STRATEGY_ID};
+use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
     EngineConfig, EngineEvent, EngineSnapshot, LogEntry, ShadowSessionStatus, StrategySummary,
@@ -39,6 +40,7 @@ struct EngineInner {
     recent_logs: VecDeque<LogEntry>,
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
+    shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
     nfl_fair: Option<NflFair>,
     shadow_execution_delay_ms: u64,
@@ -47,6 +49,21 @@ struct EngineInner {
 }
 
 impl EngineInner {
+    fn sample_shadow_exit(&mut self, timestamp_ms: i64) {
+        let sample = shadow_exits::estimate(
+            &self.simulator,
+            &self.latest_books,
+            timestamp_ms,
+            self.shadow_execution_delay_ms,
+            self.shadow_max_quote_age_ms,
+            self.shadow_slippage_bps,
+        );
+        if self.shadow_exits.len() == shadow_exits::MAX_SAMPLES {
+            self.shadow_exits.pop_front();
+        }
+        self.shadow_exits.push_back(sample);
+    }
+
     fn push_log(&mut self, level: &str, message: impl Into<String>) -> LogEntry {
         let entry = LogEntry {
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
@@ -65,9 +82,17 @@ impl EngineInner {
             id: reg.strategy.id().to_string(),
             name: reg.strategy.name().to_string(),
             enabled: reg.enabled,
+            shadow_only: false,
             params: reg.strategy.params().clone(),
             param_schema: reg.strategy.param_schema(),
         }
+    }
+    fn strategy_summaries(&self) -> Vec<StrategySummary> {
+        self.strategies
+            .values()
+            .map(Self::strategy_summary)
+            .chain(self.nfl_fair.as_ref().map(NflFair::summary))
+            .collect()
     }
 }
 
@@ -99,6 +124,7 @@ impl EngineHandle {
                 recent_logs: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
+                shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
                 nfl_fair: None,
                 shadow_execution_delay_ms: 250,
@@ -151,7 +177,7 @@ impl EngineHandle {
         );
     }
 
-    pub(crate) fn nfl_candidates(&self) -> Option<(bool, Vec<Candidate>)> {
+    pub(crate) fn nfl_candidates(&self) -> Option<(bool, bool, Vec<Candidate>)> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
         let strategy = inner.nfl_fair.as_ref()?;
         let inputs = Inputs {
@@ -163,11 +189,15 @@ impl EngineHandle {
             max_age_ms: inner.shadow_max_quote_age_ms,
             slippage_bps: inner.shadow_slippage_bps,
         };
-        Some((strategy.paper_fills, NflFair::rank(&inputs)))
+        Some((
+            strategy.enabled,
+            strategy.paper_fills,
+            NflFair::rank(&inputs),
+        ))
     }
 
     pub fn nfl_candidate_report(&self) -> Option<String> {
-        let (_, candidates) = self.nfl_candidates()?;
+        let (_, _, candidates) = self.nfl_candidates()?;
         let mut report = String::from("NFL fair-value estimates at session end");
         for candidate in candidates {
             use std::fmt::Write;
@@ -263,11 +293,7 @@ impl EngineHandle {
 
     pub fn strategies(&self) -> Vec<StrategySummary> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
-        inner
-            .strategies
-            .values()
-            .map(EngineInner::strategy_summary)
-            .collect()
+        inner.strategy_summaries()
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
@@ -292,11 +318,7 @@ impl EngineHandle {
             max_exposure_usd: ledger.max_exposure_usd(),
             total_fees_usd: ledger.total_fees_usd(),
             shadow_session: inner.shadow_session.clone(),
-            strategies: inner
-                .strategies
-                .values()
-                .map(EngineInner::strategy_summary)
-                .collect(),
+            strategies: inner.strategy_summaries(),
             positions: ledger.all_positions().into_iter().cloned().collect(),
             recent_fills: inner.recent_fills.iter().cloned().collect(),
             recent_logs: inner.recent_logs.iter().cloned().collect(),
@@ -336,6 +358,8 @@ impl EngineHandle {
                 total_fees_usd: None,
             };
             inner.shadow_session = Some(session.clone());
+            inner.shadow_exits.clear();
+            inner.sample_shadow_exit(session.started_at_ms);
             let _ = inner.push_log("INFO", "live paper shadow session started");
             session
         };
@@ -361,10 +385,51 @@ impl EngineHandle {
             session.final_unrealized_pnl_usd = Some(final_unrealized_pnl_usd);
             session.total_fees_usd = Some(total_fees_usd);
             let session = session.clone();
+            inner.sample_shadow_exit(completed_at_ms);
             let _ = inner.push_log("INFO", format!("shadow session finished: {status}"));
             session
         };
         let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
+    }
+
+    pub fn sample_shadow_exit(&self) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        if inner
+            .shadow_session
+            .as_ref()
+            .is_some_and(|session| session.status == "running")
+        {
+            inner.sample_shadow_exit(chrono::Utc::now().timestamp_millis());
+        }
+    }
+
+    pub fn shadow_exit_comparison(&self) -> Option<ShadowExitComparison> {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        let latest = inner.shadow_exits.back()?.clone();
+        let target_ms = latest
+            .timestamp_ms
+            .saturating_sub(shadow_exits::COMPARISON_MS);
+        let earliest_ms = target_ms.saturating_sub(shadow_exits::COMPARISON_TOLERANCE_MS);
+        let five_minutes_ago = inner
+            .shadow_exits
+            .iter()
+            .rev()
+            .find(|sample| (earliest_ms..=target_ms).contains(&sample.timestamp_ms))
+            .cloned();
+        Some(ShadowExitComparison {
+            latest,
+            five_minutes_ago,
+        })
+    }
+
+    pub fn shadow_exit_history(&self) -> Vec<ShadowExitSample> {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .shadow_exits
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn set_running(&self, running: bool) {
@@ -392,12 +457,20 @@ impl EngineHandle {
 
     pub fn toggle_strategy(&self, id: &str, enabled: bool) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
-        let reg = inner
-            .strategies
-            .get_mut(id)
-            .ok_or_else(|| format!("strategy '{id}' not found"))?;
-        reg.enabled = enabled;
-        let summary = EngineInner::strategy_summary(reg);
+        let summary = match inner.nfl_fair.as_mut().filter(|_| id == STRATEGY_ID) {
+            Some(nfl) => {
+                nfl.set_enabled(enabled);
+                nfl.summary()
+            }
+            None => {
+                let reg = inner
+                    .strategies
+                    .get_mut(id)
+                    .ok_or_else(|| format!("strategy '{id}' not found"))?;
+                reg.enabled = enabled;
+                EngineInner::strategy_summary(reg)
+            }
+        };
         let entry = inner.push_log(
             "INFO",
             format!(
@@ -419,6 +492,9 @@ impl EngineHandle {
         params: StrategyParams,
     ) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        if id == STRATEGY_ID && inner.nfl_fair.is_some() {
+            return Err("NFL Fair Value has no editable strategy parameters".to_string());
+        }
         let reg = inner
             .strategies
             .get_mut(id)
@@ -543,7 +619,8 @@ impl EngineHandle {
                         if book.venue == Venue::Kalshi {
                             inner.simulator.update_mark(&book.complement_book());
                         }
-                        if nfl.paper_fills
+                        if nfl.enabled
+                            && nfl.paper_fills
                             && !inner.kill_switch.is_halted()
                             && inner
                                 .shadow_session

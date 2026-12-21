@@ -30,6 +30,7 @@ export interface Strategy {
   id: string;
   name: string;
   enabled: boolean;
+  shadow_only?: boolean;
   params?: Record<string, number>;
   param_schema?: ParamSpec[];
 }
