@@ -12,6 +12,7 @@ import {
 import { useEngineStore } from '../../state/engineStore';
 import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
+import { matchesLeague, usePresentationFilters } from '../../state/presentationFilters';
 
 type SideFilter = 'all' | 'buy' | 'sell';
 type TimeRange = 'all' | '5m' | '1h' | '1d';
@@ -37,13 +38,22 @@ function rangeToMs(range: TimeRange): number | null {
 export function TradesPanel() {
   const trades = useEngineStore((s) => s.trades);
   const selectedStrategyId = useEngineStore((s) => s.selectedStrategyId);
+  const strategyIds = usePresentationFilters((s) => s.strategyIds);
+  const leagues = usePresentationFilters((s) => s.leagues);
+  const marketSports = usePresentationFilters((s) => s.marketSports);
   const prefs = loadPrefs();
 
   const [instrumentFilter, setInstrumentFilter] = useState('');
   const [sideFilter, setSideFilter] = useState<SideFilter>('all');
   const [range, setRange] = useState<TimeRange>(() => readRange(prefs.tradesRange));
 
-  const latestTradeTimestamp = trades.reduce(
+  const scopedTrades = useMemo(() => trades.filter((trade) =>
+    (!selectedStrategyId || trade.strategy_id === selectedStrategyId)
+    && (strategyIds.length === 0 || strategyIds.includes(trade.strategy_id))
+    && matchesLeague(leagues, trade.strategy_id, [trade.instrument, trade.kalshi_ticker], marketSports)),
+  [trades, selectedStrategyId, strategyIds, leagues, marketSports]);
+
+  const latestTradeTimestamp = scopedTrades.reduce(
     (latest, trade) => Math.max(latest, trade.ts ?? Number.NEGATIVE_INFINITY),
     Number.NEGATIVE_INFINITY
   );
@@ -52,11 +62,8 @@ export function TradesPanel() {
     const windowMs = rangeToMs(range);
     const cutoff = windowMs === null ? null : latestTradeTimestamp - windowMs;
 
-    return trades.filter((t) => {
+    return scopedTrades.filter((t) => {
       const inst = t.instrument || t.kalshi_ticker || '';
-      if (selectedStrategyId && t.strategy_id !== selectedStrategyId) {
-        return false;
-      }
       if (
         instrumentFilter &&
         !inst.toLowerCase().includes(instrumentFilter.toLowerCase())
@@ -71,11 +78,11 @@ export function TradesPanel() {
       }
       return true;
     });
-  }, [trades, latestTradeTimestamp, selectedStrategyId, instrumentFilter, sideFilter, range]);
+  }, [scopedTrades, latestTradeTimestamp, instrumentFilter, sideFilter, range]);
 
   const title = selectedStrategyId
     ? `Trades – ${selectedStrategyId}`
-    : 'Recent Trades';
+    : strategyIds.length > 0 || leagues.length > 0 ? 'Filtered Trades' : 'Recent Trades';
 
   function handleRangeChange(value: string) {
     const r = value as TimeRange;

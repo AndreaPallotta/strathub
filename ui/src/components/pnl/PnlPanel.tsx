@@ -5,6 +5,7 @@ import ReactApexChart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
+import { matchesPnlLeague, usePresentationFilters } from '../../state/presentationFilters';
 
 type TimeRange = 'all' | '5m' | '1h' | '1d';
 const TIME_RANGES: TimeRange[] = ['all', '5m', '1h', '1d'];
@@ -32,6 +33,11 @@ export function PnlPanel() {
   const selectedStrategyId = useEngineStore((s) => s.selectedStrategyId);
   const setSelectedStrategy = useEngineStore((s) => s.setSelectedStrategy);
   const strategies = useEngineStore((s) => s.strategies);
+  const positions = useEngineStore((s) => s.positions);
+  const trades = useEngineStore((s) => s.trades);
+  const filterStrategyIds = usePresentationFilters((s) => s.strategyIds);
+  const leagues = usePresentationFilters((s) => s.leagues);
+  const marketSports = usePresentationFilters((s) => s.marketSports);
 
   const [range, setRange] = useState<TimeRange>(() => readRange(loadPrefs().pnlRange));
 
@@ -76,12 +82,36 @@ export function PnlPanel() {
     },
   };
 
-  const series = [
-    {
-      name: selectedStrat ? `${selectedStrat.name} PnL` : 'Global PnL',
+  const hasPresentationFilters = filterStrategyIds.length > 0 || leagues.length > 0;
+  const filteredStrategyIds = strategies
+    .filter((strategy) => filterStrategyIds.length === 0 || filterStrategyIds.includes(strategy.id))
+    .filter((strategy) => {
+      if (selectedStrategyId && filterStrategyIds.length === 0 && strategy.id !== selectedStrategyId) return false;
+      if (leagues.length === 0) return true;
+      const instruments = [
+        ...positions.filter((position) => position.strategy_id === strategy.id).map((position) => position.instrument),
+        ...trades.filter((trade) => trade.strategy_id === strategy.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
+      ];
+      // A strategy-wide PnL series cannot be split safely across multiple leagues.
+      return matchesPnlLeague(leagues, strategy.id, instruments, marketSports);
+    })
+    .map((strategy) => strategy.id);
+  const scopedSeries = hasPresentationFilters
+    ? filteredStrategyIds.flatMap((id) => {
+      const data = strategyPnl[id] ?? [];
+      if (data.length === 0) return [];
+      const windowMs = rangeToMs(range);
+      const latestTimestamp = data.at(-1)?.t;
+      const points = windowMs && latestTimestamp !== undefined
+        ? data.filter((point) => point.t >= latestTimestamp - windowMs && point.t <= latestTimestamp)
+        : data;
+      return [{ name: strategies.find((strategy) => strategy.id === id)?.name ?? id, data: points.map((point) => [point.t, point.pnl] as [number, number]) }];
+    })
+    : [{
+      name: selectedStrat && hasStrategySeries ? `${selectedStrat.name} PnL` : 'Global PnL',
       data: filtered.map((p) => [p.t, p.pnl] as [number, number]),
-    },
-  ];
+    }];
+  const chartHasPoints = scopedSeries.some((item) => item.data.length > 0);
 
   function handleRangeChange(value: string) {
     const r = value as TimeRange;
@@ -100,7 +130,9 @@ export function PnlPanel() {
         <Group justify="space-between">
           <Group gap="xs">
             <Text fw={600}>
-              {selectedStrat && hasStrategySeries
+              {hasPresentationFilters
+                ? 'Filtered Strategy PnL'
+                : selectedStrat && hasStrategySeries
                 ? `${selectedStrat.name} PnL`
                 : 'Global Portfolio PnL'}
             </Text>
@@ -119,6 +151,8 @@ export function PnlPanel() {
               >
                 Strategy: {selectedStrat.id}
               </Badge>
+            ) : hasPresentationFilters ? (
+              <Badge size="sm" color="blue" variant="light">Presentation filters</Badge>
             ) : (
               <Badge size="sm" color="teal" variant="light">
                 All Active Strategies
@@ -155,20 +189,28 @@ export function PnlPanel() {
           Time windows use timestamps from the engine data, so replay ranges follow the dataset clock.
         </Text>
 
-        {selectedStrat && !hasStrategySeries && (
+        {selectedStrat && !hasStrategySeries && !hasPresentationFilters && (
           <Text size="xs" c="dimmed">
             The engine does not provide per-strategy PnL yet. This chart shows the global portfolio total.
           </Text>
         )}
 
-        {filtered.length === 0 ? (
+        {hasPresentationFilters && (
           <Text size="xs" c="dimmed">
-            {activeSeriesData.length > 0 && range !== 'all'
+            Filtered PnL uses per-strategy series. Mixed-league strategies are omitted because the engine does not split their PnL by league.
+          </Text>
+        )}
+
+        {!chartHasPoints ? (
+          <Text size="xs" c="dimmed">
+            {!hasPresentationFilters && activeSeriesData.length > 0 && range !== 'all'
               ? `No PnL samples in the last ${range} of event time. Choose a wider range or All.`
-              : 'Waiting for PnL updates. Start a replay dataset or connect a feed to produce market events.'}
+              : hasPresentationFilters
+                ? 'No per-strategy PnL series match the current filters.'
+                : 'Waiting for PnL updates. Start a replay dataset or connect a feed to produce market events.'}
           </Text>
         ) : (
-          <ReactApexChart options={options} series={series} type="line" height={280} />
+          <ReactApexChart options={options} series={scopedSeries} type="line" height={280} />
         )}
       </Stack>
     </Card>

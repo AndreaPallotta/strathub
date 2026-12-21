@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Alert, Card, Table, Text } from '@mantine/core';
 import { API_BASE_URL } from '../../config';
+import { matchesLeague, usePresentationFilters } from '../../state/presentationFilters';
 
 interface Candidate {
+  sport?: string;
+  strategy_id?: string;
   game: string;
   venue: string;
   market_id: string;
@@ -17,6 +20,7 @@ interface Candidate {
 }
 
 interface Rankings {
+  strategy_id?: string;
   enabled?: boolean;
   paper_fills: boolean;
   candidates: Candidate[];
@@ -33,6 +37,9 @@ function age(value: number | null) {
 export function NflCandidatesPanel() {
   const [rankings, setRankings] = useState<Rankings | null>(null);
   const [failed, setFailed] = useState(false);
+  const strategyIds = usePresentationFilters((state) => state.strategyIds);
+  const leagues = usePresentationFilters((state) => state.leagues);
+  const addMarketSports = usePresentationFilters((state) => state.addMarketSports);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -44,6 +51,10 @@ export function NflCandidatesPanel() {
         const next: Rankings | null = await response.json();
         if (!controller.signal.aborted) {
           setRankings(next);
+          addMarketSports(next?.candidates.map((candidate) => ({
+            marketId: candidate.market_id,
+            sport: candidate.sport ?? 'nfl',
+          })) ?? []);
           setFailed(false);
         }
       } catch {
@@ -57,9 +68,14 @@ export function NflCandidatesPanel() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [addMarketSports]);
 
   if (!rankings) return null;
+
+  const strategyId = rankings.strategy_id ?? 'nfl_fair_value';
+  if (strategyIds.length > 0 && !strategyIds.includes(strategyId)) return null;
+  const candidates = rankings.candidates.filter((candidate) =>
+    matchesLeague(leagues, strategyId, [candidate.market_id], { [candidate.market_id.toLowerCase()]: (candidate.sport ?? 'nfl').toLowerCase() }));
 
   return (
     <Card withBorder radius="md" p="md">
@@ -79,7 +95,7 @@ export function NflCandidatesPanel() {
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {rankings.candidates.map((row) => (
+            {candidates.map((row) => (
               <Table.Tr key={`${row.venue}:${row.market_id}:${row.outcome}`}>
                 <Table.Td>{row.game}</Table.Td>
                 <Table.Td>{row.venue} · {row.proposition}<Text size="xs" c="dimmed">{row.market_id}</Text></Table.Td>
@@ -93,6 +109,7 @@ export function NflCandidatesPanel() {
           </Table.Tbody>
         </Table>
       </Table.ScrollContainer>
+      {candidates.length === 0 && <Text size="xs" c="dimmed" mt="xs">No candidates match the current filters.</Text>}
     </Card>
   );
 }

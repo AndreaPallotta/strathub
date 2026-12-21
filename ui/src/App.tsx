@@ -18,10 +18,12 @@ import { WebhookSettingsPanel } from './components/settings/WebhookSettingsPanel
 import { ShadowSessionPanel } from './components/status/ShadowSessionPanel';
 import { NflGamesPanel } from "./components/status/NflGamesPanel";
 import { NflCandidatesPanel } from "./components/status/NflCandidatesPanel";
+import { PresentationFilters } from './components/filters/PresentationFilters';
 
 import { useEngineStream } from './hooks/useEngineStream';
 import { useEngineStore } from './state/engineStore';
 import { loadPrefs, savePrefs } from './lib/prefs';
+import { matchesLeague, matchesPnlLeague, usePresentationFilters } from './state/presentationFilters';
 
 function App() {
   useEngineStream();
@@ -34,6 +36,11 @@ function App() {
   const positions = useEngineStore((s) => s.positions);
   const pnlSeries = useEngineStore((s) => s.pnlSeries);
   const metrics = useEngineStore((s) => s.metrics);
+  const trades = useEngineStore((s) => s.trades);
+  const strategyPnl = useEngineStore((s) => s.strategyPnl);
+  const selectedFilterStrategies = usePresentationFilters((s) => s.strategyIds);
+  const selectedLeagues = usePresentationFilters((s) => s.leagues);
+  const marketSports = usePresentationFilters((s) => s.marketSports);
 
   useEffect(() => {
     const prefs = loadPrefs();
@@ -54,15 +61,55 @@ function App() {
     }
   }, [strategies, selectedStrategyId, setSelectedStrategy]);
 
-  const latestPnl = pnlSeries.length > 0 ? pnlSeries[pnlSeries.length - 1].pnl : null;
-  const activeStratsCount = strategies.filter((s) => s.enabled).length;
-  const totalOpenPositions = positions
+  const strategyInView = (strategyId: string) => {
+    if (selectedFilterStrategies.length > 0 && !selectedFilterStrategies.includes(strategyId)) return false;
+    const strategyPositions = positions.filter((position) => position.strategy_id === strategyId);
+    const strategyTrades = trades.filter((trade) => trade.strategy_id === strategyId);
+    return matchesLeague(
+      selectedLeagues,
+      strategyId,
+      [...strategyPositions.map((position) => position.instrument), ...strategyTrades.map((trade) => trade.instrument ?? trade.kalshi_ticker)],
+      marketSports,
+    );
+  };
+  const visibleStrategies = strategies.filter((strategy) => strategyInView(strategy.id));
+  const visiblePositions = positions.filter((position) =>
+    (selectedFilterStrategies.length === 0 || selectedFilterStrategies.includes(position.strategy_id ?? ''))
+    && matchesLeague(selectedLeagues, position.strategy_id, [position.instrument], marketSports));
+  const latestPnl = selectedFilterStrategies.length === 0 && selectedLeagues.length === 0
+    ? pnlSeries.at(-1)?.pnl ?? null
+    : (() => {
+      const latestValues = visibleStrategies
+        .filter((strategy) => matchesPnlLeague(
+          selectedLeagues,
+          strategy.id,
+          [
+            ...positions.filter((position) => position.strategy_id === strategy.id).map((position) => position.instrument),
+            ...trades.filter((trade) => trade.strategy_id === strategy.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
+          ],
+          marketSports,
+        ))
+        .map((strategy) => strategyPnl[strategy.id]?.at(-1)?.pnl)
+        .filter((value): value is number => value !== undefined);
+      return latestValues.length > 0 ? latestValues.reduce((sum, value) => sum + value, 0) : null;
+    })();
+  const activeStratsCount = visibleStrategies.filter((strategy) => strategy.enabled && matchesPnlLeague(
+    selectedLeagues,
+    strategy.id,
+    [
+      ...positions.filter((position) => position.strategy_id === strategy.id).map((position) => position.instrument),
+      ...trades.filter((trade) => trade.strategy_id === strategy.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
+    ],
+    marketSports,
+  )).length;
+  const totalOpenPositions = visiblePositions
     .filter((position) => Math.abs(position.size) > 1e-9)
     .reduce((sum, position) => sum + Math.abs(position.size), 0);
 
   return (
     <AppShellLayout activeTab={activeTab} onTabChange={setActiveTab}>
       <Container fluid p={0}>
+        <PresentationFilters />
         {activeTab === 'dashboard' && (
           <Stack gap="md">
             {/* Top Row: Hero Metric Cards */}

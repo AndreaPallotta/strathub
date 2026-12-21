@@ -1,0 +1,118 @@
+import { create } from 'zustand';
+
+const STORAGE_KEY = 'strathub_presentation_filters';
+
+type PersistedFilters = {
+  strategyIds: string[];
+  leagues: string[];
+};
+
+function loadFilters(): PersistedFilters {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { strategyIds: [], leagues: [] };
+    const parsed = JSON.parse(raw) as Partial<PersistedFilters>;
+    return {
+      strategyIds: Array.isArray(parsed.strategyIds) ? parsed.strategyIds.filter((id): id is string => typeof id === 'string') : [],
+      leagues: Array.isArray(parsed.leagues) ? parsed.leagues.filter((league): league is string => typeof league === 'string') : [],
+    };
+  } catch {
+    return { strategyIds: [], leagues: [] };
+  }
+}
+
+function persist(strategyIds: string[], leagues: string[]) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ strategyIds, leagues }));
+  } catch {
+    // Filtering remains available for this session when storage is disabled.
+  }
+}
+
+interface PresentationFilterState extends PersistedFilters {
+  marketSports: Record<string, string>;
+  setStrategyIds: (ids: string[]) => void;
+  setLeagues: (leagues: string[]) => void;
+  addMarketSports: (entries: Array<{ marketId: string; sport: string }>) => void;
+  clear: () => void;
+}
+
+const initial = loadFilters();
+
+export const usePresentationFilters = create<PresentationFilterState>((set) => ({
+  ...initial,
+  marketSports: {},
+  setStrategyIds(strategyIds) {
+    set((state) => {
+      persist(strategyIds, state.leagues);
+      return { strategyIds };
+    });
+  },
+  setLeagues(leagues) {
+    set((state) => {
+      persist(state.strategyIds, leagues);
+      return { leagues };
+    });
+  },
+  addMarketSports(entries) {
+    set((state) => {
+      const marketSports = { ...state.marketSports };
+      for (const { marketId, sport } of entries) {
+        if (marketId && sport) marketSports[marketId.toLowerCase()] = sport.toLowerCase();
+      }
+      return { marketSports };
+    });
+  },
+  clear() {
+    set({ strategyIds: [], leagues: [] });
+    persist([], []);
+  },
+}));
+
+export function strategyLeague(strategyId: string): string | null {
+  return strategyId === 'nfl_fair_value' ? 'nfl' : null;
+}
+
+export function instrumentLeague(instrument: string | undefined, marketSports: Record<string, string>): string | null {
+  if (!instrument) return null;
+  const identifiers = instrument.toLowerCase().split(':');
+  for (const [marketId, sport] of Object.entries(marketSports)) {
+    if (identifiers.includes(marketId)) return sport;
+  }
+  return null;
+}
+
+export function matchesLeague(
+  leagues: string[],
+  strategyId: string | undefined,
+  instruments: Array<string | undefined>,
+  marketSports: Record<string, string>,
+): boolean {
+  if (leagues.length === 0) return true;
+  const direct = instruments
+    .map((instrument) => instrumentLeague(instrument, marketSports))
+    .filter((sport): sport is string => sport !== null);
+  const strategySport = strategyId ? strategyLeague(strategyId) : null;
+  const sports = direct.length > 0 ? direct : strategySport ? [strategySport] : ['unclassified'];
+  return sports.some((sport) => leagues.includes(sport));
+}
+
+export function matchesPnlLeague(
+  leagues: string[],
+  strategyId: string,
+  instruments: Array<string | undefined>,
+  marketSports: Record<string, string>,
+): boolean {
+  if (leagues.length === 0) return true;
+  const known = new Set<string>();
+  let unclassified = false;
+  for (const instrument of instruments) {
+    if (!instrument) continue;
+    const sport = instrumentLeague(instrument, marketSports);
+    if (sport) known.add(sport);
+    else unclassified = true;
+  }
+  if (known.size > 1 || (known.size === 1 && unclassified)) return false;
+  const sport = known.values().next().value ?? strategyLeague(strategyId);
+  return sport ? leagues.includes(sport) : false;
+}
