@@ -752,8 +752,8 @@ impl EngineHandle {
                             ledger: inner.simulator.ledger(),
                             now_ms: book.timestamp_ms,
                             kill_switch_triggered: inner.kill_switch.is_halted(),
-                            fee_kalshi: FeeSchedule::kalshi_default(),
-                            fee_polymarket: FeeSchedule::polymarket_default(),
+                            fee_kalshi: inner.simulator.fee_schedule(Venue::Kalshi),
+                            fee_polymarket: inner.simulator.fee_schedule(Venue::Polymarket),
                         };
                         if let Some(reg) = inner.strategies.get_mut(&id) {
                             intents.extend(

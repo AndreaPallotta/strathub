@@ -109,6 +109,16 @@ and a ranked list of paper candidates. The same list is available as JSON at
 All other shadow options remain available, and explicitly supplied values override
 their defaults (for example, `--max-games 12`).
 
+Select both existing sports strategies explicitly to evaluate mean reversion
+across the chosen leagues and NFL Fair Value on NFL games. The strategies share
+the paper account and retain separate positions. Headless mode serves the
+loopback API without requiring a browser or a frontend build and exits when the
+session finalizes.
+
+```sh
+cargo run -p strathub-cli -- shadow --sports nfl,nba --strategies mean-reversion,nfl-fair-value --headless
+```
+
 Each shadow run writes a `.bundle` directory beside its market capture. Use the
 path printed at shutdown to inspect the manifest and final accounting or replay
 the recorded feed and scoreboard inputs offline.

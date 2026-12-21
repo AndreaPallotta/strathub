@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use strathub_core::{
     ExecutionSimulator, LiquidityRole, OrderBook, OrderIntent, OrderSide, Outcome, Venue,
 };
-use strathub_feeds::game_state::GameStatus;
+use strathub_feeds::game_state::{GameStatus, Sport};
 
 pub(crate) const STRATEGY_ID: &str = "nfl_fair_value";
 const CONTRACTS: f64 = 5.0;
@@ -64,7 +64,11 @@ impl NflFair {
 
     pub fn rank(input: &Inputs<'_>) -> Vec<Candidate> {
         let mut rows = Vec::new();
-        for game in input.games {
+        for game in input
+            .games
+            .iter()
+            .filter(|game| game.pair.sport == Sport::Nfl)
+        {
             for (venue, market) in [
                 (Venue::Kalshi, &game.pair.kalshi_market_id),
                 (Venue::Polymarket, &game.pair.polymarket_market_id),

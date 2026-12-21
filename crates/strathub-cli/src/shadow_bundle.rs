@@ -30,11 +30,17 @@ pub(crate) enum Markets {
         pairs: Vec<SportsMarketPair>,
         fair_value: bool,
         paper_fills: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mean_reversion: Option<bool>,
     },
 }
 
 impl Markets {
     pub(crate) fn engine(&self, config: EngineConfig) -> BundleResult<EngineHandle> {
+        let mean_reversion_override = match self {
+            Self::Sports { mean_reversion, .. } => *mean_reversion,
+            _ => None,
+        };
         match self {
             Self::Manual {
                 kalshi, polymarket, ..
@@ -50,11 +56,13 @@ impl Markets {
                 pairs,
                 fair_value,
                 paper_fills,
+                ..
             } => {
                 let engine = EngineHandle::new(config)?;
                 if *fair_value {
                     engine.enable_nfl_fair_value(*paper_fills);
-                } else {
+                }
+                if mean_reversion_override.unwrap_or(!fair_value) {
                     let strategy =
                         MeanReversionMmStrategy::new("mean_reversion_mm", Default::default())?;
                     engine.register_strategy(Box::new(strategy), true);
@@ -448,6 +456,23 @@ pub(crate) fn apply_market(
 mod tests {
     use super::*;
     use strathub_core::{OrderBook, Outcome, Price, PriceLevel, Venue};
+
+    #[test]
+    fn explicit_sports_strategy_selection_reconstructs_both_strategies() -> BundleResult<()> {
+        let markets: Markets = serde_json::from_value(serde_json::json!({
+            "type": "sports",
+            "pairs": [],
+            "fair_value": true,
+            "paper_fills": true,
+            "mean_reversion": true
+        }))?;
+        let summary = markets.engine(EngineConfig::default())?.strategies();
+        assert_eq!(summary.len(), 2);
+        assert!(summary.iter().all(|strategy| strategy.enabled));
+        assert_eq!(summary[0].id, "mean_reversion_mm");
+        assert_eq!(summary[1].id, "nfl_fair_value");
+        Ok(())
+    }
 
     #[test]
     fn replays_fills_and_rejects_a_truncated_timeline() -> BundleResult<()> {
