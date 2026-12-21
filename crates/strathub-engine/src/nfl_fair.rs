@@ -30,7 +30,7 @@ pub(crate) struct Candidate {
 pub(crate) struct NflFair {
     pub paper_fills: bool,
     pub enabled: bool,
-    pending: BTreeMap<Instrument, (tokio::time::Instant, f64)>,
+    pending: BTreeMap<Instrument, (i64, f64)>,
 }
 
 impl NflFair {
@@ -85,10 +85,9 @@ impl NflFair {
     }
 
     pub fn order(&mut self, input: &Inputs<'_>, tick: &OrderBook) -> Vec<OrderIntent> {
-        let now = tokio::time::Instant::now();
-        self.pending.retain(|_, (due, _)| {
-            now.saturating_duration_since(*due).as_millis() <= u128::from(input.max_age_ms)
-        });
+        let now = input.now_ms;
+        self.pending
+            .retain(|_, (due, _)| now.saturating_sub(*due).max(0) as u64 <= input.max_age_ms);
         let mut orders = Vec::new();
         for row in Self::rank(input).into_iter().filter(|row| {
             row.venue == tick.venue
@@ -121,8 +120,9 @@ impl NflFair {
                     }
                     break;
                 }
-            } else if let Some(due) =
-                now.checked_add(std::time::Duration::from_millis(input.delay_ms))
+            } else if let Some(due) = i64::try_from(input.delay_ms)
+                .ok()
+                .and_then(|delay| now.checked_add(delay))
             {
                 self.pending.insert(key, (due, ask));
             }
@@ -247,4 +247,65 @@ fn fair_value(game: &TrackedGame, outcome: Outcome, now_ms: i64) -> Option<f64> 
     } else {
         1.0 - home_fair
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use strathub_core::{Price, PriceLevel};
+
+    #[test]
+    fn delayed_order_uses_recorded_receipt_clock_without_waiting() {
+        let pair = serde_json::from_value(json!({
+            "event_key": "test",
+            "away_team": "BUF",
+            "home_team": "NYJ",
+            "kickoff_ms": 60_000,
+            "kalshi_market_id": "kalshi",
+            "kalshi_yes_team": "NYJ",
+            "polymarket_market_id": "poly",
+            "polymarket_yes_token_id": "yes",
+            "polymarket_no_token_id": "no"
+        }))
+        .unwrap();
+        let state = serde_json::from_value(json!({
+            "provider_id": "fixture",
+            "scheduled_start_ms": 60_000,
+            "observed_at_ms": 1_000,
+            "away_team": "BUF",
+            "home_team": "NYJ",
+            "status": "scheduled"
+        }))
+        .unwrap();
+        let mut game = TrackedGame::new(pair);
+        game.update(&[state]);
+        let book = OrderBook::new(
+            Venue::Kalshi,
+            "kalshi",
+            Outcome::Yes,
+            1_000,
+            vec![PriceLevel::new(Price::new(0.24).unwrap(), 20.0).unwrap()],
+            vec![PriceLevel::new(Price::new(0.25).unwrap(), 20.0).unwrap()],
+        )
+        .unwrap();
+        let books =
+            BTreeMap::from([((Venue::Kalshi, "kalshi".into(), Outcome::Yes), book.clone())]);
+        let simulator = ExecutionSimulator::new(100.0, 50.0).unwrap();
+        let mut input = Inputs {
+            games: &[game],
+            books: &books,
+            simulator: &simulator,
+            now_ms: 1_000,
+            delay_ms: 250,
+            max_age_ms: 1_000,
+            slippage_bps: 0.0,
+        };
+        let mut strategy = NflFair::new(true);
+        assert!(strategy.order(&input, &book).is_empty());
+        input.now_ms += 249;
+        assert!(strategy.order(&input, &book).is_empty());
+        input.now_ms += 1;
+        assert_eq!(strategy.order(&input, &book).len(), 1);
+    }
 }
