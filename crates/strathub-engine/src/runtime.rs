@@ -4,8 +4,8 @@ use crate::risk;
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
-    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, ShadowSessionStatus,
-    StrategySummary, TradingMode,
+    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, RoutingHold,
+    ShadowSessionStatus, StrategySummary, TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 use std::collections::{BTreeMap, VecDeque};
@@ -38,6 +38,8 @@ struct EngineInner {
     simulator: ExecutionSimulator,
     kill_switch: DrawdownKillSwitch,
     strategies: BTreeMap<String, RegisteredStrategy>,
+    routing_holds: BTreeMap<String, RoutingHold>,
+    accounting_hold: Option<RoutingHold>,
     latest_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     execution_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     shared_execution_depth: bool,
@@ -120,15 +122,28 @@ impl EngineInner {
             name: reg.strategy.name().to_string(),
             enabled: reg.enabled,
             shadow_only: false,
+            routing_hold: None,
             params: reg.strategy.params().clone(),
             param_schema: reg.strategy.param_schema(),
         }
     }
+    fn routing_hold(&self, id: &str) -> Option<&RoutingHold> {
+        self.accounting_hold
+            .as_ref()
+            .or_else(|| self.routing_holds.get(id))
+    }
+
+    fn with_routing_hold(&self, mut summary: StrategySummary) -> StrategySummary {
+        summary.routing_hold = self.routing_hold(&summary.id).cloned();
+        summary
+    }
+
     fn strategy_summaries(&self) -> Vec<StrategySummary> {
         self.strategies
             .values()
             .map(Self::strategy_summary)
             .chain(self.nfl_fair.as_ref().map(NflFair::summary))
+            .map(|summary| self.with_routing_hold(summary))
             .collect()
     }
 }
@@ -163,6 +178,8 @@ impl EngineHandle {
                 simulator,
                 kill_switch,
                 strategies: BTreeMap::new(),
+                routing_holds: BTreeMap::new(),
+                accounting_hold: None,
                 latest_books: BTreeMap::new(),
                 execution_books: BTreeMap::new(),
                 shared_execution_depth: true,
@@ -568,6 +585,44 @@ impl EngineHandle {
         let _ = self.events_tx.send(EngineEvent::Log { entry });
     }
 
+    /// Changes paper routing independently of the strategy evaluation toggle.
+    pub fn set_strategy_observe_only(
+        &self,
+        id: &str,
+        observe_only: bool,
+    ) -> Result<StrategySummary, String> {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let summary = if id == STRATEGY_ID {
+            inner.nfl_fair.as_ref().map(NflFair::summary)
+        } else {
+            inner.strategies.get(id).map(EngineInner::strategy_summary)
+        }
+        .ok_or_else(|| format!("strategy '{id}' not found"))?;
+        if observe_only {
+            inner
+                .routing_holds
+                .entry(id.to_owned())
+                .or_insert_with(|| RoutingHold {
+                    since_ms: chrono::Utc::now().timestamp_millis(),
+                    reason: "Paused by operator".into(),
+                    requires_review: true,
+                });
+        } else {
+            inner.routing_holds.remove(id);
+        }
+        if id == STRATEGY_ID {
+            if let Some(strategy) = inner.nfl_fair.as_mut() {
+                strategy.clear_pending();
+            }
+        }
+        inner.control_revision += 1;
+        let summary = inner.with_routing_hold(summary);
+        let _ = self.events_tx.send(EngineEvent::StrategyStatus {
+            strategy: summary.clone(),
+        });
+        Ok(summary)
+    }
+
     pub fn toggle_strategy(&self, id: &str, enabled: bool) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         let summary = match inner.nfl_fair.as_mut().filter(|_| id == STRATEGY_ID) {
@@ -584,6 +639,7 @@ impl EngineHandle {
                 EngineInner::strategy_summary(reg)
             }
         };
+        let summary = inner.with_routing_hold(summary);
         inner.control_revision += 1;
         let entry = inner.push_log(
             "INFO",
@@ -617,6 +673,7 @@ impl EngineHandle {
             .update_params(params)
             .map_err(|e| e.to_string())?;
         let summary = EngineInner::strategy_summary(reg);
+        let summary = inner.with_routing_hold(summary);
         inner.control_revision += 1;
         let entry = inner.push_log("INFO", format!("updated isolated params for '{id}'"));
         drop(inner);
@@ -756,11 +813,39 @@ impl EngineHandle {
                             fee_polymarket: FeeSchedule::polymarket_default(),
                         };
                         if let Some(reg) = inner.strategies.get_mut(&id) {
-                            intents.extend(
-                                inner
-                                    .kill_switch
-                                    .filter_intents(reg.strategy.on_tick(&ctx, &book)),
-                            );
+                            let evaluation =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    reg.strategy.on_tick(&ctx, &book)
+                                }));
+                            match evaluation {
+                                Ok(orders) => {
+                                    intents.extend(
+                                        inner.kill_switch.filter_intents(
+                                            orders
+                                                .into_iter()
+                                                .filter(|order| order.strategy_id == id)
+                                                .collect(),
+                                        ),
+                                    );
+                                }
+                                Err(_) => {
+                                    inner.routing_holds.insert(
+                                        id.clone(),
+                                        RoutingHold {
+                                            since_ms: received_at_ms,
+                                            reason: "Strategy evaluation failed".into(),
+                                            requires_review: true,
+                                        },
+                                    );
+                                    if let Some(reg) = inner.strategies.get(&id) {
+                                        let strategy = inner
+                                            .with_routing_hold(EngineInner::strategy_summary(reg));
+                                        let _ = self
+                                            .events_tx
+                                            .send(EngineEvent::StrategyStatus { strategy });
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some(nfl) = inner.nfl_fair.as_mut() {
@@ -823,6 +908,13 @@ impl EngineHandle {
                                 .ledger()
                                 .strategy_exposure_usd(&intent.strategy_id),
                         };
+                        if let Some(hold) = inner.routing_hold(&intent.strategy_id) {
+                            report.status = "observe_only".into();
+                            report.rejection_reason = Some(hold.reason.clone());
+                            inner.push_execution_report(&report);
+                            execution_reports.push(report);
+                            continue;
+                        }
                         if let Some(exec_book) = target {
                             let is_shadow = inner
                                 .shadow_session
@@ -979,7 +1071,18 @@ impl EngineHandle {
                     book.timestamp_ms
                 }
                 FeedEvent::Settlement(ev) => {
-                    for rec in inner.simulator.settle_market(&ev)? {
+                    let records = match inner.simulator.settle_market(&ev) {
+                        Ok(records) => records,
+                        Err(error) => {
+                            inner.accounting_hold = Some(RoutingHold {
+                                since_ms: received_at_ms,
+                                reason: "Shared paper settlement failed".into(),
+                                requires_review: true,
+                            });
+                            return Err(error);
+                        }
+                    };
+                    for rec in records {
                         if let Some(reg) = inner.strategies.get_mut(&rec.strategy_id) {
                             reg.strategy.on_settle(&rec);
                         }

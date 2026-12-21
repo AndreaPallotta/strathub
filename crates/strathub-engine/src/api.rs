@@ -90,6 +90,22 @@ async fn toggle_strategy(
 }
 
 #[derive(Deserialize)]
+struct ObserveOnlyRequest {
+    observe_only: bool,
+}
+
+async fn set_strategy_observe_only(
+    State(engine): State<EngineHandle>,
+    Path(id): Path<String>,
+    Json(req): Json<ObserveOnlyRequest>,
+) -> impl IntoResponse {
+    match engine.set_strategy_observe_only(&id, req.observe_only) {
+        Ok(summary) => (StatusCode::OK, Json(json!(summary))),
+        Err(msg) => err_response(StatusCode::NOT_FOUND, msg),
+    }
+}
+
+#[derive(Deserialize)]
 struct UpdateParamsRequest {
     params: BTreeMap<String, f64>,
 }
@@ -269,6 +285,10 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/api/datasets", get(get_datasets))
         .route("/api/strategies", get(get_strategies))
         .route("/api/strategies/{id}/toggle", post(toggle_strategy))
+        .route(
+            "/api/strategies/{id}/observe-only",
+            post(set_strategy_observe_only),
+        )
         .route("/api/strategies/{id}/params", put(update_strategy_params))
         .route("/api/engine/running", post(set_running))
         .route("/api/kill-switch", post(set_kill_switch))

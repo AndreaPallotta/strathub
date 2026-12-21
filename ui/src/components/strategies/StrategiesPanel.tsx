@@ -5,6 +5,7 @@ import {
   Switch,
   Group,
   Badge,
+  Button,
   TextInput,
   SegmentedControl,
   Stack,
@@ -14,7 +15,7 @@ import { IconX } from '@tabler/icons-react';
 import { useState, useMemo } from 'react';
 import { notifications } from '@mantine/notifications';
 import { useEngineStore } from '../../state/engineStore';
-import { toggleStrategy } from '../../api/engine';
+import { setStrategyObserveOnly, toggleStrategy } from '../../api/engine';
 import { savePrefs } from '../../lib/prefs';
 import { instrumentLeague, matchesLeague, strategyLeague, usePresentationFilters } from '../../state/presentationFilters';
 
@@ -36,10 +37,10 @@ export function StrategiesPanel() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [pendingIds, setPendingIds] = useState<string[]>([]);
 
-  async function handleToggle(id: string, enabled: boolean) {
+  async function updateStrategy(id: string, update: () => ReturnType<typeof toggleStrategy>) {
     setPendingIds((ids) => [...ids, id]);
     try {
-      upsertStrategy(await toggleStrategy(id, enabled));
+      upsertStrategy(await update());
     } catch (e) {
       console.error('Failed to toggle strategy', e);
       notifications.show({
@@ -183,9 +184,11 @@ export function StrategiesPanel() {
                         size="xs"
                         checked={row.enabled}
                         disabled={pendingIds.includes(row.id)}
-                        onChange={(e) =>
-                          handleToggle(row.id, e.currentTarget.checked)
-                        }
+                        aria-label={`Evaluate ${row.name}`}
+                        onChange={(e) => {
+                          const enabled = e.currentTarget.checked;
+                          void updateStrategy(row.id, () => toggleStrategy(row.id, enabled));
+                        }}
                         color="green"
                       />
                       <Badge
@@ -193,8 +196,22 @@ export function StrategiesPanel() {
                         color={row.enabled ? 'green' : 'gray'}
                         variant={row.enabled ? 'filled' : 'light'}
                       >
-                        {row.enabled ? 'Enabled' : 'Disabled'}
+                        {row.enabled ? 'Evaluating' : 'Disabled'}
                       </Badge>
+                      <Button
+                        size="compact-xs"
+                        variant="light"
+                        disabled={pendingIds.includes(row.id) || !row.enabled}
+                        onClick={() => void updateStrategy(row.id, () => setStrategyObserveOnly(row.id, !row.routing_hold))}
+                      >
+                        {row.routing_hold ? 'Resume routing' : 'Observe only'}
+                      </Button>
+                      {row.routing_hold && (
+                        <Text size="xs" c="orange">
+                          {row.routing_hold.reason} since {new Date(row.routing_hold.since_ms).toLocaleTimeString()}.
+                          {row.routing_hold.requires_review && ' Review before resuming.'}
+                        </Text>
+                      )}
                     </Group>
                   </Table.Td>
                 </Table.Tr>

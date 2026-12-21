@@ -50,9 +50,14 @@ impl NflFair {
             name: "NFL Fair Value".to_string(),
             enabled: self.enabled,
             shadow_only: true,
+            routing_hold: None,
             params: Default::default(),
             param_schema: Vec::new(),
         }
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
