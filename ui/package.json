@@ -17,10 +17,10 @@
     "@mantine/hooks": "^8.3.9",
     "@mantine/notifications": "^8.3.9",
     "@tabler/icons-react": "^3.35.0",
-    "apexcharts": "^5.3.6",
+    "apexcharts": "5.16.0",
     "luxon": "^3.7.2",
     "react": "^19.2.0",
-    "react-apexcharts": "^1.8.0",
+    "react-apexcharts": "2.1.0",
     "react-dom": "^19.2.0",
     "zustand": "^5.0.8"
   },

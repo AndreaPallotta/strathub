@@ -1,6 +1,6 @@
 import { Card, Text } from '@mantine/core';
 import { useEngineStore } from '../../state/engineStore';
-import ReactApexChart from 'react-apexcharts';
+import ReactApexChart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 
 export function StrategyPnlChart() {

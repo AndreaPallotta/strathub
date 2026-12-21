@@ -7,7 +7,7 @@ import {
   Badge,
   Stack,
 } from '@mantine/core';
-import ReactApexChart from 'react-apexcharts';
+import ReactApexChart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 import { useEngineStore } from '../../state/engineStore';
 
