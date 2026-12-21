@@ -265,6 +265,8 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         cutoff_seconds_before_end: u64,
     },
+    /// Reconstruct offline paper positions from an interrupted run bundle.
+    RecoverRun { path: PathBuf },
     /// Inspect a legacy market-data recording.
     InspectDataset {
         /// Path to recorded dataset file
@@ -1430,6 +1432,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             .and_then(|report| {
                 serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
             }),
+        Some(Command::RecoverRun { path }) => {
+            shadow_bundle::recover_run(&path).map_err(|error| error.to_string())
+        }
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
             venue,

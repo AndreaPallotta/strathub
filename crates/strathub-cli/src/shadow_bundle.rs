@@ -238,17 +238,19 @@ impl BundleWriter {
             },
         )?;
         writeln!(self.writer)?;
+        self.writer.flush()?;
         self.entries = id;
         Ok(())
     }
 
     pub(crate) fn flush(&mut self) -> BundleResult<()> {
         self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
         Ok(())
     }
 
     pub(crate) fn finish(mut self, mut summary: Summary) -> BundleResult<PathBuf> {
-        self.writer.flush()?;
+        self.flush()?;
         summary.timeline_entries = self.entries;
         let temporary = self.path.join("summary.json.tmp");
         write_json(&temporary, &summary)?;
@@ -355,6 +357,71 @@ fn simulate(
     expected: &Summary,
     verify_recorded: bool,
 ) -> BundleResult<(Summary, usize)> {
+    let recovered = replay_timeline(path, manifest, verify_recorded)?;
+    let actual = recovered.final_summary(expected)?;
+    if verify_recorded && &actual != expected {
+        return Err("replay summary differs from recording".into());
+    }
+    Ok((actual, recovered.observations))
+}
+
+struct RecoveredRun {
+    engine: EngineHandle,
+    entries: u64,
+    total_fills: u64,
+    observations: usize,
+}
+
+impl RecoveredRun {
+    fn final_summary(&self, expected: &Summary) -> BundleResult<Summary> {
+        self.engine
+            .finish_shadow_session_at(&expected.status, expected.finished_at_ms);
+        Summary::from_engine(&self.engine, false, self.entries, self.total_fills)
+    }
+}
+
+pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
+    let manifest = read_manifest(path)?;
+    let summary = read_summary(path)?;
+    if summary
+        .as_ref()
+        .is_some_and(|summary| summary.dashboard_controls_changed)
+    {
+        return Err(
+            "dashboard controls changed during the recording; state cannot be reconstructed".into(),
+        );
+    }
+    let recovered = replay_timeline(path, &manifest, true)?;
+    if let Some(expected) = &summary {
+        if &recovered.final_summary(expected)? != expected {
+            return Err("replay summary differs from recording".into());
+        }
+    }
+    let snapshot = recovered.engine.snapshot();
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": 1,
+        "run_id": manifest.run_id,
+        "recovery_mode": "offline",
+        "automatic_routing_resume": false,
+        "final_summary_present": summary.is_some(),
+        "verified_through_entry": recovered.entries,
+        "market_events": snapshot.events_processed,
+        "fills": recovered.total_fills,
+        "cash_usd": snapshot.cash_usd,
+        "total_pnl_usd": snapshot.total_pnl_usd,
+        "realized_pnl_usd": snapshot.realized_pnl_usd,
+        "unrealized_pnl_usd": snapshot.unrealized_pnl_usd,
+        "exposure_usd": snapshot.total_exposure_usd,
+        "fees_usd": snapshot.total_fees_usd,
+        "positions": snapshot.positions,
+    }))?)
+}
+
+fn replay_timeline(
+    path: &Path,
+    manifest: &Manifest,
+    verify_recorded: bool,
+) -> BundleResult<RecoveredRun> {
     let engine = manifest.engine()?;
     let mut entries = 0;
     let mut total_fills = 0;
@@ -419,12 +486,12 @@ fn simulate(
             }
         }
     }
-    engine.finish_shadow_session_at(&expected.status, expected.finished_at_ms);
-    let actual = Summary::from_engine(&engine, false, entries, total_fills)?;
-    if verify_recorded && &actual != expected {
-        return Err("replay summary differs from recording".into());
-    }
-    Ok((actual, observations))
+    Ok(RecoveredRun {
+        engine,
+        entries,
+        total_fills,
+        observations,
+    })
 }
 
 pub(crate) struct MarketResult {
@@ -536,6 +603,16 @@ mod tests {
             )?;
         }
         assert!(fill_count > 0);
+        // The writer remains unfinalized, as it would after a process interruption.
+        let recovered: serde_json::Value = serde_json::from_str(&recover_run(&writer.path)?)?;
+        assert_eq!(recovered["fills"], fill_count);
+        assert_eq!(recovered["market_events"], 2);
+        assert_eq!(recovered["final_summary_present"], false);
+        assert_eq!(recovered["automatic_routing_resume"], false);
+        assert!(recovered["positions"]
+            .as_array()
+            .is_some_and(|positions| !positions.is_empty()));
+
         let exit = engine.sample_shadow_exit_at(now + 100).unwrap();
         writer.append(now + 100, Event::Exit { sample: exit })?;
         engine.finish_shadow_session_at("completed", now + 200);
