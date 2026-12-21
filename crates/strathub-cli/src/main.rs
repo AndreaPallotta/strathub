@@ -23,6 +23,8 @@ use strathub_feeds::{
     POLYMARKET_WS_URL,
 };
 
+mod scorecard;
+
 #[derive(Debug, Parser)]
 #[command(name = "strathub", about = "StratHub v3 prediction-market CLI", version = strathub_core::VERSION)]
 struct Cli {
@@ -252,6 +254,14 @@ enum Command {
         train_ratio: f64,
         #[arg(long, default_value_t = 5)]
         top: usize,
+    },
+    /// Evaluate a strategy and baseline on the same held-out games.
+    StrategyScorecard {
+        /// Versioned JSON evaluation with one row per game.
+        path: PathBuf,
+        /// Optionally verify replay evidence from these shadow run bundles.
+        #[arg(long)]
+        bundle: Vec<PathBuf>,
     },
     /// Start the headless strathub-engine HTTP/WS paper-trading daemon
     Serve {
@@ -1418,6 +1428,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             train_ratio,
             top,
         ),
+        Some(Command::StrategyScorecard { path, bundle }) => {
+            scorecard::run(&path, &bundle).map_err(|e| e.to_string())
+        }
         Some(Command::Serve {
             host,
             port,
