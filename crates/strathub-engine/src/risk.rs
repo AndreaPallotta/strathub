@@ -182,8 +182,10 @@ mod tests {
 
     #[test]
     fn invalid_risk_limits_are_rejected_at_startup() {
-        let mut limits = RiskLimits::default();
-        limits.max_order_notional_usd = f64::NAN;
+        let limits = RiskLimits {
+            max_order_notional_usd: f64::NAN,
+            ..RiskLimits::default()
+        };
         assert!(validate_limits(&limits).is_err());
     }
 }
