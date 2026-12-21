@@ -56,7 +56,8 @@ struct EngineInner {
     risk_day_start_equity_usd: f64,
 }
 
-fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: bool) {
+/// Removes the depth used by a paper fill from its source quote.
+pub fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: bool) {
     let levels = match (fill.side, complementary) {
         (OrderSide::Buy, false) | (OrderSide::Sell, true) => &mut book.asks,
         (OrderSide::Sell, false) | (OrderSide::Buy, true) => &mut book.bids,
@@ -360,6 +361,15 @@ impl EngineHandle {
     pub fn strategies(&self) -> Vec<StrategySummary> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
         inner.strategy_summaries()
+    }
+
+    /// Copies the simulator state for independent offline paper analysis.
+    pub fn fork_paper_simulator(&self) -> ExecutionSimulator {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .simulator
+            .clone()
     }
 
     pub fn total_pnl_usd(&self) -> f64 {

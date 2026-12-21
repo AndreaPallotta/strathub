@@ -123,6 +123,19 @@ A missing summary means the bundle did not finalize. Replay reports a mismatch
 or an unsupported session explicitly, including sessions with dashboard control
 changes during recording.
 
+To compare exit policies on a completed paper capture, run:
+
+```sh
+cargo run -p strathub-cli -- compare-run data/shadow/<capture>.ndjson.gz.bundle --edge-profit-usd 2 --cutoff-seconds-before-end 300
+```
+
+The JSON report compares the original hold path, a sampled executable full-close
+profit threshold, and a time cutoff. All paths start from the captured strategy
+fills. Extra liquidation uses remaining bid depth, the configured quote age and
+slippage, and the run's venue fee schedules. After the exit, the counterfactual
+stops applying new strategy fills and continues to mark or settle residual
+positions. The report includes net exit proceeds and the value of unsold contracts.
+
 Use `--sportsbook-prior` with `--mode nfl-paper` to opt in to an NFL
 pregame prior from DraftKings via [The Odds API](https://the-odds-api.com/liveapi/guides/v4/).
 Set `ODDS_API_KEY` in your local environment before running. The session polls

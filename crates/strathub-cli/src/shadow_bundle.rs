@@ -91,7 +91,7 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    fn engine(&self) -> BundleResult<EngineHandle> {
+    pub(crate) fn engine(&self) -> BundleResult<EngineHandle> {
         let engine = self.markets.engine(EngineConfig {
             initial_cash_usd: self.initial_cash_usd,
             max_exposure_usd: self.max_exposure_usd,
@@ -517,6 +517,29 @@ mod tests {
         let path = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
         let verified: serde_json::Value = serde_json::from_str(&replay(&path)?)?;
         assert_eq!(verified["verified"], true);
+        let comparison = serde_json::to_value(crate::exit_compare::compare(&path, 0.0, 0)?)?;
+        assert_eq!(comparison["policies"].as_array().unwrap().len(), 3);
+        assert_eq!(comparison["policies"][0]["policy"]["kind"], "hold");
+        assert_eq!(
+            comparison["policies"][1]["policy"]["kind"],
+            "edge_triggered"
+        );
+        assert_eq!(comparison["policies"][2]["policy"]["kind"], "cutoff");
+        assert_eq!(comparison["schema_version"], 1);
+        assert_eq!(comparison["policies"][0]["closed_contracts"], 0.0);
+        assert!(
+            comparison["policies"][2]["closed_contracts"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(
+            comparison["policies"][2]["net_exit_proceeds_usd"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
         let timeline = path.join("timeline.jsonl");
         let text = fs::read_to_string(&timeline)?;
         let first = text.lines().next().unwrap();

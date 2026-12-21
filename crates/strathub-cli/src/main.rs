@@ -1,6 +1,7 @@
 use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
+mod exit_compare;
 mod shadow_bundle;
 
 use shadow_bundle::{
@@ -240,6 +241,16 @@ enum Command {
     ReplayRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals { path: PathBuf },
+    /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
+    CompareRun {
+        path: PathBuf,
+        /// Trigger the edge exit on a sampled executable full-close PnL above this amount.
+        #[arg(long, default_value_t = 0.0)]
+        edge_profit_usd: f64,
+        /// Attempt the cutoff exit this many seconds before the recorded session end.
+        #[arg(long, default_value_t = 0)]
+        cutoff_seconds_before_end: u64,
+    },
     /// Inspect a legacy market-data recording.
     InspectDataset {
         /// Path to recorded dataset file
@@ -1367,6 +1378,15 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::CompareSignals { path }) => {
             shadow_bundle::compare_signals(&path).map_err(|e| e.to_string())
         }
+        Some(Command::CompareRun {
+            path,
+            edge_profit_usd,
+            cutoff_seconds_before_end,
+        }) => exit_compare::compare(&path, edge_profit_usd, cutoff_seconds_before_end)
+            .map_err(|error| error.to_string())
+            .and_then(|report| {
+                serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
+            }),
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
             venue,
