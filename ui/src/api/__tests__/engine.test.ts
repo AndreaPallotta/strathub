@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   fetchAppVersion,
   fetchDatasets,
+  mapDaemonFill,
   runBacktest,
   runOptimization,
   sendTestWebhook,
@@ -29,6 +30,17 @@ describe('engine HTTP API client', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('uses the realized fill PnL and preserves unavailable legacy values', () => {
+    const fill = {
+      strategy_id: 'nfl_fair_value', venue: 'kalshi', market_id: 'game', outcome: 'yes',
+      side: 'buy', requested_quantity: 5, filled_quantity: 5, vwap_price: 0.17,
+      fee_usd: 0.05, timestamp_ms: 1000,
+    };
+    expect(mapDaemonFill({ ...fill, realized_pnl_usd: -0.05 }).pnl).toBe(-0.05);
+    expect(mapDaemonFill({ ...fill, realized_pnl_usd: 0 }).pnl).toBe(0);
+    expect(mapDaemonFill(fill).pnl).toBeUndefined();
   });
 
   it('fetches daemon version info', async () => {

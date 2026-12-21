@@ -146,6 +146,7 @@ export interface DaemonFill {
   filled_quantity: number;
   vwap_price: number;
   fee_usd: number;
+  realized_pnl_usd?: number | null;
   timestamp_ms: number;
 }
 

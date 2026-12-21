@@ -126,6 +126,15 @@ pub struct ExecutionReport {
     pub exposure_after_usd: f64,
 }
 
+/// A dashboard fill with the net change to realized ledger PnL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperFill {
+    #[serde(flatten)]
+    pub fill: Fill,
+    #[serde(default)]
+    pub realized_pnl_usd: Option<f64>,
+}
+
 /// Net ledger PnL attributed to a strategy and an optional sports league.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PnlBreakdown {
@@ -157,7 +166,7 @@ pub struct EngineSnapshot {
     pub shadow_session: Option<ShadowSessionStatus>,
     pub strategies: Vec<StrategySummary>,
     pub positions: Vec<Position>,
-    pub recent_fills: Vec<Fill>,
+    pub recent_fills: Vec<PaperFill>,
     pub recent_logs: Vec<LogEntry>,
     pub recent_execution_reports: Vec<ExecutionReport>,
     pub metrics: ProcessMetrics,
@@ -201,7 +210,7 @@ pub enum EngineEvent {
         position: Position,
     },
     Fill {
-        fill: Fill,
+        fill: PaperFill,
     },
     Settlement {
         record: SettlementRecord,

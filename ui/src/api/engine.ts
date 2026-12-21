@@ -88,6 +88,7 @@ export function mapDaemonFill(f: DaemonFill): Trade {
     side: f.side,
     size: f.filled_quantity,
     price: f.vwap_price,
+    pnl: f.realized_pnl_usd ?? undefined,
   };
 }
 

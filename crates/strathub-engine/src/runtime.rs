@@ -4,7 +4,7 @@ use crate::risk;
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
-    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, PnlBreakdown,
+    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, PaperFill, PnlBreakdown,
     RoutingHold, ShadowSessionStatus, StrategySummary, TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
@@ -45,7 +45,7 @@ struct EngineInner {
     latest_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     execution_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     shared_execution_depth: bool,
-    recent_fills: VecDeque<Fill>,
+    recent_fills: VecDeque<PaperFill>,
     recent_logs: VecDeque<LogEntry>,
     recent_execution_reports: VecDeque<ExecutionReport>,
     monitor: ProcessMonitor,
@@ -1109,6 +1109,17 @@ impl EngineHandle {
                                 report.status = "rejected".to_string();
                                 report.rejection_reason = Some(reason);
                             } else {
+                                let position_key = PositionKey::new(
+                                    &intent.strategy_id,
+                                    intent.venue,
+                                    &intent.market_id,
+                                    intent.outcome,
+                                );
+                                let realized_before = inner
+                                    .simulator
+                                    .ledger()
+                                    .position(&position_key)
+                                    .map_or(0.0, |position| position.realized_pnl_usd);
                                 match inner.simulator.execute(&assumed_intent, &exec_book) {
                                     Ok(Some(fill)) => {
                                         if inner.shared_execution_depth {
@@ -1153,21 +1164,22 @@ impl EngineHandle {
                                         {
                                             reg.strategy.on_fill(&fill);
                                         }
-                                        if let Some(pos) =
-                                            inner.simulator.ledger().position(&PositionKey::new(
-                                                &fill.strategy_id,
-                                                fill.venue,
-                                                &fill.market_id,
-                                                fill.outcome,
-                                            ))
-                                        {
+                                        let position =
+                                            inner.simulator.ledger().position(&position_key);
+                                        let realized_pnl_usd = position
+                                            .map(|pos| pos.realized_pnl_usd - realized_before);
+                                        if let Some(pos) = position {
                                             positions.push(pos.clone());
                                         }
                                         if inner.recent_fills.len() >= MAX_RECENT_FILLS {
                                             inner.recent_fills.pop_front();
                                         }
-                                        inner.recent_fills.push_back(fill.clone());
-                                        fills.push(fill);
+                                        let paper_fill = PaperFill {
+                                            fill,
+                                            realized_pnl_usd,
+                                        };
+                                        inner.recent_fills.push_back(paper_fill.clone());
+                                        fills.push(paper_fill);
                                     }
                                     Ok(None) => {
                                         report.status = "no_fill".to_string();
@@ -1288,7 +1300,13 @@ impl EngineHandle {
         if let Some((cfg, reason)) = kill_alert {
             self.spawn_webhook(cfg, true, "StratHub Drawdown Halt", reason);
         }
-        Ok((emitted_fills, execution_reports))
+        Ok((
+            emitted_fills
+                .into_iter()
+                .map(|record| record.fill)
+                .collect(),
+            execution_reports,
+        ))
     }
 
     /// Streams all events from `feed` through the live paper-trading engine.
