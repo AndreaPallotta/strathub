@@ -71,6 +71,12 @@ enum ShadowMode {
     NflPaper,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ShadowStrategy {
+    MeanReversion,
+    NflFairValue,
+}
+
 impl From<CliOutcome> for Outcome {
     fn from(value: CliOutcome) -> Self {
         match value {
@@ -98,7 +104,7 @@ enum Command {
     /// Run a duration-bounded local paper simulation from paired public market feeds.
     #[command(
         group(ArgGroup::new("nfl_source").args(["nfl", "mode", "sports"]).multiple(true)),
-        group(ArgGroup::new("fair_value_source").args(["nfl_fair_value", "mode"]).multiple(true))
+        group(ArgGroup::new("fair_value_source").args(["nfl_fair_value", "mode", "strategies"]).multiple(true))
     )]
     Shadow {
         /// Apply a named set of shadow options. Explicit options can be added alongside it.
@@ -110,6 +116,12 @@ enum Command {
         /// Discover and subscribe to selected sports leagues (comma-separated or repeated).
         #[arg(long, value_enum, value_delimiter = ',')]
         sports: Vec<CliSport>,
+        /// Select which strategies can evaluate and submit paper orders.
+        #[arg(long, value_enum, value_delimiter = ',', requires = "nfl_source", conflicts_with_all = ["nfl_fair_value", "nfl_paper_fills"])]
+        strategies: Vec<ShadowStrategy>,
+        /// Serve the loopback API without building or opening the dashboard.
+        #[arg(long)]
+        headless: bool,
         /// Rank NFL contracts using the scoreboard and a simple fair-value model.
         #[arg(long, requires = "nfl_source")]
         nfl_fair_value: bool,
@@ -482,6 +494,8 @@ async fn run_shadow(
     sports: Vec<Sport>,
     max_games: u8,
     nfl_fair_value: bool,
+    mean_reversion: Option<bool>,
+    headless: bool,
     nfl_paper_fills: bool,
     sportsbook_prior: bool,
     duration_minutes: u64,
@@ -498,7 +512,7 @@ async fn run_shadow(
     if duration_minutes == 0 {
         return Err("--duration-minutes must be greater than zero".into());
     }
-    if nfl_fair_value && sports.iter().any(|sport| *sport != Sport::Nfl) {
+    if nfl_fair_value && !sports.contains(&Sport::Nfl) {
         return Err(
             "--nfl-fair-value currently supports NFL only; omit it or select only NFL".into(),
         );
@@ -507,6 +521,9 @@ async fn run_shadow(
         return Err("--slippage-bps must be between 0 and 10000".into());
     }
 
+    if sportsbook_prior && !nfl_fair_value {
+        return Err("--sportsbook-prior requires the NFL fair-value strategy".into());
+    }
     let sportsbook = if sportsbook_prior {
         let key = std::env::var("ODDS_API_KEY")
             .map_err(|_| "--sportsbook-prior requires the ODDS_API_KEY environment variable")?;
@@ -610,6 +627,7 @@ async fn run_shadow(
                 pairs: games,
                 fair_value: nfl_fair_value,
                 paper_fills: nfl_paper_fills,
+                mean_reversion,
             },
             tickers,
             tokens,
@@ -638,7 +656,7 @@ async fn run_shadow(
         .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
     let mut feed = PairedMarketFeed::new(kalshi, polymarket);
     engine.configure_shadow_execution(execution_delay_ms, max_quote_age_ms, slippage_bps);
-    if ui_build_is_stale() {
+    if !headless && ui_build_is_stale() {
         build_ui()?;
     }
     let url = format!("http://127.0.0.1:{port}");
@@ -681,17 +699,21 @@ async fn run_shadow(
     let mut writer = DatasetWriter::create_new(&output).map_err(|e| e.to_string())?;
     let control_revision = engine.control_revision();
     engine.start_shadow_session_at(duration_ms, session_started_at);
-    if !no_open {
+    if !headless && !no_open {
         let _ = open_browser(&url);
     }
     let server_engine = engine.clone();
     let server_task = tokio::spawn(async move {
-        strathub_engine::serve_on_listener_with_static(
-            listener,
-            server_engine,
-            PathBuf::from("ui/dist"),
-        )
-        .await
+        if headless {
+            strathub_engine::serve_on_listener(listener, server_engine).await
+        } else {
+            strathub_engine::serve_on_listener_with_static(
+                listener,
+                server_engine,
+                PathBuf::from("ui/dist"),
+            )
+            .await
+        }
     });
 
     println!(
@@ -803,7 +825,7 @@ async fn run_shadow(
     let total_pnl = snapshot.total_pnl_usd;
     let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
     let report = format!(
-        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)\nDashboard at {url}; press Ctrl-C to stop the dashboard.",
+        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)",
         started_at.to_rfc3339(),
         elapsed / 60.0,
         market_summary,
@@ -848,7 +870,10 @@ async fn run_shadow(
     if let Some(candidates) = engine.nfl_candidate_report() {
         println!("{candidates}");
     }
-    let _ = tokio::signal::ctrl_c().await;
+    if !headless {
+        println!("Dashboard at {url}. Press Ctrl-C to stop it.");
+        let _ = tokio::signal::ctrl_c().await;
+    }
     server_task.abort();
     Ok("Shadow dashboard stopped".to_string())
 }
@@ -1320,6 +1345,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             mode,
             max_games,
             nfl_fair_value,
+            strategies,
+            headless,
             nfl_paper_fills,
             sportsbook_prior,
             kalshi_market,
@@ -1354,12 +1381,18 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             .into_iter()
             .map(Sport::from)
             .collect();
+            let preset_nfl = mode == Some(ShadowMode::NflPaper);
+            let explicit = !strategies.is_empty();
+            let selected_nfl = strategies.contains(&ShadowStrategy::NflFairValue);
+            let selected_mm = explicit.then(|| strategies.contains(&ShadowStrategy::MeanReversion));
             run_shadow(
                 manual_pair,
                 sports,
                 max_games,
-                nfl_fair_value || mode == Some(ShadowMode::NflPaper),
-                nfl_paper_fills || mode == Some(ShadowMode::NflPaper),
+                selected_nfl || (!explicit && (nfl_fair_value || preset_nfl)),
+                selected_mm,
+                headless,
+                selected_nfl || (!explicit && (nfl_paper_fills || preset_nfl)),
                 sportsbook_prior,
                 duration_minutes,
                 kalshi_poll_interval_ms,
