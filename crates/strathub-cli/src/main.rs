@@ -568,6 +568,9 @@ async fn run_shadow(
             schema_version: shadow_bundle::SCHEMA_VERSION,
             run_id: String::new(),
             engine_version: strathub_core::VERSION.to_string(),
+            git_revision: option_env!("STRATHUB_GIT_REVISION")
+                .or(option_env!("GITHUB_SHA"))
+                .map(str::to_owned),
             started_at_ms: session_started_at,
             duration_ms,
             initial_cash_usd,
@@ -638,6 +641,7 @@ async fn run_shadow(
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
                 if let Some(sample) = engine.sample_shadow_exit_at(received_at_ms) {
                     bundle.append(received_at_ms, BundleEvent::Exit { sample }).map_err(|e| e.to_string())?;
+                    bundle.flush().map_err(|e| e.to_string())?;
                 }
             }
             Some(scoreboard) = scores_rx.recv() => {

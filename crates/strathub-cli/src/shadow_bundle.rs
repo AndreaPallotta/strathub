@@ -58,6 +58,7 @@ pub(crate) struct Manifest {
     pub schema_version: u32,
     pub run_id: String,
     pub engine_version: String,
+    pub git_revision: Option<String>,
     pub started_at_ms: i64,
     pub duration_ms: u64,
     pub initial_cash_usd: f64,
@@ -206,6 +207,11 @@ impl BundleWriter {
         Ok(())
     }
 
+    pub(crate) fn flush(&mut self) -> BundleResult<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
     pub(crate) fn finish(mut self, mut summary: Summary) -> BundleResult<PathBuf> {
         self.writer.flush()?;
         summary.timeline_entries = self.entries;
@@ -329,5 +335,85 @@ pub(crate) fn apply_market(
     match engine.process_feed_event_at(event, received_at_ms) {
         Ok(fills) => (fills, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strathub_core::{OrderBook, Outcome, Price, PriceLevel, Venue};
+
+    #[test]
+    fn replays_fills_and_rejects_a_truncated_timeline() -> BundleResult<()> {
+        let now = 1_000_000;
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            run_id: String::new(),
+            engine_version: strathub_core::VERSION.to_string(),
+            git_revision: None,
+            started_at_ms: now,
+            duration_ms: 60_000,
+            initial_cash_usd: 10_000.0,
+            max_exposure_usd: 5_000.0,
+            max_drawdown_pct: 0.25,
+            delay_ms: 250,
+            max_quote_age_ms: 5_000,
+            slippage_bps: 50.0,
+            kalshi_poll_interval_ms: 1_000,
+            markets: Markets::Manual {
+                kalshi: "kalshi-game".into(),
+                polymarket: "poly-game".into(),
+                yes_token: "yes".into(),
+                no_token: "no".into(),
+            },
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "strathub-bundle-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let engine = manifest.engine()?;
+        let mut writer = BundleWriter::create(&temp.join("test.ndjson.gz"), manifest)?;
+        let mut fill_count = 0;
+        for (venue, market, bid, ask) in [
+            (Venue::Kalshi, "kalshi-game", 0.20, 0.22),
+            (Venue::Polymarket, "poly-game", 0.70, 0.72),
+        ] {
+            let event = FeedEvent::OrderBookSnapshot(OrderBook::new(
+                venue,
+                market,
+                Outcome::Yes,
+                now,
+                vec![PriceLevel::new(Price::new(bid)?, 20.0)?],
+                vec![PriceLevel::new(Price::new(ask)?, 20.0)?],
+            )?);
+            let (fills, processing_error) = apply_market(&engine, event.clone(), now);
+            fill_count += fills.len() as u64;
+            writer.append(
+                now,
+                Event::Market {
+                    source_at_ms: now,
+                    event,
+                    fills,
+                    pnl_usd: engine.total_pnl_usd(),
+                    processing_error,
+                },
+            )?;
+        }
+        assert!(fill_count > 0);
+        let exit = engine.sample_shadow_exit_at(now + 100).unwrap();
+        writer.append(now + 100, Event::Exit { sample: exit })?;
+        engine.finish_shadow_session_at("completed", now + 200);
+        let path = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
+        let verified: serde_json::Value = serde_json::from_str(&replay(&path)?)?;
+        assert_eq!(verified["verified"], true);
+        let timeline = path.join("timeline.jsonl");
+        let text = fs::read_to_string(&timeline)?;
+        let first = text.lines().next().unwrap();
+        fs::write(timeline, first)?;
+        let error = replay(&path).unwrap_err();
+        fs::remove_dir_all(temp)?;
+        assert!(error.to_string().contains("summary differs"));
+        Ok(())
     }
 }
