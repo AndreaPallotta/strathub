@@ -119,7 +119,10 @@ cargo run -p strathub-cli -- replay-run data/shadow/<capture>.ndjson.gz.bundle
 ```
 
 The timeline uses sequential IDs to link market inputs to fills and PnL.
-A missing summary means the bundle did not finalize. Replay reports a mismatch
+A missing summary means the bundle did not finalize. To reconstruct the paper
+account from the recorded event prefix, use `strathub recover-run <bundle>`.
+The command verifies the recorded inputs against their paper outcomes and
+reports the reconstructed accounting without connecting to any feeds. Replay reports a mismatch
 or an unsupported session explicitly, including sessions with dashboard control
 changes during recording.
 
