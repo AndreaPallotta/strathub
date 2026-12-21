@@ -58,6 +58,10 @@ struct KalshiMarketRaw {
     close_time: Option<String>,
     #[serde(default)]
     result: Option<String>,
+    #[serde(default)]
+    rules_primary: Option<String>,
+    #[serde(default)]
+    rules_secondary: Option<String>,
 }
 
 /// Parses a Kalshi `/markets` JSON response into normalized [`MarketMetadata`].
@@ -78,6 +82,9 @@ pub fn parse_markets_response(json: &str) -> Result<Vec<MarketMetadata>, FeedErr
                 venue: Venue::Kalshi,
                 market_id: m.ticker,
                 title: m.title,
+                event_title: None,
+                group_item_title: None,
+                description: m.rules_primary.or(m.rules_secondary),
                 status: m.status,
                 yes_token_id: None,
                 no_token_id: None,

@@ -88,6 +88,12 @@ struct GammaMarketRaw {
     id: String,
     #[serde(default)]
     question: String,
+    #[serde(default, rename = "eventTitle")]
+    event_title: Option<String>,
+    #[serde(default, rename = "groupItemTitle")]
+    group_item_title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     active: bool,
     #[serde(default)]
@@ -155,6 +161,9 @@ pub fn parse_gamma_markets(json: &str) -> Result<Vec<MarketMetadata>, FeedError>
                 venue: Venue::Polymarket,
                 market_id: m.id,
                 title: m.question,
+                event_title: m.event_title,
+                group_item_title: m.group_item_title,
+                description: m.description,
                 status: status.to_string(),
                 yes_token_id: token_ids.first().cloned(),
                 no_token_id: token_ids.get(1).cloned(),
@@ -501,6 +510,7 @@ impl PolymarketClient {
                 let Some(slug) = event.get("slug").and_then(Value::as_str) else {
                     continue;
                 };
+                let event_title = event.get("title").cloned().unwrap_or(Value::Null);
                 for market in event
                     .get("markets")
                     .and_then(Value::as_array)
@@ -514,6 +524,7 @@ impl PolymarketClient {
                     {
                         let mut market = market.clone();
                         market["gameStartTime"] = Value::String(start.into());
+                        market["eventTitle"] = event_title.clone();
                         markets.push(market);
                     }
                 }
@@ -723,7 +734,7 @@ impl MarketFeed for PolymarketWsFeed {
 
 #[cfg(test)]
 mod sports_metadata_tests {
-    use super::sports_series_id;
+    use super::{parse_gamma_markets, sports_series_id};
     use serde_json::json;
 
     #[test]
@@ -750,5 +761,25 @@ mod sports_metadata_tests {
             sports_series_id(&current, "mls").as_deref(),
             Some("mls-season")
         );
+    }
+
+    #[test]
+    fn retains_sports_event_and_settlement_proposition_metadata() {
+        let markets = parse_gamma_markets(
+            r#"[{"id":"mls-yes-no","question":"Austin FC","eventTitle":"Austin FC vs. Minnesota United FC","groupItemTitle":"Austin FC","description":"This market covers the first 90 minutes of regulation time.","active":true,"closed":false,"outcomes":["Yes","No"],"clobTokenIds":["yes-token","no-token"]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            markets[0].event_title.as_deref(),
+            Some("Austin FC vs. Minnesota United FC")
+        );
+        assert_eq!(markets[0].group_item_title.as_deref(), Some("Austin FC"));
+        assert!(markets[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("first 90 minutes"));
+        assert_eq!(markets[0].yes_token_id.as_deref(), Some("yes-token"));
+        assert_eq!(markets[0].no_token_id.as_deref(), Some("no-token"));
     }
 }
