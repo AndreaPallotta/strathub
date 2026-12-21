@@ -2,6 +2,7 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
+mod run_audit;
 mod shadow_bundle;
 
 use shadow_bundle::{
@@ -249,6 +250,8 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Verify a completed bundle and summarize market, routing, and accounting evidence.
+    AuditRun { path: PathBuf },
     /// Print the manifest and summary of a shadow run bundle.
     InspectRun { path: PathBuf },
     /// Reproduce paper fills and PnL from a completed shadow run bundle.
@@ -1414,6 +1417,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             min_top_depth,
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
+        Some(Command::AuditRun { path }) => run_audit::audit(&path).map_err(|e| e.to_string()),
         Some(Command::InspectRun { path }) => {
             shadow_bundle::inspect(&path).map_err(|e| e.to_string())
         }
