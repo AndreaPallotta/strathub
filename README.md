@@ -84,12 +84,17 @@ Issue branches also use the repository’s Nightwatch workflow: start a run with
 ```bash
 cargo run -p strathub-cli -- nfl-scan --json
 cargo run -p strathub-cli -- shadow --nfl --nfl-fair-value --max-games 6
+cargo run -p strathub-cli -- shadow --mode nfl-paper --max-games 12 --duration-minutes 60
 ```
 
 The scan compares available NFL game winner books by matchup and kickoff date.
 Shadow selects eligible games at startup. The dashboard shows the ESPN scoreboard
 and a ranked list of paper candidates. The same list is available as JSON at
 `http://127.0.0.1:8765/api/nfl-candidates`.
+
+`--mode nfl-paper` is a shortcut for `--nfl --nfl-fair-value --nfl-paper-fills`.
+All other shadow options remain available, and explicitly supplied values override
+their defaults (for example, `--max-games 12`).
 
 The initial fair-value model assumes equally strong teams before kickoff. During
 regulation it applies a logistic curve to the score margin, scaled by
