@@ -1,4 +1,5 @@
 use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
+use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod shadow_bundle;
 
@@ -112,6 +113,9 @@ enum Command {
         /// Simulate qualifying NFL fair-value entries after an execution delay.
         #[arg(long, requires = "fair_value_source")]
         nfl_paper_fills: bool,
+        /// Opt in to a DraftKings NFL pregame prior using ODDS_API_KEY.
+        #[arg(long, requires = "fair_value_source")]
+        sportsbook_prior: bool,
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=16))]
         max_games: u8,
         #[arg(long, required_unless_present_any = ["nfl", "mode", "sports"], conflicts_with_all = ["nfl", "mode", "sports"])]
@@ -234,6 +238,8 @@ enum Command {
     InspectRun { path: PathBuf },
     /// Reproduce paper fills and PnL from a completed shadow run bundle.
     ReplayRun { path: PathBuf },
+    /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
+    CompareSignals { path: PathBuf },
     /// Inspect a legacy market-data recording.
     InspectDataset {
         /// Path to recorded dataset file
@@ -456,6 +462,7 @@ async fn run_shadow(
     max_games: u8,
     nfl_fair_value: bool,
     nfl_paper_fills: bool,
+    sportsbook_prior: bool,
     duration_minutes: u64,
     kalshi_poll_interval_ms: u64,
     initial_cash_usd: f64,
@@ -479,6 +486,14 @@ async fn run_shadow(
         return Err("--slippage-bps must be between 0 and 10000".into());
     }
 
+    let sportsbook = if sportsbook_prior {
+        let key = std::env::var("ODDS_API_KEY")
+            .map_err(|_| "--sportsbook-prior requires the ODDS_API_KEY environment variable")?;
+        Some(SportsbookClient::new(key).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+
     let started_at = chrono::Utc::now();
     let output = record_to.unwrap_or_else(|| {
         PathBuf::from(format!(
@@ -495,6 +510,7 @@ async fn run_shadow(
     let max_drawdown_pct = config.max_drawdown_pct;
     let mut background_tasks = tokio::task::JoinSet::new();
     let (scores_tx, mut scores_rx) = tokio::sync::mpsc::channel(16);
+    let sportsbook_tx = scores_tx.clone();
     let (markets, tickers, polymarket_tokens, market_summary) = if let Some((
         kalshi,
         poly,
@@ -579,6 +595,16 @@ async fn run_shadow(
             summary,
         )
     };
+    if let (Some(client), Markets::Sports { pairs, .. }) = (sportsbook, &markets) {
+        let nfl_games = pairs
+            .iter()
+            .filter(|pair| pair.sport == Sport::Nfl)
+            .cloned()
+            .collect();
+        background_tasks.spawn(poll_sportsbook(client, nfl_games, sportsbook_tx));
+    } else {
+        drop(sportsbook_tx);
+    }
     let engine = markets.engine(config).map_err(|error| error.to_string())?;
     let kalshi = KalshiPollingFeed::new(
         KalshiClient::new().map_err(|e| e.to_string())?,
@@ -627,6 +653,7 @@ async fn run_shadow(
             slippage_bps,
             kalshi_poll_interval_ms,
             markets,
+            sportsbook_prior,
         },
     )
     .map_err(|error| error.to_string())?;
@@ -692,8 +719,10 @@ async fn run_shadow(
             }
             Some(scoreboard) = scores_rx.recv() => {
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
-                if let BundleEvent::GameStates { keys, states } = &scoreboard {
-                    engine.update_game_states(keys, states);
+                match &scoreboard {
+                    BundleEvent::GameStates { keys, states } => engine.update_game_states(keys, states),
+                    BundleEvent::Sportsbook { quotes } => engine.update_sportsbook_quotes(quotes),
+                    _ => {}
                 }
                 bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
             }
@@ -817,6 +846,49 @@ fn print_exit_estimate(label: &str, sample: &strathub_engine::ShadowExitSample) 
             "{label} ({timestamp}): full close unavailable. {:.2} contracts could be sold, {:.2} remain. Gross proceeds ${:.2}, estimated exit fees ${:.2}.",
             sample.closeable_contracts, sample.unclosed_contracts, sample.proceeds_usd, sample.exit_fees_usd,
         );
+    }
+}
+
+async fn poll_sportsbook(
+    client: SportsbookClient,
+    games: Vec<strathub_feeds::SportsMarketPair>,
+    sender: tokio::sync::mpsc::Sender<BundleEvent>,
+) {
+    let Some(last_kickoff) = games.iter().map(|game| game.kickoff_ms).max() else {
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_millis(SPORTSBOOK_POLL_MS));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut unavailable = false;
+    loop {
+        interval.tick().await;
+        if chrono::Utc::now().timestamp_millis() >= last_kickoff {
+            break;
+        }
+        let event = match client.nfl_moneylines().await {
+            Ok(mut quotes) => {
+                unavailable = false;
+                quotes.retain(|quote| {
+                    games.iter().any(|game| {
+                        game.kickoff_ms.abs_diff(quote.kickoff_ms) <= 15 * 60_000
+                            && game.home_team == quote.home_team
+                            && game.away_team == quote.away_team
+                    })
+                });
+                BundleEvent::Sportsbook { quotes }
+            }
+            Err(error) if !unavailable => {
+                unavailable = true;
+                eprintln!("Sportsbook prior unavailable; using scoreboard fallback when quotes expire ({error})");
+                BundleEvent::Gap {
+                    source: "the_odds_api:draftkings".into(),
+                }
+            }
+            Err(_) => continue,
+        };
+        if sender.send(event).await.is_err() {
+            break;
+        }
     }
 }
 
@@ -1228,6 +1300,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_games,
             nfl_fair_value,
             nfl_paper_fills,
+            sportsbook_prior,
             kalshi_market,
             polymarket_market,
             polymarket_yes_token,
@@ -1266,6 +1339,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 max_games,
                 nfl_fair_value || mode == Some(ShadowMode::NflPaper),
                 nfl_paper_fills || mode == Some(ShadowMode::NflPaper),
+                sportsbook_prior,
                 duration_minutes,
                 kalshi_poll_interval_ms,
                 initial_cash_usd,
@@ -1289,6 +1363,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         }
         Some(Command::ReplayRun { path }) => {
             shadow_bundle::replay(&path).map_err(|e| e.to_string())
+        }
+        Some(Command::CompareSignals { path }) => {
+            shadow_bundle::compare_signals(&path).map_err(|e| e.to_string())
         }
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {
@@ -1588,6 +1665,7 @@ mod tests {
                 duration_minutes: 30,
                 nfl_fair_value: false,
                 nfl_paper_fills: false,
+                sportsbook_prior: false,
                 ..
             })
         ));
