@@ -21,6 +21,8 @@ pub(crate) struct Candidate {
     pub proposition: String,
     pub ask: Option<f64>,
     pub fair: Option<f64>,
+    pub fair_source: Option<&'static str>,
+    pub fair_source_at_ms: Option<i64>,
     pub edge: Option<f64>,
     pub quote_age_ms: Option<i64>,
     pub scoreboard_age_ms: Option<i64>,
@@ -114,7 +116,11 @@ impl NflFair {
                         OrderSide::Buy,
                         CONTRACTS,
                         strathub_core::Price::new(ask).ok(),
-                        "NFL fair value",
+                        if row.fair_source == Some("draftkings") {
+                            "NFL fair value (DraftKings pregame prior)"
+                        } else {
+                            "NFL fair value"
+                        },
                     ) {
                         orders.push(intent);
                     }
@@ -164,7 +170,8 @@ fn evaluate(
         .state
         .as_ref()
         .map(|state| input.now_ms.saturating_sub(state.observed_at_ms));
-    let fair = fair_value(game, outcome, input.now_ms);
+    let fair_input = fair_value(game, outcome, input.now_ms);
+    let fair = fair_input.map(|(probability, _, _)| probability);
     let fee = ask.map(|level| {
         input.simulator.fee_schedule(venue).calculate_fee(
             LiquidityRole::Taker,
@@ -217,6 +224,8 @@ fn evaluate(
         },
         ask: ask.map(|level| level.price.value()),
         fair,
+        fair_source: fair_input.map(|(_, source, _)| source),
+        fair_source_at_ms: fair_input.map(|(_, _, timestamp)| timestamp),
         edge,
         quote_age_ms: age,
         scoreboard_age_ms: score_age,
@@ -224,10 +233,21 @@ fn evaluate(
     }
 }
 
-fn fair_value(game: &TrackedGame, outcome: Outcome, now_ms: i64) -> Option<f64> {
+fn fair_value(
+    game: &TrackedGame,
+    outcome: Outcome,
+    now_ms: i64,
+) -> Option<(f64, &'static str, i64)> {
     let state = game.state.as_ref()?;
-    let home_fair = match state.status {
-        GameStatus::Scheduled if now_ms < state.scheduled_start_ms => 0.5,
+    let (home_fair, source, source_at_ms) = match state.status {
+        GameStatus::Scheduled if now_ms < state.scheduled_start_ms => match game
+            .sportsbook_quote
+            .as_ref()
+            .filter(|quote| quote.is_usable_at(now_ms))
+        {
+            Some(quote) => (quote.home_probability, "draftkings", quote.source_at_ms),
+            None => (0.5, "equal_teams", state.observed_at_ms),
+        },
         GameStatus::InProgress => {
             let period = state.period?;
             let clock = state.clock_seconds?;
@@ -237,16 +257,18 @@ fn fair_value(game: &TrackedGame, outcome: Outcome, now_ms: i64) -> Option<f64> 
             let remaining = f64::from(u32::from(4 - period) * 900 + clock);
             let score_diff = f64::from(state.home_score?) - f64::from(state.away_score?);
             let scale = 3.0 + 6.0 * (remaining / 3600.0).sqrt();
-            (1.0 / (1.0 + (-score_diff / scale).exp())).clamp(0.01, 0.99)
+            let probability = (1.0 / (1.0 + (-score_diff / scale).exp())).clamp(0.01, 0.99);
+            (probability, "scoreboard", state.observed_at_ms)
         }
         _ => return None,
     };
     let is_home = game.pair.kalshi_yes_team == game.pair.home_team;
-    Some(if is_home == (outcome == Outcome::Yes) {
+    let probability = if is_home == (outcome == Outcome::Yes) {
         home_fair
     } else {
         1.0 - home_fair
-    })
+    };
+    Some((probability, source, source_at_ms))
 }
 
 #[cfg(test)]

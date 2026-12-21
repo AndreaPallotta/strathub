@@ -61,6 +61,11 @@ impl ExecutionSimulator {
         }
     }
 
+    /// Applies a previously recorded fill to this simulator's ledger for deterministic replay.
+    pub fn apply_recorded_fill(&mut self, fill: &Fill) -> Result<(), CoreError> {
+        self.ledger.apply_fill(fill)
+    }
+
     /// Walks orderbook depth to simulate a taker fill and applies it atomically to the ledger.
     ///
     /// Returns `Ok(None)` when liquidity exists but none satisfies `intent.limit_price`.

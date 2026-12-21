@@ -1,3 +1,4 @@
+use crate::game_state::Sport;
 use crate::types::MarketMetadata;
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +17,11 @@ const NFL_TEAMS: &[(&str, &[&str])] = &[
     ("GB", &["packers", "green bay"]),
     ("HOU", &["texans", "houston"]),
     ("IND", &["colts", "indianapolis"]),
-    ("JAC", &["jaguars", "jacksonville"]),
+    ("JAC", &["jaguars", "jacksonville", "jax"]),
     ("KC", &["chiefs", "kansas city"]),
     ("LAC", &["chargers", "los angeles chargers"]),
     ("LAR", &["rams", "los angeles rams"]),
-    ("LV", &["raiders", "las vegas"]),
+    ("LV", &["raiders", "las vegas", "lvr"]),
     ("MIA", &["dolphins", "miami"]),
     ("MIN", &["vikings", "minnesota"]),
     ("NE", &["patriots", "new england"]),
@@ -33,58 +34,254 @@ const NFL_TEAMS: &[(&str, &[&str])] = &[
     ("SF", &["49ers", "san francisco"]),
     ("TB", &["buccaneers", "tampa bay"]),
     ("TEN", &["titans", "tennessee"]),
-    ("WAS", &["commanders", "washington"]),
+    ("WAS", &["commanders", "washington", "wsh"]),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NflMarketPair {
+    #[serde(default = "default_nfl")]
+    pub sport: Sport,
     pub event_key: String,
     pub away_team: String,
     pub home_team: String,
     pub kickoff_ms: i64,
     pub kalshi_market_id: String,
     pub polymarket_market_id: String,
+    /// The affirmative proposition: a team code, or `DRAW` for an MLS regulation draw.
     pub kalshi_yes_team: String,
-    /// Token IDs are normalized to the Kalshi YES proposition and its complement.
+    /// Whether the proposition is a two-way winner or regulation-specific market outcome.
+    #[serde(default = "default_outcome_semantics")]
+    pub outcome_semantics: OutcomeSemantics,
+    /// Venue settlement boundary represented by the matched proposition.
+    #[serde(default = "default_settlement_semantics")]
+    pub settlement_semantics: SettlementSemantics,
+    /// Token IDs corresponding to the Polymarket YES and NO sides of the proposition.
     pub polymarket_yes_token_id: String,
     pub polymarket_no_token_id: String,
 }
 
-fn kalshi_event_teams(market_id: &str) -> Option<(String, String, String, String)> {
-    let rest = market_id.strip_prefix("KXNFLGAME-")?;
+/// League-neutral name for the normalized two-venue game market mapping.
+pub type SportsMarketPair = NflMarketPair;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeSemantics {
+    TwoWayMatchWinner,
+    RegulationMatchOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementSemantics {
+    GameWinnerIncludingOvertime,
+    GameWinnerIncludingOvertimeAndShootout,
+    RegulationFirstNinetyMinutes,
+}
+
+fn default_nfl() -> Sport {
+    Sport::Nfl
+}
+
+fn default_outcome_semantics() -> OutcomeSemantics {
+    OutcomeSemantics::TwoWayMatchWinner
+}
+
+fn default_settlement_semantics() -> SettlementSemantics {
+    SettlementSemantics::GameWinnerIncludingOvertime
+}
+
+fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, String, String)> {
+    let rest = market_id.strip_prefix(&format!("{}-", sport.kalshi_game_series()))?;
     let (event, selected) = rest.rsplit_once('-')?;
     let date = event.get(..7)?;
-    let teams = event.get(7..)?;
-    let (away, home) = NFL_TEAMS.iter().find_map(|(away, _)| {
-        let home = teams.strip_prefix(away)?;
-        NFL_TEAMS
+    let team_codes = event.get(7..)?;
+    let aliases = team_aliases(sport);
+    let (away, home) = aliases.iter().find_map(|(away, _)| {
+        let home = team_codes.strip_prefix(away)?;
+        aliases
             .iter()
             .any(|(code, _)| *code == home)
             .then_some((*away, home))
     })?;
-    if away == home || ![away, home].contains(&selected) {
+    let selected = if sport == Sport::Mls && matches!(selected, "TIE" | "DRAW" | "X") {
+        "DRAW"
+    } else {
+        selected
+    };
+    if away == home
+        || (sport == Sport::Mls && selected != "DRAW" && ![away, home].contains(&selected))
+        || (sport != Sport::Mls && ![away, home].contains(&selected))
+    {
         return None;
     }
     Some((date.into(), away.into(), home.into(), selected.into()))
 }
 
-fn label_team(label: &str) -> Option<&'static str> {
+pub(crate) fn team_aliases(sport: Sport) -> &'static [(&'static str, &'static [&'static str])] {
+    match sport {
+        Sport::Nfl => NFL_TEAMS,
+        Sport::Nba => &[
+            ("ATL", &["hawks", "atlanta"]),
+            ("BOS", &["celtics", "boston"]),
+            ("BKN", &["nets", "brooklyn"]),
+            ("CHA", &["hornets", "charlotte"]),
+            ("CHI", &["bulls", "chicago"]),
+            ("CLE", &["cavaliers", "cleveland"]),
+            ("DAL", &["mavericks", "dallas"]),
+            ("DEN", &["nuggets", "denver"]),
+            ("DET", &["pistons", "detroit"]),
+            ("GSW", &["warriors", "golden state", "gs"]),
+            ("HOU", &["rockets", "houston"]),
+            ("IND", &["pacers", "indiana"]),
+            ("LAC", &["clippers", "la clippers"]),
+            ("LAL", &["lakers", "la lakers"]),
+            ("MEM", &["grizzlies", "memphis"]),
+            ("MIA", &["heat", "miami"]),
+            ("MIL", &["bucks", "milwaukee"]),
+            ("MIN", &["timberwolves", "minnesota"]),
+            ("NOP", &["pelicans", "new orleans", "no"]),
+            ("NYK", &["knicks", "new york knicks", "ny"]),
+            ("OKC", &["thunder", "oklahoma city"]),
+            ("ORL", &["magic", "orlando"]),
+            ("PHI", &["76ers", "philadelphia"]),
+            ("PHX", &["suns", "phoenix"]),
+            ("POR", &["trail blazers", "portland"]),
+            ("SAC", &["kings", "sacramento"]),
+            ("SAS", &["spurs", "san antonio", "sa"]),
+            ("TOR", &["raptors", "toronto"]),
+            ("UTA", &["jazz", "utah"]),
+            ("WSH", &["wizards", "washington"]),
+        ],
+        Sport::Nhl => &[
+            ("ANA", &["ducks", "anaheim"]),
+            ("BOS", &["bruins", "boston"]),
+            ("BUF", &["sabres", "buffalo"]),
+            ("CAR", &["hurricanes", "carolina"]),
+            ("CGY", &["flames", "calgary"]),
+            ("CHI", &["blackhawks", "chicago"]),
+            ("COL", &["avalanche", "colorado"]),
+            ("CBJ", &["blue jackets", "columbus"]),
+            ("DAL", &["stars", "dallas"]),
+            ("DET", &["red wings", "detroit"]),
+            ("EDM", &["oilers", "edmonton"]),
+            ("FLA", &["panthers", "florida"]),
+            ("LAK", &["kings", "los angeles kings", "la"]),
+            ("MIN", &["wild", "minnesota"]),
+            ("MTL", &["canadiens", "montreal"]),
+            ("NSH", &["predators", "nashville"]),
+            ("NJD", &["devils", "new jersey", "nj"]),
+            ("NYI", &["islanders", "new york islanders"]),
+            ("NYR", &["rangers", "new york rangers"]),
+            ("OTT", &["senators", "ottawa"]),
+            ("PHI", &["flyers", "philadelphia"]),
+            ("PIT", &["penguins", "pittsburgh"]),
+            ("SEA", &["kraken", "seattle"]),
+            ("SJS", &["sharks", "san jose", "sj"]),
+            ("STL", &["blues", "st louis"]),
+            ("TBL", &["lightning", "tampa bay", "tb"]),
+            ("TOR", &["maple leafs", "toronto"]),
+            ("UTA", &["mammoth", "utah"]),
+            ("VAN", &["canucks", "vancouver"]),
+            ("VGK", &["golden knights", "vegas"]),
+            ("WSH", &["capitals", "washington"]),
+            ("WPG", &["jets", "winnipeg"]),
+        ],
+        Sport::Mls => &[
+            ("ATL", &["atlanta united", "atlanta"]),
+            ("ATX", &["austin fc", "austin"]),
+            ("CHI", &["chicago fire", "chicago"]),
+            ("CLT", &["charlotte fc", "charlotte"]),
+            ("CLB", &["columbus crew", "columbus"]),
+            ("COL", &["colorado rapids", "colorado"]),
+            ("DC", &["dc united", "washington"]),
+            ("DAL", &["fc dallas", "dallas"]),
+            ("CIN", &["fc cincinnati", "cincinnati"]),
+            ("HOU", &["houston dynamo", "houston"]),
+            ("MIA", &["inter miami", "miami"]),
+            ("LA", &["la galaxy", "galaxy"]),
+            ("LAFC", &["los angeles fc"]),
+            ("MIN", &["minnesota united", "minnesota"]),
+            ("MTL", &["cf montreal", "montreal"]),
+            ("NSH", &["nashville sc", "nashville"]),
+            ("NE", &["new england revolution"]),
+            ("NYC", &["new york city fc"]),
+            ("NY", &["new york red bulls"]),
+            ("ORL", &["orlando city", "orlando"]),
+            ("PHI", &["philadelphia union", "philadelphia"]),
+            ("POR", &["portland timbers", "portland"]),
+            ("RSL", &["real salt lake"]),
+            ("SJ", &["san jose earthquakes", "san jose"]),
+            ("SEA", &["seattle sounders", "seattle"]),
+            ("SKC", &["sporting kansas city"]),
+            ("STL", &["st louis city", "st. louis city"]),
+            ("TOR", &["toronto fc", "toronto"]),
+            ("VAN", &["vancouver whitecaps", "vancouver"]),
+        ],
+    }
+}
+
+pub(crate) fn label_team(label: &str, sport: Sport) -> Option<&'static str> {
     let label = label.to_ascii_lowercase();
-    NFL_TEAMS.iter().find_map(|(code, aliases)| {
-        aliases
-            .iter()
-            .any(|alias| label == *alias || label.ends_with(&format!(" {alias}")))
-            .then_some(*code)
+    team_aliases(sport).iter().find_map(|(code, aliases)| {
+        (label == code.to_ascii_lowercase()
+            || aliases.iter().any(|alias| {
+                label == *alias
+                    || label.starts_with(&format!("{alias} "))
+                    || label.ends_with(&format!(" {alias}"))
+            }))
+        .then_some(*code)
     })
 }
 
-fn polymarket_team_tokens(market: &MarketMetadata) -> Option<(String, String)> {
+fn title_has_team(title: &str, team: &str, sport: Sport) -> bool {
+    let Some((_, aliases)) = team_aliases(sport).iter().find(|(code, _)| *code == team) else {
+        return false;
+    };
+    let words: Vec<_> = title
+        .to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    aliases.iter().any(|alias| {
+        let phrase: Vec<_> = alias.split_whitespace().collect();
+        words.windows(phrase.len()).any(|candidate| {
+            candidate
+                .iter()
+                .map(String::as_str)
+                .eq(phrase.iter().copied())
+        })
+    })
+}
+
+fn polymarket_mls_outcome(market: &MarketMetadata, away: &str, home: &str) -> Option<String> {
+    if market.outcome_labels.len() != 2
+        || !market.description.as_deref().is_some_and(|description| {
+            description
+                .to_ascii_lowercase()
+                .contains("first 90 minutes")
+        })
+    {
+        return None;
+    }
+    let event = market.event_title.as_deref()?;
+    if !title_has_team(event, away, Sport::Mls) || !title_has_team(event, home, Sport::Mls) {
+        return None;
+    }
+    let proposition = market.group_item_title.as_deref()?;
+    if proposition.to_ascii_lowercase().starts_with("draw") {
+        return Some("DRAW".to_string());
+    }
+    label_team(proposition, Sport::Mls).map(str::to_string)
+}
+
+fn polymarket_team_tokens(market: &MarketMetadata, sport: Sport) -> Option<(String, String)> {
     let labels = &market.outcome_labels;
     if labels.len() != 2 {
         return None;
     }
-    let first_team = label_team(&labels[0])?;
-    let second_team = label_team(&labels[1])?;
+    let first_team = label_team(&labels[0], sport)?;
+    let second_team = label_team(&labels[1], sport)?;
     if first_team == second_team {
         return None;
     }
@@ -97,18 +294,27 @@ pub fn pair_nfl_markets(
     kalshi: &[MarketMetadata],
     polymarket: &[MarketMetadata],
 ) -> Vec<NflMarketPair> {
+    pair_sports_markets(Sport::Nfl, kalshi, polymarket)
+}
+
+/// Pairs active game-winner contracts using league-specific proposition semantics.
+/// MLS markets are accepted only as explicit regulation (first 90 minutes) propositions.
+pub fn pair_sports_markets(
+    sport: Sport,
+    kalshi: &[MarketMetadata],
+    polymarket: &[MarketMetadata],
+) -> Vec<NflMarketPair> {
     let mut out = Vec::new();
     for km in kalshi
         .iter()
         .filter(|m| m.status == "active" || m.status == "open")
     {
-        let Some((date, away, home, selected)) = kalshi_event_teams(&km.market_id) else {
+        let Some((date, away, home, selected)) = kalshi_event_teams(&km.market_id, sport) else {
             continue;
         };
         let matches: Vec<_> = polymarket
             .iter()
             .filter(|pm| pm.status == "active")
-            .filter(|pm| pm.title.to_ascii_lowercase().contains(" vs") && !pm.title.contains(':'))
             .filter_map(|pm| {
                 let kickoff_ms = pm.game_start_ms?;
                 let kickoff = chrono::DateTime::from_timestamp_millis(kickoff_ms)?;
@@ -123,21 +329,23 @@ pub fn pair_nfl_markets(
                 }) {
                     return None;
                 }
-                let (first_team, second_team) = polymarket_team_tokens(pm)?;
-                let teams_match = (first_team == away && second_team == home)
-                    || (first_team == home && second_team == away);
-                if !teams_match {
-                    return None;
-                }
-                let yes_token = if first_team == selected {
-                    pm.yes_token_id.clone()?
+                let (yes_token, no_token) = if sport == Sport::Mls {
+                    if polymarket_mls_outcome(pm, &away, &home)? != selected {
+                        return None;
+                    }
+                    (pm.yes_token_id.clone()?, pm.no_token_id.clone()?)
                 } else {
-                    pm.no_token_id.clone()?
-                };
-                let no_token = if first_team == selected {
-                    pm.no_token_id.clone()?
-                } else {
-                    pm.yes_token_id.clone()?
+                    let (first_team, second_team) = polymarket_team_tokens(pm, sport)?;
+                    let teams_match = (first_team == away && second_team == home)
+                        || (first_team == home && second_team == away);
+                    if !teams_match {
+                        return None;
+                    }
+                    if first_team == selected {
+                        (pm.yes_token_id.clone()?, pm.no_token_id.clone()?)
+                    } else {
+                        (pm.no_token_id.clone()?, pm.yes_token_id.clone()?)
+                    }
                 };
                 (yes_token != no_token).then_some((pm, kickoff_ms, yes_token, no_token))
             })
@@ -147,6 +355,7 @@ pub fn pair_nfl_markets(
         }
         let (pm, kickoff_ms, yes_token, no_token) = &matches[0];
         out.push(NflMarketPair {
+            sport,
             event_key: format!("{date}-{away}-{home}"),
             kickoff_ms: *kickoff_ms,
             away_team: away,
@@ -154,9 +363,197 @@ pub fn pair_nfl_markets(
             kalshi_market_id: km.market_id.clone(),
             polymarket_market_id: pm.market_id.clone(),
             kalshi_yes_team: selected,
+            outcome_semantics: if sport == Sport::Mls {
+                OutcomeSemantics::RegulationMatchOutcome
+            } else {
+                OutcomeSemantics::TwoWayMatchWinner
+            },
+            settlement_semantics: match sport {
+                Sport::Nfl | Sport::Nba => SettlementSemantics::GameWinnerIncludingOvertime,
+                Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
+                Sport::Mls => SettlementSemantics::RegulationFirstNinetyMinutes,
+            },
             polymarket_yes_token_id: yes_token.clone(),
             polymarket_no_token_id: no_token.clone(),
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strathub_core::{Outcome, Venue};
+
+    fn kalshi(id: &str) -> MarketMetadata {
+        MarketMetadata {
+            venue: Venue::Kalshi,
+            market_id: id.into(),
+            title: id.into(),
+            event_title: None,
+            group_item_title: None,
+            description: None,
+            status: "open".into(),
+            yes_token_id: None,
+            no_token_id: None,
+            outcome_labels: Vec::new(),
+            game_start_ms: None,
+            close_time_ms: None,
+            settled_outcome: None,
+        }
+    }
+
+    fn polymarket(id: &str, away: &str, home: &str, outcomes: Vec<&str>) -> MarketMetadata {
+        MarketMetadata {
+            venue: Venue::Polymarket,
+            market_id: id.into(),
+            title: format!("{away} vs {home}"),
+            event_title: None,
+            group_item_title: None,
+            description: None,
+            status: "active".into(),
+            yes_token_id: Some("yes-home".into()),
+            no_token_id: Some("no-home".into()),
+            outcome_labels: outcomes.into_iter().map(str::to_owned).collect(),
+            game_start_ms: Some(1_797_854_400_000), // 2026-12-21 12:00 UTC
+            close_time_ms: None,
+            settled_outcome: Some(Outcome::Yes),
+        }
+    }
+
+    fn mls_proposition(id: &str, group_item_title: &str) -> MarketMetadata {
+        MarketMetadata {
+            venue: Venue::Polymarket,
+            market_id: id.into(),
+            title: group_item_title.into(),
+            event_title: Some("Austin FC vs. Minnesota United FC".into()),
+            group_item_title: Some(group_item_title.into()),
+            description: Some("This market covers the first 90 minutes of regulation time.".into()),
+            status: "active".into(),
+            yes_token_id: Some(format!("{id}-yes")),
+            no_token_id: Some(format!("{id}-no")),
+            outcome_labels: vec!["Yes".into(), "No".into()],
+            game_start_ms: Some(1_771_707_600_000), // 2026-02-21 21:00 UTC
+            close_time_ms: None,
+            settled_outcome: None,
+        }
+    }
+
+    #[test]
+    fn pairs_two_way_winner_fixtures_for_each_supported_sport() {
+        let cases = [
+            (
+                Sport::Nfl,
+                "KXNFLGAME-26DEC21KCNE-KC",
+                "Kansas City Chiefs",
+                "New England Patriots",
+                "KC",
+                "NE",
+            ),
+            (
+                Sport::Nba,
+                "KXNBAGAME-26DEC21LALPHX-LAL",
+                "Los Angeles Lakers",
+                "Phoenix Suns",
+                "LAL",
+                "PHX",
+            ),
+            (
+                Sport::Nhl,
+                "KXNHLGAME-26DEC21BOSSEA-BOS",
+                "Boston Bruins",
+                "Seattle Kraken",
+                "BOS",
+                "SEA",
+            ),
+        ];
+        for (sport, ticker, away_name, home_name, away_code, home_code) in cases {
+            let kalshi = vec![kalshi(ticker)];
+            let poly = vec![polymarket(
+                "game-1",
+                away_name,
+                home_name,
+                vec![away_name, home_name],
+            )];
+            let pairs = pair_sports_markets(sport, &kalshi, &poly);
+            assert_eq!(pairs.len(), 1, "{sport:?}");
+            assert_eq!(pairs[0].sport, sport);
+            assert_eq!(pairs[0].away_team, away_code);
+            assert_eq!(pairs[0].home_team, home_code);
+            assert_eq!(pairs[0].kalshi_yes_team, away_code);
+            assert_eq!(pairs[0].polymarket_yes_token_id, "yes-home");
+            assert_eq!(
+                pairs[0].outcome_semantics,
+                OutcomeSemantics::TwoWayMatchWinner
+            );
+            let expected_settlement = match sport {
+                Sport::Nfl | Sport::Nba => SettlementSemantics::GameWinnerIncludingOvertime,
+                Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
+                Sport::Mls => unreachable!(),
+            };
+            assert_eq!(pairs[0].settlement_semantics, expected_settlement);
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_three_outcome_soccer_labels_without_explicit_proposition_metadata() {
+        let kalshi = vec![kalshi("KXMLSGAME-26FEB21ATXMIN-ATX")];
+        let poly = vec![polymarket(
+            "game-1",
+            "Austin FC",
+            "Minnesota United",
+            vec!["Austin FC", "Atlanta United", "Draw"],
+        )];
+        assert!(pair_sports_markets(Sport::Mls, &kalshi, &poly).is_empty());
+    }
+
+    #[test]
+    fn matches_mls_yes_no_propositions_to_team_and_draw_regulation_markets() {
+        let kalshi = vec![
+            kalshi("KXMLSGAME-26FEB21ATXMIN-ATX"),
+            kalshi("KXMLSGAME-26FEB21ATXMIN-MIN"),
+            kalshi("KXMLSGAME-26FEB21ATXMIN-TIE"),
+        ];
+        let poly = vec![
+            mls_proposition("atx-win", "Austin FC"),
+            mls_proposition("draw", "Draw (Austin FC vs. Minnesota United FC)"),
+            mls_proposition("min-win", "Minnesota United FC"),
+        ];
+        let pairs = pair_sports_markets(Sport::Mls, &kalshi, &poly);
+        assert_eq!(pairs.len(), 3);
+        for pair in &pairs {
+            assert_eq!(pair.sport, Sport::Mls);
+            assert_eq!(pair.event_key, "26FEB21-ATX-MIN");
+            assert_eq!(
+                pair.outcome_semantics,
+                OutcomeSemantics::RegulationMatchOutcome
+            );
+            assert_eq!(
+                pair.settlement_semantics,
+                SettlementSemantics::RegulationFirstNinetyMinutes
+            );
+            assert_eq!(
+                pair.polymarket_yes_token_id,
+                format!("{}-yes", pair.polymarket_market_id)
+            );
+        }
+        let draw = pairs
+            .iter()
+            .find(|pair| pair.kalshi_yes_team == "DRAW")
+            .unwrap();
+        assert_eq!(draw.polymarket_market_id, "draw");
+        assert_eq!(draw.polymarket_no_token_id, "draw-no");
+    }
+
+    #[test]
+    fn rejects_mls_propositions_without_verified_regulation_rules_or_event_match() {
+        let kalshi = vec![kalshi("KXMLSGAME-26FEB21ATXMIN-ATX")];
+        let mut wrong_rules = mls_proposition("atx-win", "Austin FC");
+        wrong_rules.description = Some("Includes extra time and penalties".into());
+        assert!(pair_sports_markets(Sport::Mls, &kalshi, &[wrong_rules]).is_empty());
+
+        let mut wrong_game = mls_proposition("atx-win", "Austin FC");
+        wrong_game.event_title = Some("Austin FC vs. Atlanta United".into());
+        assert!(pair_sports_markets(Sport::Mls, &kalshi, &[wrong_game]).is_empty());
+    }
 }

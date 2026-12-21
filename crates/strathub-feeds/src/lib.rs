@@ -10,14 +10,19 @@ pub mod polymarket;
 pub mod recorder;
 pub mod replay;
 pub mod retry;
+pub mod sportsbook;
 pub mod types;
 
 pub use error::FeedError;
+pub use game_state::{EspnScoreboard, GameState, GameStateProvider, GameStatus, Sport};
 pub use kalshi::{
     parse_candlesticks_response, parse_markets_response, parse_orderbook_response,
     parse_trades_response, KalshiClient, KalshiPollingFeed, KALSHI_DEFAULT_BASE_URL,
 };
-pub use nfl_discovery::{pair_nfl_markets, NflMarketPair};
+pub use nfl_discovery::{
+    pair_nfl_markets, pair_sports_markets, NflMarketPair, OutcomeSemantics, SettlementSemantics,
+    SportsMarketPair,
+};
 pub use paired::PairedMarketFeed;
 pub use pairs::{MarketPair, PairRegistry};
 pub use polymarket::{

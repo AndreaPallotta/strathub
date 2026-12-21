@@ -9,6 +9,15 @@ pub struct MarketMetadata {
     pub venue: Venue,
     pub market_id: String,
     pub title: String,
+    /// Parent event title, when the venue exposes it (for example a sports matchup).
+    #[serde(default)]
+    pub event_title: Option<String>,
+    /// Specific outcome proposition in a grouped multi-market event, when available.
+    #[serde(default)]
+    pub group_item_title: Option<String>,
+    /// Venue settlement description, retained so adapters can reject mismatched rules.
+    #[serde(default)]
+    pub description: Option<String>,
     pub status: String,
     pub yes_token_id: Option<String>,
     pub no_token_id: Option<String>,

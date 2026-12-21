@@ -56,7 +56,8 @@ struct EngineInner {
     risk_day_start_equity_usd: f64,
 }
 
-fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: bool) {
+/// Removes the depth used by a paper fill from its source quote.
+pub fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: bool) {
     let levels = match (fill.side, complementary) {
         (OrderSide::Buy, false) | (OrderSide::Sell, true) => &mut book.asks,
         (OrderSide::Sell, false) | (OrderSide::Buy, true) => &mut book.bids,
@@ -267,11 +268,16 @@ impl EngineHandle {
         Some(report)
     }
 
-    pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
+    pub fn track_sports_games(&self, games: Vec<strathub_feeds::SportsMarketPair>) {
         self.inner
             .lock()
             .expect("engine mutex poisoned")
             .tracked_games = games.into_iter().map(TrackedGame::new).collect();
+    }
+
+    /// Backward-compatible NFL-specific wrapper for existing callers.
+    pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
+        self.track_sports_games(games);
     }
 
     pub fn update_game_states(
@@ -288,6 +294,13 @@ impl EngineHandle {
             if event_keys.contains(&game.pair.event_key) {
                 game.update(states);
             }
+        }
+    }
+
+    pub fn update_sportsbook_quotes(&self, quotes: &[strathub_feeds::sportsbook::SportsbookQuote]) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        for game in &mut inner.tracked_games {
+            game.update_sportsbook(quotes);
         }
     }
 
@@ -348,6 +361,15 @@ impl EngineHandle {
     pub fn strategies(&self) -> Vec<StrategySummary> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
         inner.strategy_summaries()
+    }
+
+    /// Copies the simulator state for independent offline paper analysis.
+    pub fn fork_paper_simulator(&self) -> ExecutionSimulator {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .simulator
+            .clone()
     }
 
     pub fn total_pnl_usd(&self) -> f64 {

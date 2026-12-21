@@ -6,7 +6,8 @@ use strathub_core::{Fill, MeanReversionMmStrategy};
 use strathub_engine::{
     types::ExecutionReport, EngineConfig, EngineHandle, RiskLimits, ShadowExitSample,
 };
-use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair};
+use strathub_feeds::sportsbook::SportsbookQuote;
+use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 type BundleResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -25,6 +26,11 @@ pub(crate) enum Markets {
         fair_value: bool,
         paper_fills: bool,
     },
+    Sports {
+        pairs: Vec<SportsMarketPair>,
+        fair_value: bool,
+        paper_fills: bool,
+    },
 }
 
 impl Markets {
@@ -39,6 +45,11 @@ impl Markets {
                 pairs,
                 fair_value,
                 paper_fills,
+            }
+            | Self::Sports {
+                pairs,
+                fair_value,
+                paper_fills,
             } => {
                 let engine = EngineHandle::new(config)?;
                 if *fair_value {
@@ -48,7 +59,7 @@ impl Markets {
                         MeanReversionMmStrategy::new("mean_reversion_mm", Default::default())?;
                     engine.register_strategy(Box::new(strategy), true);
                 }
-                engine.track_nfl_games(pairs.clone());
+                engine.track_sports_games(pairs.clone());
                 Ok(engine)
             }
         }
@@ -75,10 +86,12 @@ pub(crate) struct Manifest {
     pub slippage_bps: f64,
     pub kalshi_poll_interval_ms: u64,
     pub markets: Markets,
+    #[serde(default)]
+    pub sportsbook_prior: bool,
 }
 
 impl Manifest {
-    fn engine(&self) -> BundleResult<EngineHandle> {
+    pub(crate) fn engine(&self) -> BundleResult<EngineHandle> {
         let engine = self.markets.engine(EngineConfig {
             initial_cash_usd: self.initial_cash_usd,
             max_exposure_usd: self.max_exposure_usd,
@@ -117,6 +130,9 @@ pub(crate) enum Event {
     GameStates {
         keys: Vec<String>,
         states: Vec<GameState>,
+    },
+    Sportsbook {
+        quotes: Vec<SportsbookQuote>,
     },
     Gap {
         source: String,
@@ -285,6 +301,36 @@ pub(crate) fn inspect(path: &Path) -> BundleResult<String> {
 
 pub(crate) fn replay(path: &Path) -> BundleResult<String> {
     let manifest = read_manifest(path)?;
+    let expected = completed_summary(path)?;
+    let (actual, _) = simulate(path, &manifest, &expected, true)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "run_id": manifest.run_id,
+        "verified": true,
+        "summary": actual,
+    }))?)
+}
+
+pub(crate) fn compare_signals(path: &Path) -> BundleResult<String> {
+    let manifest = read_manifest(path)?;
+    if !manifest.sportsbook_prior {
+        return Err("bundle was recorded without the sportsbook prior".into());
+    }
+    let expected = completed_summary(path)?;
+    let (with_prior, observations) = simulate(path, &manifest, &expected, true)?;
+    if observations == 0 {
+        return Err("bundle contains no matched sportsbook observations".into());
+    }
+    let (scoreboard_only, _) = simulate(path, &manifest, &expected, false)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "run_id": manifest.run_id,
+        "matched_bookmaker_quotes": observations,
+        "delta_mark_to_market_pnl_usd": with_prior.total_pnl_usd - scoreboard_only.total_pnl_usd,
+        "sportsbook_prior": with_prior,
+        "scoreboard_only": scoreboard_only,
+    }))?)
+}
+
+fn completed_summary(path: &Path) -> BundleResult<Summary> {
     let expected = read_summary(path)?.ok_or("bundle is incomplete: summary.json is missing")?;
     if expected.dashboard_controls_changed {
         return Err(
@@ -292,9 +338,19 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
                 .into(),
         );
     }
+    Ok(expected)
+}
+
+fn simulate(
+    path: &Path,
+    manifest: &Manifest,
+    expected: &Summary,
+    verify_recorded: bool,
+) -> BundleResult<(Summary, usize)> {
     let engine = manifest.engine()?;
     let mut entries = 0;
     let mut total_fills = 0;
+    let mut observations = 0;
     for line in timeline(path)? {
         let Entry {
             id,
@@ -322,19 +378,34 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
                             },
                         )
                 });
-                if actual.fills != fills
-                    || actual.error != processing_error
-                    || engine.total_pnl_usd() != pnl_usd
-                    || different_routes
+                if verify_recorded
+                    && (actual.fills != fills
+                        || actual.error != processing_error
+                        || engine.total_pnl_usd() != pnl_usd
+                        || different_routes)
                 {
                     return Err(format!("replay mismatch at timeline entry {id}").into());
+                }
+                if !verify_recorded {
+                    if let Some(error) = actual.error {
+                        return Err(
+                            format!("baseline processing error at entry {id}: {error}").into()
+                        );
+                    }
                 }
                 total_fills += actual.fills.len() as u64;
             }
             Event::GameStates { keys, states } => engine.update_game_states(&keys, &states),
+            Event::Sportsbook { quotes } => {
+                observations += quotes.len();
+                if verify_recorded {
+                    engine.update_sportsbook_quotes(&quotes);
+                }
+            }
             Event::Gap { .. } => {}
             Event::Exit { sample } => {
-                if engine.sample_shadow_exit_at(received_at_ms).as_ref() != Some(&sample) {
+                let actual = engine.sample_shadow_exit_at(received_at_ms);
+                if verify_recorded && actual.as_ref() != Some(&sample) {
                     return Err(format!("exit replay mismatch at timeline entry {id}").into());
                 }
             }
@@ -342,14 +413,10 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
     }
     engine.finish_shadow_session_at(&expected.status, expected.finished_at_ms);
     let actual = Summary::from_engine(&engine, false, entries, total_fills)?;
-    if actual != expected {
+    if verify_recorded && &actual != expected {
         return Err("replay summary differs from recording".into());
     }
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "run_id": manifest.run_id,
-        "verified": true,
-        "summary": actual,
-    }))?)
+    Ok((actual, observations))
 }
 
 pub(crate) struct MarketResult {
@@ -401,6 +468,7 @@ mod tests {
             max_quote_age_ms: 5_000,
             slippage_bps: 50.0,
             kalshi_poll_interval_ms: 1_000,
+            sportsbook_prior: false,
             markets: Markets::Manual {
                 kalshi: "kalshi-game".into(),
                 polymarket: "poly-game".into(),
@@ -449,6 +517,29 @@ mod tests {
         let path = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
         let verified: serde_json::Value = serde_json::from_str(&replay(&path)?)?;
         assert_eq!(verified["verified"], true);
+        let comparison = serde_json::to_value(crate::exit_compare::compare(&path, 0.0, 0)?)?;
+        assert_eq!(comparison["policies"].as_array().unwrap().len(), 3);
+        assert_eq!(comparison["policies"][0]["policy"]["kind"], "hold");
+        assert_eq!(
+            comparison["policies"][1]["policy"]["kind"],
+            "edge_triggered"
+        );
+        assert_eq!(comparison["policies"][2]["policy"]["kind"], "cutoff");
+        assert_eq!(comparison["schema_version"], 1);
+        assert_eq!(comparison["policies"][0]["closed_contracts"], 0.0);
+        assert!(
+            comparison["policies"][2]["closed_contracts"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(
+            comparison["policies"][2]["net_exit_proceeds_usd"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
         let timeline = path.join("timeline.jsonl");
         let text = fs::read_to_string(&timeline)?;
         let first = text.lines().next().unwrap();
@@ -494,6 +585,107 @@ mod tests {
             .expect("risk limit readiness check");
         assert!(!check.passed);
         assert!(check.detail.contains("disabled"));
+        Ok(())
+    }
+
+    #[test]
+    fn compares_sportsbook_and_scoreboard_on_the_same_inputs() -> BundleResult<()> {
+        let now = 1_000_000;
+        let kickoff = now + 60_000;
+        let pair = serde_json::from_value(serde_json::json!({
+            "event_key": "fixture",
+            "away_team": "NYJ",
+            "home_team": "BUF",
+            "kickoff_ms": kickoff,
+            "kalshi_market_id": "kalshi",
+            "kalshi_yes_team": "BUF",
+            "polymarket_market_id": "poly",
+            "polymarket_yes_token_id": "yes",
+            "polymarket_no_token_id": "no"
+        }))?;
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            run_id: String::new(),
+            engine_version: strathub_core::VERSION.to_string(),
+            git_revision: None,
+            started_at_ms: now,
+            duration_ms: 60_000,
+            initial_cash_usd: 1_000.0,
+            max_exposure_usd: 500.0,
+            max_drawdown_pct: 0.25,
+            risk_limits: None,
+            delay_ms: 0,
+            shared_execution_depth: true,
+            max_quote_age_ms: 5_000,
+            slippage_bps: 0.0,
+            kalshi_poll_interval_ms: 1_000,
+            sportsbook_prior: true,
+            markets: Markets::Nfl {
+                pairs: vec![pair],
+                fair_value: true,
+                paper_fills: true,
+            },
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "strathub-sportsbook-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let engine = manifest.engine()?;
+        let mut writer = BundleWriter::create(&temp.join("sportsbook.ndjson.gz"), manifest)?;
+        let keys = vec!["fixture".into()];
+        let states = vec![serde_json::from_value(serde_json::json!({
+            "provider_id": "fixture",
+            "scheduled_start_ms": kickoff,
+            "observed_at_ms": now,
+            "away_team": "NYJ",
+            "home_team": "BUF",
+            "status": "scheduled"
+        }))?];
+        engine.update_game_states(&keys, &states);
+        writer.append(now, Event::GameStates { keys, states })?;
+        let quotes = vec![SportsbookQuote {
+            bookmaker: "draftkings".into(),
+            event_id: "fixture".into(),
+            kickoff_ms: kickoff,
+            away_team: "NYJ".into(),
+            home_team: "BUF".into(),
+            source_at_ms: now - 1,
+            received_at_ms: now,
+            home_probability: 0.72,
+        }];
+        engine.update_sportsbook_quotes(&quotes);
+        writer.append(now, Event::Sportsbook { quotes })?;
+        let mut fills = 0;
+        for received_at_ms in [now + 1, now + 2] {
+            let event = FeedEvent::OrderBookSnapshot(OrderBook::new(
+                Venue::Kalshi,
+                "kalshi",
+                Outcome::Yes,
+                received_at_ms,
+                vec![PriceLevel::new(Price::new(0.44)?, 20.0)?],
+                vec![PriceLevel::new(Price::new(0.60)?, 20.0)?],
+            )?);
+            let result = apply_market(&engine, event.clone(), received_at_ms);
+            fills += result.fills.len() as u64;
+            writer.append(
+                received_at_ms,
+                Event::Market {
+                    event,
+                    source_at_ms: received_at_ms,
+                    fills: result.fills,
+                    execution_reports: Some(result.execution_reports),
+                    pnl_usd: engine.total_pnl_usd(),
+                    processing_error: result.error,
+                },
+            )?;
+        }
+        engine.finish_shadow_session_at("completed", now + 200);
+        let path = writer.finish(Summary::from_engine(&engine, false, 0, fills)?)?;
+        let comparison: serde_json::Value = serde_json::from_str(&compare_signals(&path)?)?;
+        fs::remove_dir_all(temp)?;
+        assert_eq!(comparison["sportsbook_prior"]["fills"], 1);
+        assert_eq!(comparison["scoreboard_only"]["fills"], 0);
         Ok(())
     }
 }

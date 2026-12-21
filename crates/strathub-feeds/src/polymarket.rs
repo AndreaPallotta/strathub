@@ -88,6 +88,12 @@ struct GammaMarketRaw {
     id: String,
     #[serde(default)]
     question: String,
+    #[serde(default, rename = "eventTitle")]
+    event_title: Option<String>,
+    #[serde(default, rename = "groupItemTitle")]
+    group_item_title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     active: bool,
     #[serde(default)]
@@ -155,6 +161,9 @@ pub fn parse_gamma_markets(json: &str) -> Result<Vec<MarketMetadata>, FeedError>
                 venue: Venue::Polymarket,
                 market_id: m.id,
                 title: m.question,
+                event_title: m.event_title,
+                group_item_title: m.group_item_title,
+                description: m.description,
                 status: status.to_string(),
                 yes_token_id: token_ids.first().cloned(),
                 no_token_id: token_ids.get(1).cloned(),
@@ -387,6 +396,28 @@ pub struct PolymarketClient {
     retry: RetryPolicy,
 }
 
+fn sports_series_id(sports: &Value, league: &str) -> Option<String> {
+    sports.as_array()?.iter().find_map(|item| {
+        let matches = item
+            .get("sport")
+            .or_else(|| item.get("slug"))
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case(league));
+        if !matches {
+            return None;
+        }
+        item.get("series")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("seriesId").and_then(Value::as_str))
+            .map(str::to_string)
+            .or_else(|| {
+                item.get("seriesId")
+                    .and_then(Value::as_u64)
+                    .map(|id| id.to_string())
+            })
+    })
+}
+
 impl PolymarketClient {
     pub fn new() -> Result<Self, FeedError> {
         Self::with_urls(
@@ -437,23 +468,31 @@ impl PolymarketClient {
         &self,
         limit: usize,
     ) -> Result<Vec<MarketMetadata>, FeedError> {
+        self.list_sports_game_markets(crate::Sport::Nfl, limit)
+            .await
+    }
+
+    /// Discovers active two-way game winner markets for a supported league.
+    pub async fn list_sports_game_markets(
+        &self,
+        sport: crate::Sport,
+        limit: usize,
+    ) -> Result<Vec<MarketMetadata>, FeedError> {
         let limit = limit.clamp(1, 50);
         let sports_url = format!("{}/sports", self.gamma_url);
         let sports_body =
             get_text_with_retry(&self.http, Venue::Polymarket, &sports_url, &self.retry).await?;
         let sports: Value =
             serde_json::from_str(&sports_body).map_err(|e| FeedError::Json(e.to_string()))?;
-        let series = sports
-            .as_array()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.get("sport").and_then(Value::as_str) == Some("nfl"))
-            })
-            .and_then(|item| item.get("series").and_then(Value::as_str))
-            .ok_or_else(|| {
-                FeedError::SchemaDrift("Polymarket sports metadata has no NFL series".into())
-            })?;
+        let league = match sport {
+            crate::Sport::Nfl => "nfl",
+            crate::Sport::Nba => "nba",
+            crate::Sport::Nhl => "nhl",
+            crate::Sport::Mls => "mls",
+        };
+        let series = sports_series_id(&sports, league).ok_or_else(|| {
+            FeedError::SchemaDrift(format!("Polymarket sports metadata has no {league} series"))
+        })?;
         let mut markets = Vec::new();
         for offset in (0..200).step_by(limit) {
             let url = format!(
@@ -471,6 +510,7 @@ impl PolymarketClient {
                 let Some(slug) = event.get("slug").and_then(Value::as_str) else {
                     continue;
                 };
+                let event_title = event.get("title").cloned().unwrap_or(Value::Null);
                 for market in event
                     .get("markets")
                     .and_then(Value::as_array)
@@ -484,6 +524,7 @@ impl PolymarketClient {
                     {
                         let mut market = market.clone();
                         market["gameStartTime"] = Value::String(start.into());
+                        market["eventTitle"] = event_title.clone();
                         markets.push(market);
                     }
                 }
@@ -688,5 +729,57 @@ impl MarketFeed for PolymarketWsFeed {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sports_metadata_tests {
+    use super::{parse_gamma_markets, sports_series_id};
+    use serde_json::json;
+
+    #[test]
+    fn resolves_legacy_and_current_sports_series_fields() {
+        let legacy = json!([
+            {"sport": "nfl", "series": "nfl-series"},
+            {"sport": "nba", "series": "nba-series"}
+        ]);
+        assert_eq!(
+            sports_series_id(&legacy, "nba").as_deref(),
+            Some("nba-series")
+        );
+
+        let current = json!([
+            {"slug": "nfl", "seriesId": 101},
+            {"slug": "nba", "seriesId": 10345},
+            {"slug": "nhl", "seriesId": "202"},
+            {"slug": "mls", "series": "mls-season"}
+        ]);
+        assert_eq!(sports_series_id(&current, "nfl").as_deref(), Some("101"));
+        assert_eq!(sports_series_id(&current, "nba").as_deref(), Some("10345"));
+        assert_eq!(sports_series_id(&current, "nhl").as_deref(), Some("202"));
+        assert_eq!(
+            sports_series_id(&current, "mls").as_deref(),
+            Some("mls-season")
+        );
+    }
+
+    #[test]
+    fn retains_sports_event_and_settlement_proposition_metadata() {
+        let markets = parse_gamma_markets(
+            r#"[{"id":"mls-yes-no","question":"Austin FC","eventTitle":"Austin FC vs. Minnesota United FC","groupItemTitle":"Austin FC","description":"This market covers the first 90 minutes of regulation time.","active":true,"closed":false,"outcomes":["Yes","No"],"clobTokenIds":["yes-token","no-token"]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            markets[0].event_title.as_deref(),
+            Some("Austin FC vs. Minnesota United FC")
+        );
+        assert_eq!(markets[0].group_item_title.as_deref(), Some("Austin FC"));
+        assert!(markets[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("first 90 minutes"));
+        assert_eq!(markets[0].yes_token_id.as_deref(), Some("yes-token"));
+        assert_eq!(markets[0].no_token_id.as_deref(), Some("no-token"));
     }
 }

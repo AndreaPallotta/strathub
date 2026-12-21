@@ -123,6 +123,38 @@ A missing summary means the bundle did not finalize. Replay reports a mismatch
 or an unsupported session explicitly, including sessions with dashboard control
 changes during recording.
 
+To compare exit policies on a completed paper capture, run:
+
+```sh
+cargo run -p strathub-cli -- compare-run data/shadow/<capture>.ndjson.gz.bundle --edge-profit-usd 2 --cutoff-seconds-before-end 300
+```
+
+The JSON report compares the original hold path, a sampled executable full-close
+profit threshold, and a time cutoff. All paths start from the captured strategy
+fills. Extra liquidation uses remaining bid depth, the configured quote age and
+slippage, and the run's venue fee schedules. After the exit, the counterfactual
+stops applying new strategy fills and continues to mark or settle residual
+positions. The report includes net exit proceeds and the value of unsold contracts.
+
+Use `--sportsbook-prior` with `--mode nfl-paper` to opt in to an NFL
+pregame prior from DraftKings via [The Odds API](https://the-odds-api.com/liveapi/guides/v4/).
+Set `ODDS_API_KEY` in your local environment before running. The session polls
+once a minute until the tracked NFL kickoffs. It uses complete two-outcome
+moneylines observed in the last five minutes and falls back to the equal-team
+prior when a quote is missing, stale, or ambiguous. In-game fair value continues
+to use the scoreboard. Capture files include source and receipt timestamps and
+normalized probabilities.
+
+```sh
+cargo run -p strathub-cli -- shadow --mode nfl-paper --sportsbook-prior
+cargo run -p strathub-cli -- compare-signals data/shadow/<capture>.ndjson.gz.bundle
+```
+
+The comparison first verifies the original paper run, then changes only whether
+the replay sees the sportsbook observations. It reports mark-to-market PnL,
+fees and fill counts for both runs. Use held-out game results for evaluation
+across sessions.
+
 The initial fair-value model assumes equally strong teams before kickoff. During
 regulation it applies a logistic curve to the score margin, scaled by
 `3 + 6 × sqrt(seconds remaining / 3600)`. It treats the outcomes as complements

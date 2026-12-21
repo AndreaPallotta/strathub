@@ -5,6 +5,38 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
+/// League identity shared by scoreboard and market adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sport {
+    Nfl,
+    Nba,
+    Nhl,
+    Mls,
+}
+
+impl Sport {
+    pub const ALL: [Self; 4] = [Self::Nfl, Self::Nba, Self::Nhl, Self::Mls];
+
+    pub const fn kalshi_game_series(self) -> &'static str {
+        match self {
+            Self::Nfl => "KXNFLGAME",
+            Self::Nba => "KXNBAGAME",
+            Self::Nhl => "KXNHLGAME",
+            Self::Mls => "KXMLSGAME",
+        }
+    }
+
+    pub const fn espn_path(self) -> &'static str {
+        match self {
+            Self::Nfl => "football/nfl",
+            Self::Nba => "basketball/nba",
+            Self::Nhl => "hockey/nhl",
+            Self::Mls => "soccer/usa.1",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GameStatus {
@@ -16,6 +48,8 @@ pub enum GameStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
+    #[serde(default = "default_sport")]
+    pub sport: Sport,
     pub provider_id: String,
     pub scheduled_start_ms: i64,
     pub observed_at_ms: i64,
@@ -35,6 +69,29 @@ pub trait GameStateProvider: Send + Sync {
 
 pub struct EspnNflScoreboard(reqwest::Client);
 
+pub struct EspnScoreboard {
+    client: reqwest::Client,
+    sport: Sport,
+}
+
+fn default_sport() -> Sport {
+    Sport::Nfl
+}
+
+impl EspnScoreboard {
+    pub fn new(sport: Sport) -> Result<Self, FeedError> {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map(|client| Self { client, sport })
+            .map_err(|error| FeedError::Http(error.to_string()))
+    }
+
+    pub fn sport(&self) -> Sport {
+        self.sport
+    }
+}
+
 impl EspnNflScoreboard {
     pub fn new() -> Result<Self, FeedError> {
         reqwest::Client::builder()
@@ -48,10 +105,26 @@ impl EspnNflScoreboard {
 #[async_trait]
 impl GameStateProvider for EspnNflScoreboard {
     async fn scoreboard(&self, date: NaiveDate) -> Result<Vec<GameState>, FeedError> {
+        EspnScoreboard {
+            client: self.0.clone(),
+            sport: Sport::Nfl,
+        }
+        .scoreboard(date)
+        .await
+    }
+}
+
+#[async_trait]
+impl GameStateProvider for EspnScoreboard {
+    async fn scoreboard(&self, date: NaiveDate) -> Result<Vec<GameState>, FeedError> {
         let dates = date.format("%Y%m%d").to_string();
+        let url = format!(
+            "https://site.api.espn.com/apis/site/v2/sports/{}/scoreboard",
+            self.sport.espn_path()
+        );
         let response = self
-            .0
-            .get("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard")
+            .client
+            .get(url)
             .query(&[("dates", dates.as_str()), ("limit", "100")])
             .send()
             .await
@@ -68,12 +141,12 @@ impl GameStateProvider for EspnNflScoreboard {
         let observed_at_ms = Utc::now().timestamp_millis();
         Ok(events
             .iter()
-            .filter_map(|event| parse_game(event, observed_at_ms))
+            .filter_map(|event| parse_game(event, observed_at_ms, self.sport))
             .collect())
     }
 }
 
-fn parse_game(event: &Value, observed_at_ms: i64) -> Option<GameState> {
+fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Option<GameState> {
     let date = event["date"].as_str()?;
     let scheduled_start_ms = DateTime::parse_from_rfc3339(date)
         .map(|date| date.timestamp_millis())
@@ -94,13 +167,9 @@ fn parse_game(event: &Value, observed_at_ms: i64) -> Option<GameState> {
     let team = |side: &Value| {
         let code = side["team"]["abbreviation"].as_str()?;
         Some(
-            match code {
-                "WSH" => "WAS",
-                "JAX" => "JAC",
-                "LVR" => "LV",
-                other => other,
-            }
-            .to_owned(),
+            crate::nfl_discovery::label_team(code, sport)
+                .unwrap_or(code)
+                .to_owned(),
         )
     };
     let status = &competition["status"];
@@ -117,6 +186,7 @@ fn parse_game(event: &Value, observed_at_ms: i64) -> Option<GameState> {
         (minutes <= 15 && seconds < 60).then_some(minutes * 60 + seconds)
     });
     Some(GameState {
+        sport,
         provider_id: event["id"].as_str()?.into(),
         scheduled_start_ms,
         observed_at_ms,
@@ -128,4 +198,51 @@ fn parse_game(event: &Value, observed_at_ms: i64) -> Option<GameState> {
         away_score: away["score"].as_str().and_then(|score| score.parse().ok()),
         home_score: home["score"].as_str().and_then(|score| score.parse().ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoreboard_paths_and_game_states_cover_all_supported_sports() {
+        let expected_paths = [
+            (Sport::Nfl, "football/nfl"),
+            (Sport::Nba, "basketball/nba"),
+            (Sport::Nhl, "hockey/nhl"),
+            (Sport::Mls, "soccer/usa.1"),
+        ];
+        let event = serde_json::json!({
+            "id": "event-1",
+            "date": "2026-12-21T12:00Z",
+            "competitions": [{
+                "competitors": [
+                    {"homeAway": "away", "team": {"abbreviation": "AWY"}, "score": "2"},
+                    {"homeAway": "home", "team": {"abbreviation": "HME"}, "score": "1"}
+                ],
+                "status": {"type": {"name": "STATUS_IN_PROGRESS"}, "period": 1, "displayClock": "10:00"}
+            }]
+        });
+        for (sport, path) in expected_paths {
+            assert_eq!(sport.espn_path(), path);
+            let state = parse_game(&event, 42, sport).expect("valid scoreboard fixture");
+            assert_eq!(state.sport, sport);
+            assert_eq!(state.away_team, "AWY");
+            assert_eq!(state.home_team, "HME");
+            assert_eq!(state.away_score, Some(2));
+            assert_eq!(state.home_score, Some(1));
+        }
+        assert_eq!(
+            crate::nfl_discovery::label_team("WSH", Sport::Nfl),
+            Some("WAS")
+        );
+        assert_eq!(
+            crate::nfl_discovery::label_team("GS", Sport::Nba),
+            Some("GSW")
+        );
+        assert_eq!(
+            crate::nfl_discovery::label_team("LA", Sport::Nhl),
+            Some("LAK")
+        );
+    }
 }
