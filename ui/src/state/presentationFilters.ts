@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { PnlPoint } from '../types/engine';
 
 const STORAGE_KEY = 'strathub_presentation_filters';
 
@@ -118,4 +119,15 @@ export function matchesPnlLeague(
   const [knownSport] = known;
   const sport = knownSport ?? strategyLeague(strategyId);
   return sport !== null && leagues.includes(sport);
+}
+
+export function pnlSeriesForStrategy(
+  id: string,
+  onlyStrategyId: string | undefined,
+  strategyPnl: Record<string, PnlPoint[]>,
+  portfolioPnl: PnlPoint[],
+): PnlPoint[] {
+  const points = strategyPnl[id];
+  if (points?.length) return points;
+  return id === onlyStrategyId ? portfolioPnl : [];
 }

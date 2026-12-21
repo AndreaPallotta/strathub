@@ -5,7 +5,7 @@ import ReactApexChart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
-import { matchesPnlLeague, usePresentationFilters } from '../../state/presentationFilters';
+import { matchesPnlLeague, pnlSeriesForStrategy, usePresentationFilters } from '../../state/presentationFilters';
 
 type TimeRange = 'all' | '5m' | '1h' | '1d';
 const TIME_RANGES: TimeRange[] = ['all', '5m', '1h', '1d'];
@@ -45,12 +45,12 @@ export function PnlPanel() {
     return strategies.find((s) => s.id === selectedStrategyId);
   }, [strategies, selectedStrategyId]);
 
-  const hasStrategySeries = Boolean(
-    selectedStrategyId && strategyPnl[selectedStrategyId]?.length
-  );
-  const activeSeriesData = hasStrategySeries
-    ? strategyPnl[selectedStrategyId!]
-    : pnlSeries;
+  const onlyStrategyId = strategies.length === 1 ? strategies[0].id : undefined;
+  const selectedSeries = selectedStrategyId
+    ? pnlSeriesForStrategy(selectedStrategyId, onlyStrategyId, strategyPnl, pnlSeries)
+    : [];
+  const hasStrategySeries = selectedSeries.length > 0;
+  const activeSeriesData = hasStrategySeries ? selectedSeries : pnlSeries;
 
   const filtered = useMemo(() => {
     const windowMs = rangeToMs(range);
@@ -98,7 +98,7 @@ export function PnlPanel() {
     .map((strategy) => strategy.id);
   const scopedSeries = hasPresentationFilters
     ? filteredStrategyIds.flatMap((id) => {
-      const data = strategyPnl[id] ?? [];
+      const data = pnlSeriesForStrategy(id, onlyStrategyId, strategyPnl, pnlSeries);
       if (data.length === 0) return [];
       const windowMs = rangeToMs(range);
       const latestTimestamp = data.at(-1)?.t;
@@ -197,7 +197,7 @@ export function PnlPanel() {
 
         {hasPresentationFilters && (
           <Text size="xs" c="dimmed">
-            Filtered PnL uses per-strategy series. Mixed-league strategies are omitted because the engine does not split their PnL by league.
+            Filtered PnL shows the available strategy series. League filters omit strategies whose PnL spans multiple leagues.
           </Text>
         )}
 
