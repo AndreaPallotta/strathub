@@ -36,6 +36,10 @@ async fn get_health() -> Json<Value> {
     Json(json!({ "status": "ok", "mode": "paper" }))
 }
 
+async fn get_risk_readiness(State(engine): State<EngineHandle>) -> Json<crate::DemoReadiness> {
+    Json(engine.demo_readiness())
+}
+
 async fn get_snapshot(State(engine): State<EngineHandle>) -> impl IntoResponse {
     Json(engine.snapshot())
 }
@@ -256,6 +260,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
     Router::new()
         .route("/api/version", get(get_version))
         .route("/api/health", get(get_health))
+        .route("/api/risk/readiness", get(get_risk_readiness))
         .route("/api/snapshot", get(get_snapshot))
         .route("/api/nfl-candidates", get(get_nfl_candidates))
         .route("/api/shadow-exits", get(get_shadow_exits))
