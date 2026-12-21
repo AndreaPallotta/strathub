@@ -1,7 +1,7 @@
 import { Card, Text, Group, SegmentedControl, Stack, Badge, Button } from '@mantine/core';
 import { IconX } from '@tabler/icons-react';
 import { useEngineStore } from '../../state/engineStore';
-import ReactApexChart from 'react-apexcharts';
+import ReactApexChart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';

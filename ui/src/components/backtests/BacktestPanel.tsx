@@ -18,7 +18,7 @@ import {
 import { notifications } from '@mantine/notifications';
 import { IconPrinter } from '@tabler/icons-react';
 import { useState, useMemo, useEffect } from 'react';
-import Chart from 'react-apexcharts';
+import Chart from '../charts/LazyChart';
 import type { ApexOptions } from 'apexcharts';
 import { useEngineStore } from '../../state/engineStore';
 import { runBacktest } from '../../api/engine';
