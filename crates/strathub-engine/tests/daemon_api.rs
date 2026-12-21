@@ -94,6 +94,16 @@ async fn replay_uses_paired_market_ids_and_generates_paper_fills() {
     let snapshot = engine.snapshot();
     assert_eq!(events, 4_673);
     assert!(!snapshot.recent_fills.is_empty());
+    assert!(!snapshot.recent_execution_reports.is_empty());
+    assert!(snapshot
+        .recent_execution_reports
+        .iter()
+        .any(|report| report.status == "filled"));
+    assert!(snapshot.recent_execution_reports.iter().all(|report| {
+        report.requested_quantity > 0.0
+            && report.filled_quantity <= report.requested_quantity
+            && report.latency_ms < 1_000
+    }));
     assert_ne!(snapshot.total_pnl_usd, 0.0);
 }
 

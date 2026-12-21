@@ -3,8 +3,8 @@ use crate::nfl_fair::{Candidate, Inputs, NflFair, STRATEGY_ID};
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
 use crate::types::{
-    EngineConfig, EngineEvent, EngineSnapshot, LogEntry, ShadowSessionStatus, StrategySummary,
-    TradingMode,
+    EngineConfig, EngineEvent, EngineSnapshot, ExecutionReport, LogEntry, ShadowSessionStatus,
+    StrategySummary, TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
 use std::collections::{BTreeMap, VecDeque};
@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use strathub_core::{
     BacktestConfig, CoreError, CrossVenueArbStrategy, DrawdownKillSwitch, ExecutionSimulator,
-    FeeSchedule, Fill, MeanReversionMmStrategy, OrderBook, Outcome, PositionKey, Strategy,
-    StrategyContext, StrategyParams, Venue,
+    FeeSchedule, Fill, MeanReversionMmStrategy, OrderBook, OrderSide, Outcome, PositionKey,
+    Strategy, StrategyContext, StrategyParams, Venue,
 };
 use strathub_feeds::{FeedError, FeedEvent, MarketFeed};
 use tokio::sync::broadcast;
 
 const MAX_RECENT_FILLS: usize = 200;
 const MAX_RECENT_LOGS: usize = 300;
+const MAX_RECENT_EXECUTION_REPORTS: usize = 200;
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 struct RegisteredStrategy {
@@ -32,12 +33,16 @@ struct EngineInner {
     config: EngineConfig,
     running: bool,
     events_processed: u64,
+    control_revision: u64,
     simulator: ExecutionSimulator,
     kill_switch: DrawdownKillSwitch,
     strategies: BTreeMap<String, RegisteredStrategy>,
     latest_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
+    execution_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
+    shared_execution_depth: bool,
     recent_fills: VecDeque<Fill>,
     recent_logs: VecDeque<LogEntry>,
+    recent_execution_reports: VecDeque<ExecutionReport>,
     monitor: ProcessMonitor,
     shadow_session: Option<ShadowSessionStatus>,
     shadow_exits: VecDeque<ShadowExitSample>,
@@ -48,11 +53,32 @@ struct EngineInner {
     shadow_slippage_bps: f64,
 }
 
+fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: bool) {
+    let levels = match (fill.side, complementary) {
+        (OrderSide::Buy, false) | (OrderSide::Sell, true) => &mut book.asks,
+        (OrderSide::Sell, false) | (OrderSide::Buy, true) => &mut book.bids,
+    };
+    let mut remaining = fill.filled_quantity;
+    for level in levels.iter_mut() {
+        let consumed = remaining.min(level.size);
+        level.size -= consumed;
+        remaining -= consumed;
+        if remaining <= 1e-9 {
+            break;
+        }
+    }
+    levels.retain(|level| level.size > 1e-9);
+}
+
 impl EngineInner {
     fn sample_shadow_exit(&mut self, timestamp_ms: i64) {
         let sample = shadow_exits::estimate(
             &self.simulator,
-            &self.latest_books,
+            if self.shared_execution_depth {
+                &self.execution_books
+            } else {
+                &self.latest_books
+            },
             timestamp_ms,
             self.shadow_execution_delay_ms,
             self.shadow_max_quote_age_ms,
@@ -62,6 +88,13 @@ impl EngineInner {
             self.shadow_exits.pop_front();
         }
         self.shadow_exits.push_back(sample);
+    }
+
+    fn push_execution_report(&mut self, report: &ExecutionReport) {
+        if self.recent_execution_reports.len() >= MAX_RECENT_EXECUTION_REPORTS {
+            self.recent_execution_reports.pop_front();
+        }
+        self.recent_execution_reports.push_back(report.clone());
     }
 
     fn push_log(&mut self, level: &str, message: impl Into<String>) -> LogEntry {
@@ -116,12 +149,16 @@ impl EngineHandle {
                 config,
                 running: true,
                 events_processed: 0,
+                control_revision: 0,
                 simulator,
                 kill_switch,
                 strategies: BTreeMap::new(),
                 latest_books: BTreeMap::new(),
+                execution_books: BTreeMap::new(),
+                shared_execution_depth: true,
                 recent_fills: VecDeque::new(),
                 recent_logs: VecDeque::new(),
+                recent_execution_reports: VecDeque::new(),
                 monitor: ProcessMonitor::new(),
                 shadow_session: None,
                 shadow_exits: VecDeque::new(),
@@ -296,6 +333,12 @@ impl EngineHandle {
         inner.strategy_summaries()
     }
 
+    pub fn total_pnl_usd(&self) -> f64 {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        let ledger = inner.simulator.ledger();
+        ledger.equity_usd() - ledger.initial_cash_usd()
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         let metrics = inner.monitor.sample();
@@ -322,8 +365,17 @@ impl EngineHandle {
             positions: ledger.all_positions().into_iter().cloned().collect(),
             recent_fills: inner.recent_fills.iter().cloned().collect(),
             recent_logs: inner.recent_logs.iter().cloned().collect(),
+            recent_execution_reports: inner.recent_execution_reports.iter().cloned().collect(),
             metrics,
         }
+    }
+
+    /// Allows offline replay to reproduce captures from before shared depth accounting.
+    pub fn set_shared_execution_depth(&self, enabled: bool) {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .shared_execution_depth = enabled;
     }
 
     pub fn configure_shadow_execution(
@@ -339,10 +391,14 @@ impl EngineHandle {
     }
 
     pub fn start_shadow_session(&self, duration_ms: u64) {
+        self.start_shadow_session_at(duration_ms, chrono::Utc::now().timestamp_millis());
+    }
+
+    pub fn start_shadow_session_at(&self, duration_ms: u64, started_at_ms: i64) {
         let session = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             let session = ShadowSessionStatus {
-                started_at_ms: chrono::Utc::now().timestamp_millis(),
+                started_at_ms,
                 duration_ms,
                 status: "running".to_string(),
                 feed_events: 0,
@@ -367,6 +423,10 @@ impl EngineHandle {
     }
 
     pub fn finish_shadow_session(&self, status: &str) {
+        self.finish_shadow_session_at(status, chrono::Utc::now().timestamp_millis());
+    }
+
+    pub fn finish_shadow_session_at(&self, status: &str, completed_at_ms: i64) {
         let session = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             let ledger = inner.simulator.ledger();
@@ -374,7 +434,6 @@ impl EngineHandle {
             let final_realized_pnl_usd = ledger.total_realized_pnl_usd();
             let final_unrealized_pnl_usd = ledger.total_unrealized_pnl_usd();
             let total_fees_usd = ledger.total_fees_usd();
-            let completed_at_ms = chrono::Utc::now().timestamp_millis();
             let Some(session) = inner.shadow_session.as_mut() else {
                 return;
             };
@@ -393,14 +452,20 @@ impl EngineHandle {
     }
 
     pub fn sample_shadow_exit(&self) {
+        self.sample_shadow_exit_at(chrono::Utc::now().timestamp_millis());
+    }
+
+    pub fn sample_shadow_exit_at(&self, timestamp_ms: i64) -> Option<ShadowExitSample> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         if inner
             .shadow_session
             .as_ref()
             .is_some_and(|session| session.status == "running")
         {
-            inner.sample_shadow_exit(chrono::Utc::now().timestamp_millis());
+            inner.sample_shadow_exit(timestamp_ms);
+            return inner.shadow_exits.back().cloned();
         }
+        None
     }
 
     pub fn shadow_exit_comparison(&self) -> Option<ShadowExitComparison> {
@@ -432,8 +497,17 @@ impl EngineHandle {
             .collect()
     }
 
+    /// Identifies dashboard changes that affect the execution path.
+    pub fn control_revision(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .control_revision
+    }
+
     pub fn set_running(&self, running: bool) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.control_revision += u64::from(inner.running != running);
         inner.running = running;
         let halted = inner.kill_switch.is_halted();
         let reason = inner.kill_switch.trigger_reason().map(str::to_string);
@@ -471,6 +545,7 @@ impl EngineHandle {
                 EngineInner::strategy_summary(reg)
             }
         };
+        inner.control_revision += 1;
         let entry = inner.push_log(
             "INFO",
             format!(
@@ -503,6 +578,7 @@ impl EngineHandle {
             .update_params(params)
             .map_err(|e| e.to_string())?;
         let summary = EngineInner::strategy_summary(reg);
+        inner.control_revision += 1;
         let entry = inner.push_log("INFO", format!("updated isolated params for '{id}'"));
         drop(inner);
         let _ = self.events_tx.send(EngineEvent::StrategyStatus {
@@ -515,6 +591,7 @@ impl EngineHandle {
     pub fn trigger_kill_switch(&self, reason: String) {
         let (running, webhook_cfg, entry) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            inner.control_revision += 1;
             inner.kill_switch.trigger_manual(reason.clone());
             let entry = inner.push_log("CRITICAL", format!("kill switch engaged: {reason}"));
             (inner.running, inner.config.webhook.clone(), entry)
@@ -533,6 +610,7 @@ impl EngineHandle {
         let (running, entry) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             let eq = inner.simulator.ledger().equity_usd();
+            inner.control_revision += 1;
             inner.kill_switch.reset(eq);
             let entry = inner.push_log("INFO", "kill switch reset");
             (inner.running, entry)
@@ -569,10 +647,36 @@ impl EngineHandle {
 
     /// Processes a single normalized feed event through enabled strategies and the simulator.
     pub fn process_feed_event(&self, event: FeedEvent) -> Result<Vec<Fill>, CoreError> {
-        let (emitted_fills, emitted_settlements, emitted_positions, kill_alert, pnl_event) = {
+        self.process_feed_event_at(event, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Evaluates freshness and delayed intents on the supplied receipt clock.
+    pub fn process_feed_event_at(
+        &self,
+        event: FeedEvent,
+        received_at_ms: i64,
+    ) -> Result<Vec<Fill>, CoreError> {
+        self.process_feed_event_with_reports_at(event, received_at_ms)
+            .map(|(fills, _)| fills)
+    }
+
+    /// Evaluates a feed input and returns every execution attempt from that input.
+    pub fn process_feed_event_with_reports_at(
+        &self,
+        event: FeedEvent,
+        received_at_ms: i64,
+    ) -> Result<(Vec<Fill>, Vec<ExecutionReport>), CoreError> {
+        let (
+            emitted_fills,
+            emitted_settlements,
+            emitted_positions,
+            execution_reports,
+            kill_alert,
+            pnl_event,
+        ) = {
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
             if !inner.running {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
             inner.events_processed += 1;
             if let Some(session) = inner.shadow_session.as_mut() {
@@ -583,13 +687,13 @@ impl EngineHandle {
             let mut fills = Vec::new();
             let mut settlements = Vec::new();
             let mut positions = Vec::new();
+            let mut execution_reports = Vec::new();
 
             let ts = match event {
                 FeedEvent::OrderBookSnapshot(book) => {
-                    inner.latest_books.insert(
-                        (book.venue, book.market_id.clone(), book.outcome),
-                        book.clone(),
-                    );
+                    let key = (book.venue, book.market_id.clone(), book.outcome);
+                    inner.latest_books.insert(key.clone(), book.clone());
+                    inner.execution_books.insert(key, book.clone());
                     inner.simulator.update_mark(&book);
                     let ids: Vec<String> = inner
                         .strategies
@@ -631,7 +735,7 @@ impl EngineHandle {
                                 games: &inner.tracked_games,
                                 books: &inner.latest_books,
                                 simulator: &inner.simulator,
-                                now_ms: chrono::Utc::now().timestamp_millis(),
+                                now_ms: received_at_ms,
                                 delay_ms: inner.shadow_execution_delay_ms,
                                 max_age_ms: inner.shadow_max_quote_age_ms,
                                 slippage_bps: inner.shadow_slippage_bps,
@@ -640,36 +744,68 @@ impl EngineHandle {
                         }
                     }
                     for intent in intents {
-                        let target = inner
-                            .latest_books
-                            .get(&(intent.venue, intent.market_id.clone(), intent.outcome))
-                            .cloned()
-                            .or_else(|| {
-                                inner
-                                    .latest_books
-                                    .get(&(
-                                        intent.venue,
-                                        intent.market_id.clone(),
-                                        intent.outcome.complement(),
-                                    ))
-                                    .map(OrderBook::complement_book)
-                            });
+                        let attempt_started = std::time::Instant::now();
+                        let mut source = (intent.venue, intent.market_id.clone(), intent.outcome);
+                        if !inner.execution_books.contains_key(&source) {
+                            source.2 = intent.outcome.complement();
+                        }
+                        let complementary = source.2 != intent.outcome;
+                        let target = inner.execution_books.get(&source).map(|book| {
+                            if complementary {
+                                book.complement_book()
+                            } else {
+                                book.clone()
+                            }
+                        });
+                        let mut report = ExecutionReport {
+                            feed_event_index: inner.events_processed,
+                            strategy_id: intent.strategy_id.clone(),
+                            venue: intent.venue,
+                            market_id: intent.market_id.clone(),
+                            outcome: intent.outcome,
+                            side: intent.side,
+                            requested_quantity: intent.quantity,
+                            filled_quantity: 0.0,
+                            vwap_price: None,
+                            status: "rejected".to_string(),
+                            rejection_reason: Some("matching order book unavailable".to_string()),
+                            quote_age_ms: 0,
+                            quote_timestamp_ms: target.as_ref().map(|book| book.timestamp_ms),
+                            complementary_book: target.is_some() && complementary,
+                            intent_reason: intent.reason.clone(),
+                            latency_ms: 0,
+                            exposure_after_usd: inner
+                                .simulator
+                                .ledger()
+                                .strategy_exposure_usd(&intent.strategy_id),
+                        };
                         if let Some(exec_book) = target {
                             let is_shadow = inner
                                 .shadow_session
                                 .as_ref()
                                 .is_some_and(|s| s.status == "running");
-                            let quote_age_ms = chrono::Utc::now()
-                                .timestamp_millis()
-                                .saturating_sub(exec_book.timestamp_ms)
-                                .max(0) as u64;
+                            let quote_age_ms =
+                                received_at_ms.saturating_sub(exec_book.timestamp_ms).max(0) as u64;
                             let effective_age =
                                 quote_age_ms.saturating_add(inner.shadow_execution_delay_ms);
+                            report.quote_age_ms = quote_age_ms;
                             if is_shadow && effective_age > inner.shadow_max_quote_age_ms {
                                 if let Some(session) = inner.shadow_session.as_mut() {
                                     session.stale_opportunities =
                                         session.stale_opportunities.saturating_add(1);
                                 }
+                                report.status = "skipped_stale".to_string();
+                                report.rejection_reason = Some(format!(
+                                    "quote age {effective_age}ms exceeds {}ms limit",
+                                    inner.shadow_max_quote_age_ms
+                                ));
+                                report.latency_ms = attempt_started
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX))
+                                    as u64;
+                                inner.push_execution_report(&report);
+                                execution_reports.push(report);
                                 continue;
                             }
                             let mut assumed_intent = intent.clone();
@@ -689,48 +825,83 @@ impl EngineHandle {
                                         strathub_core::Price::new(adjusted).ok();
                                 }
                             }
-                            if let Ok(Some(fill)) =
-                                inner.simulator.execute(&assumed_intent, &exec_book)
-                            {
-                                if is_shadow {
-                                    if let Some(session) = inner.shadow_session.as_mut() {
-                                        let reference = exec_book
-                                            .mid_price()
-                                            .or(intent.limit_price)
-                                            .unwrap_or(fill.vwap_price);
-                                        let adverse = match fill.side {
-                                            strathub_core::OrderSide::Buy => {
-                                                fill.vwap_price.value() - reference.value()
-                                            }
-                                            strathub_core::OrderSide::Sell => {
-                                                reference.value() - fill.vwap_price.value()
-                                            }
+                            match inner.simulator.execute(&assumed_intent, &exec_book) {
+                                Ok(Some(fill)) => {
+                                    if inner.shared_execution_depth {
+                                        if let Some(book) = inner.execution_books.get_mut(&source) {
+                                            consume_executed_depth(book, &fill, complementary);
                                         }
-                                        .max(0.0);
-                                        session.estimated_slippage_cost_usd +=
-                                            adverse * fill.filled_quantity;
                                     }
+                                    report.filled_quantity = fill.filled_quantity;
+                                    report.vwap_price = Some(fill.vwap_price.value());
+                                    report.status =
+                                        if fill.filled_quantity + 1e-9 < fill.requested_quantity {
+                                            "partial_fill"
+                                        } else {
+                                            "filled"
+                                        }
+                                        .to_string();
+                                    report.rejection_reason = None;
+                                    if is_shadow {
+                                        if let Some(session) = inner.shadow_session.as_mut() {
+                                            let reference = exec_book
+                                                .mid_price()
+                                                .or(intent.limit_price)
+                                                .unwrap_or(fill.vwap_price);
+                                            let adverse = match fill.side {
+                                                strathub_core::OrderSide::Buy => {
+                                                    fill.vwap_price.value() - reference.value()
+                                                }
+                                                strathub_core::OrderSide::Sell => {
+                                                    reference.value() - fill.vwap_price.value()
+                                                }
+                                            }
+                                            .max(0.0);
+                                            session.estimated_slippage_cost_usd +=
+                                                adverse * fill.filled_quantity;
+                                        }
+                                    }
+                                    if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
+                                        reg.strategy.on_fill(&fill);
+                                    }
+                                    if let Some(pos) =
+                                        inner.simulator.ledger().position(&PositionKey::new(
+                                            &fill.strategy_id,
+                                            fill.venue,
+                                            &fill.market_id,
+                                            fill.outcome,
+                                        ))
+                                    {
+                                        positions.push(pos.clone());
+                                    }
+                                    if inner.recent_fills.len() >= MAX_RECENT_FILLS {
+                                        inner.recent_fills.pop_front();
+                                    }
+                                    inner.recent_fills.push_back(fill.clone());
+                                    fills.push(fill);
                                 }
-                                if let Some(reg) = inner.strategies.get_mut(&fill.strategy_id) {
-                                    reg.strategy.on_fill(&fill);
+                                Ok(None) => {
+                                    report.status = "no_fill".to_string();
+                                    report.rejection_reason =
+                                        Some("no executable depth within limit price".to_string());
                                 }
-                                if let Some(pos) =
-                                    inner.simulator.ledger().position(&PositionKey::new(
-                                        &fill.strategy_id,
-                                        fill.venue,
-                                        &fill.market_id,
-                                        fill.outcome,
-                                    ))
-                                {
-                                    positions.push(pos.clone());
+                                Err(error) => {
+                                    report.status = "rejected".to_string();
+                                    report.rejection_reason = Some(error.to_string());
                                 }
-                                if inner.recent_fills.len() >= MAX_RECENT_FILLS {
-                                    inner.recent_fills.pop_front();
-                                }
-                                inner.recent_fills.push_back(fill.clone());
-                                fills.push(fill);
                             }
+                            report.exposure_after_usd = inner
+                                .simulator
+                                .ledger()
+                                .strategy_exposure_usd(&intent.strategy_id);
                         }
+                        report.latency_ms = attempt_started
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX))
+                            as u64;
+                        inner.push_execution_report(&report);
+                        execution_reports.push(report);
                     }
                     book.timestamp_ms
                 }
@@ -768,7 +939,7 @@ impl EngineHandle {
                 unrealized_pnl_usd: ledger.total_unrealized_pnl_usd(),
                 exposure_usd: ledger.total_exposure_usd(),
             };
-            (fills, settlements, positions, alert, pnl)
+            (fills, settlements, positions, execution_reports, alert, pnl)
         };
 
         for pos in emitted_positions {
@@ -784,6 +955,11 @@ impl EngineHandle {
         for record in emitted_settlements {
             let _ = self.events_tx.send(EngineEvent::Settlement { record });
         }
+        for report in &execution_reports {
+            let _ = self.events_tx.send(EngineEvent::ExecutionReport {
+                report: report.clone(),
+            });
+        }
         let _ = self.events_tx.send(pnl_event);
         if let Some(session) = self
             .inner
@@ -797,7 +973,7 @@ impl EngineHandle {
         if let Some((cfg, reason)) = kill_alert {
             self.spawn_webhook(cfg, true, "StratHub Drawdown Halt", reason);
         }
-        Ok(emitted_fills)
+        Ok((emitted_fills, execution_reports))
     }
 
     /// Streams all events from `feed` through the live paper-trading engine.

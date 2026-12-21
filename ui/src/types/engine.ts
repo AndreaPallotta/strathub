@@ -184,7 +184,28 @@ export interface EngineSnapshot {
   positions: DaemonPosition[];
   recent_fills: DaemonFill[];
   recent_logs: DaemonLogEntry[];
+  recent_execution_reports: ExecutionReport[];
   metrics: DaemonProcessMetrics;
+}
+
+export interface ExecutionReport {
+  feed_event_index: number;
+  strategy_id: string;
+  venue: 'kalshi' | 'polymarket';
+  market_id: string;
+  outcome: 'yes' | 'no';
+  side: 'buy' | 'sell';
+  requested_quantity: number;
+  filled_quantity: number;
+  vwap_price: number | null;
+  status: 'filled' | 'partial_fill' | 'no_fill' | 'rejected' | 'skipped_stale' | string;
+  rejection_reason: string | null;
+  quote_age_ms: number;
+  quote_timestamp_ms: number | null;
+  complementary_book: boolean;
+  intent_reason: string;
+  latency_ms: number;
+  exposure_after_usd: number;
 }
 
 export type EngineEvent =

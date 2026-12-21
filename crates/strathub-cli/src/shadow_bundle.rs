@@ -1,0 +1,454 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use strathub_core::{Fill, MeanReversionMmStrategy};
+use strathub_engine::{types::ExecutionReport, EngineConfig, EngineHandle, ShadowExitSample};
+use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair};
+
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+type BundleResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Markets {
+    Manual {
+        kalshi: String,
+        polymarket: String,
+        yes_token: String,
+        no_token: String,
+    },
+    Nfl {
+        pairs: Vec<NflMarketPair>,
+        fair_value: bool,
+        paper_fills: bool,
+    },
+}
+
+impl Markets {
+    pub(crate) fn engine(&self, config: EngineConfig) -> BundleResult<EngineHandle> {
+        match self {
+            Self::Manual {
+                kalshi, polymarket, ..
+            } => Ok(EngineHandle::with_default_strategies_for_markets(
+                config, kalshi, polymarket,
+            )?),
+            Self::Nfl {
+                pairs,
+                fair_value,
+                paper_fills,
+            } => {
+                let engine = EngineHandle::new(config)?;
+                if *fair_value {
+                    engine.enable_nfl_fair_value(*paper_fills);
+                } else {
+                    let strategy =
+                        MeanReversionMmStrategy::new("mean_reversion_mm", Default::default())?;
+                    engine.register_strategy(Box::new(strategy), true);
+                }
+                engine.track_nfl_games(pairs.clone());
+                Ok(engine)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub engine_version: String,
+    pub git_revision: Option<String>,
+    pub started_at_ms: i64,
+    pub duration_ms: u64,
+    pub initial_cash_usd: f64,
+    pub max_exposure_usd: f64,
+    pub max_drawdown_pct: f64,
+    pub delay_ms: u64,
+    #[serde(default)]
+    pub shared_execution_depth: bool,
+    pub max_quote_age_ms: u64,
+    pub slippage_bps: f64,
+    pub kalshi_poll_interval_ms: u64,
+    pub markets: Markets,
+}
+
+impl Manifest {
+    fn engine(&self) -> BundleResult<EngineHandle> {
+        let engine = self.markets.engine(EngineConfig {
+            initial_cash_usd: self.initial_cash_usd,
+            max_exposure_usd: self.max_exposure_usd,
+            max_drawdown_pct: self.max_drawdown_pct,
+            ..EngineConfig::default()
+        })?;
+        engine.set_shared_execution_depth(self.shared_execution_depth);
+        engine.configure_shadow_execution(self.delay_ms, self.max_quote_age_ms, self.slippage_bps);
+        engine.start_shadow_session_at(self.duration_ms, self.started_at_ms);
+        Ok(engine)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    pub id: u64,
+    pub received_at_ms: i64,
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Event {
+    Market {
+        source_at_ms: i64,
+        event: FeedEvent,
+        fills: Vec<Fill>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_reports: Option<Vec<ExecutionReport>>,
+        pnl_usd: f64,
+        processing_error: Option<String>,
+    },
+    GameStates {
+        keys: Vec<String>,
+        states: Vec<GameState>,
+    },
+    Gap {
+        source: String,
+    },
+    Exit {
+        sample: ShadowExitSample,
+    },
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Summary {
+    pub status: String,
+    pub finished_at_ms: i64,
+    pub timeline_entries: u64,
+    pub market_events: u64,
+    pub fills: u64,
+    pub total_pnl_usd: f64,
+    pub realized_pnl_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub fees_usd: f64,
+    pub final_exit: Option<ShadowExitSample>,
+    pub dashboard_controls_changed: bool,
+}
+
+impl Summary {
+    pub(crate) fn from_engine(
+        engine: &EngineHandle,
+        dashboard_controls_changed: bool,
+        timeline_entries: u64,
+        fills: u64,
+    ) -> BundleResult<Self> {
+        let snapshot = engine.snapshot();
+        let session = snapshot
+            .shadow_session
+            .ok_or("shadow session was not started")?;
+        Ok(Self {
+            timeline_entries,
+            fills,
+            final_exit: engine.shadow_exit_comparison().map(|exits| exits.latest),
+            market_events: snapshot.events_processed,
+            total_pnl_usd: snapshot.total_pnl_usd,
+            realized_pnl_usd: snapshot.realized_pnl_usd,
+            unrealized_pnl_usd: snapshot.unrealized_pnl_usd,
+            fees_usd: snapshot.total_fees_usd,
+            status: session.status,
+            finished_at_ms: session
+                .completed_at_ms
+                .ok_or("shadow session did not finish")?,
+            dashboard_controls_changed,
+        })
+    }
+}
+
+pub(crate) struct BundleWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    entries: u64,
+}
+
+impl BundleWriter {
+    pub(crate) fn create(output: &Path, mut manifest: Manifest) -> BundleResult<Self> {
+        let mut path = output.as_os_str().to_owned();
+        path.push(".bundle");
+        let path = PathBuf::from(path);
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir(&path)?;
+        manifest.schema_version = SCHEMA_VERSION;
+        manifest.run_id = path
+            .file_name()
+            .ok_or("bundle path needs a filename")?
+            .to_string_lossy()
+            .into_owned();
+        write_json(&path.join("manifest.json"), &manifest)?;
+        let writer = BufWriter::new(File::create_new(path.join("timeline.jsonl"))?);
+        Ok(Self {
+            path,
+            writer,
+            entries: 0,
+        })
+    }
+
+    pub(crate) fn append(&mut self, received_at_ms: i64, event: Event) -> BundleResult<()> {
+        let id = self.entries + 1;
+        serde_json::to_writer(
+            &mut self.writer,
+            &Entry {
+                id,
+                received_at_ms,
+                event,
+            },
+        )?;
+        writeln!(self.writer)?;
+        self.entries = id;
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> BundleResult<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self, mut summary: Summary) -> BundleResult<PathBuf> {
+        self.writer.flush()?;
+        summary.timeline_entries = self.entries;
+        let temporary = self.path.join("summary.json.tmp");
+        write_json(&temporary, &summary)?;
+        fs::rename(temporary, self.path.join("summary.json"))?;
+        Ok(self.path)
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> BundleResult<()> {
+    let mut writer = BufWriter::new(File::create_new(path)?);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writeln!(writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+pub(crate) fn read_manifest(path: &Path) -> BundleResult<Manifest> {
+    let manifest: Manifest = read_json(&path.join("manifest.json"))?;
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err(format!("unsupported bundle schema {}", manifest.schema_version).into());
+    }
+    Ok(manifest)
+}
+
+pub(crate) fn read_summary(path: &Path) -> BundleResult<Option<Summary>> {
+    let file = path.join("summary.json");
+    match File::open(file) {
+        Ok(file) => Ok(Some(serde_json::from_reader(BufReader::new(file))?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> BundleResult<T> {
+    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+}
+
+pub(crate) fn timeline(path: &Path) -> BundleResult<impl Iterator<Item = BundleResult<Entry>>> {
+    let reader = BufReader::new(File::open(path.join("timeline.jsonl"))?);
+    Ok(reader.lines().enumerate().map(|(index, line)| {
+        let entry: Entry = serde_json::from_str(&line?)
+            .map_err(|error| format!("timeline line {}: {error}", index + 1))?;
+        if entry.id != index as u64 + 1 {
+            return Err(
+                format!("unexpected timeline ID {} on line {}", entry.id, index + 1).into(),
+            );
+        }
+        Ok(entry)
+    }))
+}
+
+pub(crate) fn inspect(path: &Path) -> BundleResult<String> {
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "manifest": read_manifest(path)?,
+        "summary": read_summary(path)?,
+    }))?)
+}
+
+pub(crate) fn replay(path: &Path) -> BundleResult<String> {
+    let manifest = read_manifest(path)?;
+    let expected = read_summary(path)?.ok_or("bundle is incomplete: summary.json is missing")?;
+    if expected.dashboard_controls_changed {
+        return Err(
+            "dashboard controls changed during the recording; deterministic replay is unavailable"
+                .into(),
+        );
+    }
+    let engine = manifest.engine()?;
+    let mut entries = 0;
+    let mut total_fills = 0;
+    for line in timeline(path)? {
+        let Entry {
+            id,
+            received_at_ms,
+            event,
+        } = line?;
+        entries = id;
+        match event {
+            Event::Market {
+                event,
+                fills,
+                execution_reports,
+                pnl_usd,
+                processing_error,
+                ..
+            } => {
+                let actual = apply_market(&engine, event, received_at_ms);
+                let different_routes = execution_reports.is_some_and(|expected| {
+                    expected.len() != actual.execution_reports.len()
+                        || expected.into_iter().zip(&actual.execution_reports).any(
+                            |(mut expected, actual)| {
+                                // CPU timing is diagnostic; routing decisions use the receipt clock.
+                                expected.latency_ms = actual.latency_ms;
+                                &expected != actual
+                            },
+                        )
+                });
+                if actual.fills != fills
+                    || actual.error != processing_error
+                    || engine.total_pnl_usd() != pnl_usd
+                    || different_routes
+                {
+                    return Err(format!("replay mismatch at timeline entry {id}").into());
+                }
+                total_fills += actual.fills.len() as u64;
+            }
+            Event::GameStates { keys, states } => engine.update_game_states(&keys, &states),
+            Event::Gap { .. } => {}
+            Event::Exit { sample } => {
+                if engine.sample_shadow_exit_at(received_at_ms).as_ref() != Some(&sample) {
+                    return Err(format!("exit replay mismatch at timeline entry {id}").into());
+                }
+            }
+        }
+    }
+    engine.finish_shadow_session_at(&expected.status, expected.finished_at_ms);
+    let actual = Summary::from_engine(&engine, false, entries, total_fills)?;
+    if actual != expected {
+        return Err("replay summary differs from recording".into());
+    }
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "run_id": manifest.run_id,
+        "verified": true,
+        "summary": actual,
+    }))?)
+}
+
+pub(crate) struct MarketResult {
+    pub fills: Vec<Fill>,
+    pub execution_reports: Vec<ExecutionReport>,
+    pub error: Option<String>,
+}
+
+pub(crate) fn apply_market(
+    engine: &EngineHandle,
+    event: FeedEvent,
+    received_at_ms: i64,
+) -> MarketResult {
+    match engine.process_feed_event_with_reports_at(event, received_at_ms) {
+        Ok((fills, execution_reports)) => MarketResult {
+            fills,
+            execution_reports,
+            error: None,
+        },
+        Err(error) => MarketResult {
+            fills: Vec::new(),
+            execution_reports: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strathub_core::{OrderBook, Outcome, Price, PriceLevel, Venue};
+
+    #[test]
+    fn replays_fills_and_rejects_a_truncated_timeline() -> BundleResult<()> {
+        let now = 1_000_000;
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            run_id: String::new(),
+            engine_version: strathub_core::VERSION.to_string(),
+            git_revision: None,
+            started_at_ms: now,
+            duration_ms: 60_000,
+            initial_cash_usd: 10_000.0,
+            max_exposure_usd: 5_000.0,
+            max_drawdown_pct: 0.25,
+            delay_ms: 250,
+            shared_execution_depth: true,
+            max_quote_age_ms: 5_000,
+            slippage_bps: 50.0,
+            kalshi_poll_interval_ms: 1_000,
+            markets: Markets::Manual {
+                kalshi: "kalshi-game".into(),
+                polymarket: "poly-game".into(),
+                yes_token: "yes".into(),
+                no_token: "no".into(),
+            },
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "strathub-bundle-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let engine = manifest.engine()?;
+        let mut writer = BundleWriter::create(&temp.join("test.ndjson.gz"), manifest)?;
+        let mut fill_count = 0;
+        for (venue, market, bid, ask) in [
+            (Venue::Kalshi, "kalshi-game", 0.20, 0.22),
+            (Venue::Polymarket, "poly-game", 0.70, 0.72),
+        ] {
+            let event = FeedEvent::OrderBookSnapshot(OrderBook::new(
+                venue,
+                market,
+                Outcome::Yes,
+                now,
+                vec![PriceLevel::new(Price::new(bid)?, 20.0)?],
+                vec![PriceLevel::new(Price::new(ask)?, 20.0)?],
+            )?);
+            let result = apply_market(&engine, event.clone(), now);
+            fill_count += result.fills.len() as u64;
+            writer.append(
+                now,
+                Event::Market {
+                    source_at_ms: now,
+                    event,
+                    fills: result.fills,
+                    execution_reports: Some(result.execution_reports),
+                    pnl_usd: engine.total_pnl_usd(),
+                    processing_error: result.error,
+                },
+            )?;
+        }
+        assert!(fill_count > 0);
+        let exit = engine.sample_shadow_exit_at(now + 100).unwrap();
+        writer.append(now + 100, Event::Exit { sample: exit })?;
+        engine.finish_shadow_session_at("completed", now + 200);
+        let path = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
+        let verified: serde_json::Value = serde_json::from_str(&replay(&path)?)?;
+        assert_eq!(verified["verified"], true);
+        let timeline = path.join("timeline.jsonl");
+        let text = fs::read_to_string(&timeline)?;
+        let first = text.lines().next().unwrap();
+        fs::write(timeline, first)?;
+        let error = replay(&path).unwrap_err();
+        fs::remove_dir_all(temp)?;
+        assert!(error.to_string().contains("summary differs"));
+        Ok(())
+    }
+}

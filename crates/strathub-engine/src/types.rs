@@ -54,6 +54,30 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Auditable result of one paper execution attempt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub feed_event_index: u64,
+    pub strategy_id: String,
+    pub venue: strathub_core::Venue,
+    pub market_id: String,
+    pub outcome: strathub_core::Outcome,
+    pub side: strathub_core::OrderSide,
+    pub requested_quantity: f64,
+    pub filled_quantity: f64,
+    pub vwap_price: Option<f64>,
+    pub status: String,
+    pub rejection_reason: Option<String>,
+    pub quote_age_ms: u64,
+    pub quote_timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub complementary_book: bool,
+    #[serde(default)]
+    pub intent_reason: String,
+    pub latency_ms: u64,
+    pub exposure_after_usd: f64,
+}
+
 /// Full point-in-time state snapshot returned over REST and dashboard bootstrap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
@@ -76,6 +100,7 @@ pub struct EngineSnapshot {
     pub positions: Vec<Position>,
     pub recent_fills: Vec<Fill>,
     pub recent_logs: Vec<LogEntry>,
+    pub recent_execution_reports: Vec<ExecutionReport>,
     pub metrics: ProcessMetrics,
 }
 
@@ -136,6 +161,9 @@ pub enum EngineEvent {
     },
     ShadowSession {
         session: ShadowSessionStatus,
+    },
+    ExecutionReport {
+        report: ExecutionReport,
     },
 }
 

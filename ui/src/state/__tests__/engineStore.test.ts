@@ -95,6 +95,7 @@ describe('engineStore Zustand state', () => {
         },
       ],
       recent_logs: [{ timestamp_ms: 1000, level: 'info', message: 'engine booted' }],
+      recent_execution_reports: [],
       metrics: {
         timestamp_ms: 1000,
         cpu_pct: 4.5,

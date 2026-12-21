@@ -12,6 +12,7 @@ import type {
   DaemonLogEntry,
   DaemonPosition,
   DaemonProcessMetrics,
+  ExecutionReport,
   ShadowSessionStatus,
   Strategy,
   TradingMode,
@@ -38,6 +39,7 @@ type DaemonWsEvent =
   | { type: 'position_update'; position: DaemonPosition }
   | { type: 'fill'; fill: DaemonFill }
   | { type: 'settlement'; record: SettlementRecord }
+  | { type: 'execution_report'; report: ExecutionReport }
   | {
       type: 'pnl_update';
       timestamp_ms: number;
@@ -119,6 +121,13 @@ export function useEngineStream() {
           s.addLog(
             `[settlement] ${evt.record.strategy_id} ${evt.record.venue}:${evt.record.market_id}:${evt.record.outcome} qty=${evt.record.quantity_settled} pnl_delta=${evt.record.realized_pnl_delta_usd.toFixed(2)}`
           );
+          break;
+        case 'execution_report':
+          if (evt.report.status !== 'filled') {
+            s.addLog(
+              `[execution ${evt.report.status}] ${evt.report.strategy_id} ${evt.report.venue}:${evt.report.market_id}:${evt.report.outcome} ${evt.report.side} ${evt.report.filled_quantity}/${evt.report.requested_quantity} ${evt.report.rejection_reason ?? ''}`
+            );
+          }
           break;
         case 'pnl_update':
           if (evt.strategy_id) {
