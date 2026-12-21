@@ -1,15 +1,16 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use strathub_core::{Fill, MeanReversionMmStrategy};
+use strathub_engine::shadow_control::ShadowControl;
 use strathub_engine::{
     types::ExecutionReport, EngineConfig, EngineHandle, RiskLimits, ShadowExitSample,
 };
 use strathub_feeds::sportsbook::SportsbookQuote;
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 type BundleResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,6 +146,11 @@ pub(crate) enum Event {
     Gap {
         source: String,
     },
+    Control {
+        control: ShadowControl,
+    },
+    Restart,
+
     Exit {
         sample: ShadowExitSample,
     },
@@ -198,10 +204,12 @@ pub(crate) struct BundleWriter {
     path: PathBuf,
     writer: BufWriter<File>,
     entries: u64,
+    latest_receipt_ms: Option<i64>,
+    _lock: File,
 }
 
 impl BundleWriter {
-    pub(crate) fn create(output: &Path, mut manifest: Manifest) -> BundleResult<Self> {
+    pub(crate) fn create(output: &Path, manifest: &mut Manifest) -> BundleResult<Self> {
         let mut path = output.as_os_str().to_owned();
         path.push(".bundle");
         let path = PathBuf::from(path);
@@ -212,19 +220,103 @@ impl BundleWriter {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir(&path)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path.join("writer.lock"))?;
+        lock.try_lock()
+            .map_err(|error| format!("could not lock the run bundle: {error}"))?;
         manifest.schema_version = SCHEMA_VERSION;
         manifest.run_id = path
             .file_name()
             .ok_or("bundle path needs a filename")?
             .to_string_lossy()
             .into_owned();
-        write_json(&path.join("manifest.json"), &manifest)?;
+        write_json(&path.join("manifest.json"), manifest)?;
         let writer = BufWriter::new(File::create_new(path.join("timeline.jsonl"))?);
         Ok(Self {
             path,
             writer,
             entries: 0,
+            latest_receipt_ms: None,
+            _lock: lock,
         })
+    }
+
+    pub(crate) fn resume(path: &Path) -> BundleResult<(Self, Manifest, EngineHandle, u64)> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("writer.lock"))
+            .map_err(|error| format!("could not open the resumable run lock: {error}"))?;
+        lock.try_lock()
+            .map_err(|error| format!("the run bundle is already open for writing: {error}"))?;
+        let manifest = read_manifest(path)?;
+        if manifest.schema_version != SCHEMA_VERSION {
+            return Err("this bundle predates live restart support; use recover-run".into());
+        }
+        let git_revision = option_env!("STRATHUB_GIT_REVISION").or(option_env!("GITHUB_SHA"));
+        if manifest.engine_version != strathub_core::VERSION
+            || manifest
+                .git_revision
+                .as_deref()
+                .zip(git_revision)
+                .is_some_and(|(recorded, current)| recorded != current)
+        {
+            return Err("resume requires the matching StratHub build; use recover-run for offline verification".into());
+        }
+        if read_summary(path)?.is_some() || path.join("summary.json.tmp").try_exists()? {
+            return Err("the run already finalized or was interrupted during finalization".into());
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(path.join("timeline.jsonl"))?;
+        if file.metadata()?.len() != 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                return Err(
+                    "the last timeline record is incomplete; the bundle was left untouched".into(),
+                );
+            }
+        }
+        let recovered = replay_timeline(path, &manifest, true)?;
+        if recovered.had_processing_error {
+            return Err(
+                "the last capture has an engine processing error; use recover-run to inspect it"
+                    .into(),
+            );
+        }
+        let writer = BufWriter::new(file);
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                writer,
+                entries: recovered.entries,
+                latest_receipt_ms: recovered.latest_receipt_ms,
+                _lock: lock,
+            },
+            manifest,
+            recovered.engine,
+            recovered.total_fills,
+        ))
+    }
+
+    pub(crate) fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    pub(crate) fn record_restart(&mut self, now_ms: i64) -> BundleResult<()> {
+        if self.latest_receipt_ms.is_some_and(|latest| now_ms < latest) {
+            return Err(
+                "host time precedes the last recorded observation; refusing to restart".into(),
+            );
+        }
+        self.append(now_ms, Event::Restart)?;
+        self.flush()
     }
 
     pub(crate) fn append(&mut self, received_at_ms: i64, event: Event) -> BundleResult<()> {
@@ -240,6 +332,7 @@ impl BundleWriter {
         writeln!(self.writer)?;
         self.writer.flush()?;
         self.entries = id;
+        self.latest_receipt_ms = self.latest_receipt_ms.max(Some(received_at_ms));
         Ok(())
     }
 
@@ -264,12 +357,13 @@ fn write_json(path: &Path, value: &impl Serialize) -> BundleResult<()> {
     serde_json::to_writer_pretty(&mut writer, value)?;
     writeln!(writer)?;
     writer.flush()?;
+    writer.get_ref().sync_data()?;
     Ok(())
 }
 
 pub(crate) fn read_manifest(path: &Path) -> BundleResult<Manifest> {
     let manifest: Manifest = read_json(&path.join("manifest.json"))?;
-    if manifest.schema_version != SCHEMA_VERSION {
+    if !matches!(manifest.schema_version, 1 | SCHEMA_VERSION) {
         return Err(format!("unsupported bundle schema {}", manifest.schema_version).into());
     }
     Ok(manifest)
@@ -370,6 +464,8 @@ struct RecoveredRun {
     entries: u64,
     total_fills: u64,
     observations: usize,
+    had_processing_error: bool,
+    latest_receipt_ms: Option<i64>,
 }
 
 impl RecoveredRun {
@@ -426,6 +522,8 @@ fn replay_timeline(
     let mut entries = 0;
     let mut total_fills = 0;
     let mut observations = 0;
+    let mut had_processing_error = false;
+    let mut latest_receipt_ms = None;
     for line in timeline(path)? {
         let Entry {
             id,
@@ -433,6 +531,7 @@ fn replay_timeline(
             event,
         } = line?;
         entries = id;
+        latest_receipt_ms = latest_receipt_ms.max(Some(received_at_ms));
         match event {
             Event::Market {
                 event,
@@ -443,6 +542,7 @@ fn replay_timeline(
                 ..
             } => {
                 let actual = apply_market(&engine, event, received_at_ms);
+                had_processing_error |= actual.error.is_some();
                 let different_routes = execution_reports.is_some_and(|expected| {
                     expected.len() != actual.execution_reports.len()
                         || expected.into_iter().zip(&actual.execution_reports).any(
@@ -478,6 +578,11 @@ fn replay_timeline(
                 }
             }
             Event::Gap { .. } => {}
+            Event::Control { control } => {
+                // Rejected requests were journaled before applying, too.
+                let _ = engine.apply_shadow_control(control, received_at_ms);
+            }
+            Event::Restart => engine.prepare_shadow_restart(received_at_ms),
             Event::Exit { sample } => {
                 let actual = engine.sample_shadow_exit_at(received_at_ms);
                 if verify_recorded && actual.as_ref() != Some(&sample) {
@@ -491,6 +596,8 @@ fn replay_timeline(
         entries,
         total_fills,
         observations,
+        had_processing_error,
+        latest_receipt_ms,
     })
 }
 
@@ -544,7 +651,7 @@ mod tests {
     #[test]
     fn replays_fills_and_rejects_a_truncated_timeline() -> BundleResult<()> {
         let now = 1_000_000;
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             schema_version: SCHEMA_VERSION,
             run_id: String::new(),
             engine_version: strathub_core::VERSION.to_string(),
@@ -574,7 +681,7 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
         let engine = manifest.engine()?;
-        let mut writer = BundleWriter::create(&temp.join("test.ndjson.gz"), manifest)?;
+        let mut writer = BundleWriter::create(&temp.join("test.ndjson.gz"), &mut manifest)?;
         let mut fill_count = 0;
         for (venue, market, bid, ask) in [
             (Venue::Kalshi, "kalshi-game", 0.20, 0.22),
@@ -710,7 +817,7 @@ mod tests {
             "polymarket_yes_token_id": "yes",
             "polymarket_no_token_id": "no"
         }))?;
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             schema_version: SCHEMA_VERSION,
             run_id: String::new(),
             engine_version: strathub_core::VERSION.to_string(),
@@ -739,7 +846,7 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
         let engine = manifest.engine()?;
-        let mut writer = BundleWriter::create(&temp.join("sportsbook.ndjson.gz"), manifest)?;
+        let mut writer = BundleWriter::create(&temp.join("sportsbook.ndjson.gz"), &mut manifest)?;
         let keys = vec!["fixture".into()];
         let states = vec![serde_json::from_value(serde_json::json!({
             "provider_id": "fixture",
@@ -796,3 +903,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "shadow_restart_tests.rs"]
+mod restart_tests;

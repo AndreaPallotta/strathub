@@ -15,9 +15,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use strathub_core::Outcome;
-use strathub_engine::EngineConfig;
+use strathub_engine::{EngineConfig, EngineHandle};
 use strathub_feeds::{
     fetch_kalshi_history, fetch_paired_history, fetch_polymarket_history_range,
     load_recorded_events, record_feed, DatasetWriter, FeedEvent, KalshiClient, KalshiPollingFeed,
@@ -269,6 +269,16 @@ enum Command {
         /// Attempt the cutoff exit this many seconds before the recorded session end.
         #[arg(long, default_value_t = 0)]
         cutoff_seconds_before_end: u64,
+    },
+    /// Continue an interrupted paper session from its verified bundle.
+    ResumeShadow {
+        path: PathBuf,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        no_open: bool,
     },
     /// Reconstruct offline paper positions from an interrupted run bundle.
     RecoverRun { path: PathBuf },
@@ -531,14 +541,6 @@ async fn run_shadow(
     if sportsbook_prior && !nfl_fair_value {
         return Err("--sportsbook-prior requires the NFL fair-value strategy".into());
     }
-    let sportsbook = if sportsbook_prior {
-        let key = std::env::var("ODDS_API_KEY")
-            .map_err(|_| "--sportsbook-prior requires the ODDS_API_KEY environment variable")?;
-        Some(SportsbookClient::new(key).map_err(|error| error.to_string())?)
-    } else {
-        None
-    };
-
     let started_at = chrono::Utc::now();
     let output = record_to.unwrap_or_else(|| {
         PathBuf::from(format!(
@@ -546,41 +548,21 @@ async fn run_shadow(
             started_at.format("%Y%m%dT%H%M%SZ")
         ))
     });
-    let config = EngineConfig {
-        initial_cash_usd,
-        max_exposure_usd,
-        ..EngineConfig::default()
-    };
-    let risk_limits = config.risk_limits.clone();
-    let max_drawdown_pct = config.max_drawdown_pct;
-    let mut background_tasks = tokio::task::JoinSet::new();
-    let (scores_tx, mut scores_rx) = tokio::sync::mpsc::channel(16);
-    let sportsbook_tx = scores_tx.clone();
-    let (markets, tickers, polymarket_tokens, market_summary) = if let Some((
-        kalshi,
-        poly,
-        yes,
-        no,
-    )) = manual_pair
-    {
-        if yes == no {
+    let markets = if let Some((kalshi, polymarket, yes_token, no_token)) = manual_pair {
+        if [&yes_token, &no_token].into_iter().any(|id| {
+            id.is_empty() || id.len() > 78 || !id.bytes().all(|digit| digit.is_ascii_digit())
+        }) {
+            return Err("Polymarket outcome IDs must be public decimal CLOB token IDs".into());
+        }
+        if yes_token == no_token {
             return Err("Polymarket YES and NO token IDs must be different".into());
         }
-        let summary = format!("Kalshi {kalshi} / Polymarket {poly}");
-        (
-            Markets::Manual {
-                kalshi: kalshi.clone(),
-                polymarket: poly.clone(),
-                yes_token: yes.clone(),
-                no_token: no.clone(),
-            },
-            vec![kalshi],
-            HashMap::from([
-                (yes, (poly.clone(), Outcome::Yes)),
-                (no, (poly, Outcome::No)),
-            ]),
-            summary,
-        )
+        Markets::Manual {
+            kalshi,
+            polymarket,
+            yes_token,
+            no_token,
+        }
     } else {
         let selected_sports = if sports.is_empty() {
             vec![Sport::Nfl]
@@ -605,65 +587,185 @@ async fn run_shadow(
         if games.is_empty() {
             return Err("No selected sports games with usable books. Run nfl-scan for NFL quote diagnostics.".into());
         }
-        let tickers = games.iter().map(|g| g.kalshi_market_id.clone()).collect();
-        let summary = games
-            .iter()
-            .map(|g| g.event_key.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let scoreboard_games = games.clone();
-        background_tasks
-            .spawn(async move { poll_sports_scores(scores_tx, scoreboard_games).await });
-        let tokens = games
-            .iter()
-            .flat_map(|g| {
-                [
-                    (
-                        g.polymarket_yes_token_id.clone(),
-                        (g.polymarket_market_id.clone(), Outcome::Yes),
-                    ),
-                    (
-                        g.polymarket_no_token_id.clone(),
-                        (g.polymarket_market_id.clone(), Outcome::No),
-                    ),
-                ]
-            })
-            .collect();
-        (
-            Markets::Sports {
-                pairs: games,
-                fair_value: nfl_fair_value,
-                paper_fills: nfl_paper_fills,
-                mean_reversion,
-            },
-            tickers,
-            tokens,
-            summary,
-        )
+        Markets::Sports {
+            pairs: games,
+            fair_value: nfl_fair_value,
+            paper_fills: nfl_paper_fills,
+            mean_reversion,
+        }
     };
-    if let (Some(client), Markets::Sports { pairs, .. }) = (sportsbook, &markets) {
-        let nfl_games = pairs
-            .iter()
-            .filter(|pair| pair.sport == Sport::Nfl)
-            .cloned()
-            .collect();
-        background_tasks.spawn(poll_sportsbook(client, nfl_games, sportsbook_tx));
-    } else {
-        drop(sportsbook_tx);
+    if output.try_exists().map_err(|error| error.to_string())? {
+        return Err(format!(
+            "shadow recording already exists at {}",
+            output.display()
+        ));
     }
-    let engine = markets.engine(config).map_err(|error| error.to_string())?;
+    let defaults = EngineConfig::default();
+    let mut manifest = Manifest {
+        schema_version: shadow_bundle::SCHEMA_VERSION,
+        run_id: String::new(),
+        engine_version: strathub_core::VERSION.to_string(),
+        git_revision: option_env!("STRATHUB_GIT_REVISION")
+            .or(option_env!("GITHUB_SHA"))
+            .map(str::to_owned),
+        started_at_ms: chrono::Utc::now().timestamp_millis(),
+        duration_ms: duration_minutes
+            .checked_mul(60_000)
+            .ok_or("duration is too large")?,
+        initial_cash_usd,
+        max_exposure_usd,
+        max_drawdown_pct: defaults.max_drawdown_pct,
+        risk_limits: Some(defaults.risk_limits),
+        delay_ms: execution_delay_ms,
+        shared_execution_depth: true,
+        max_quote_age_ms,
+        slippage_bps,
+        kalshi_poll_interval_ms,
+        markets,
+        sportsbook_prior,
+    };
+    let engine = manifest.engine().map_err(|e| e.to_string())?;
+    let bundle = BundleWriter::create(&output, &mut manifest).map_err(|e| e.to_string())?;
+    drive_shadow(
+        ShadowCapture {
+            engine,
+            manifest,
+            bundle,
+            output,
+            fills: 0,
+            resuming: false,
+        },
+        ShadowView {
+            port,
+            headless,
+            no_open,
+        },
+    )
+    .await
+}
+
+struct ShadowCapture {
+    engine: EngineHandle,
+    manifest: Manifest,
+    bundle: BundleWriter,
+    output: PathBuf,
+    fills: u64,
+    resuming: bool,
+}
+
+struct ShadowView {
+    port: u16,
+    headless: bool,
+    no_open: bool,
+}
+
+async fn resume_shadow(path: PathBuf, view: ShadowView) -> Result<String, String> {
+    let (bundle, manifest, engine, fills) =
+        BundleWriter::resume(&path).map_err(|e| e.to_string())?;
+    let output = path.join(format!("resumed-{}.ndjson.gz", bundle.entries() + 1));
+    drive_shadow(
+        ShadowCapture {
+            engine,
+            manifest,
+            bundle,
+            output,
+            fills,
+            resuming: true,
+        },
+        view,
+    )
+    .await
+}
+
+async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String, String> {
+    let ShadowCapture {
+        engine,
+        manifest,
+        mut bundle,
+        output,
+        fills,
+        resuming,
+    } = capture;
+    let ShadowView {
+        port,
+        headless,
+        no_open,
+    } = view;
+    let deadline_ms = manifest
+        .started_at_ms
+        .checked_add(i64::try_from(manifest.duration_ms).map_err(|_| "duration is too large")?)
+        .ok_or("duration is too large")?;
+    if deadline_ms <= chrono::Utc::now().timestamp_millis() {
+        return Err(
+            "the original shadow session deadline has passed; use recover-run to inspect it".into(),
+        );
+    }
+
+    let mut background_tasks = tokio::task::JoinSet::new();
+    let (scores_tx, mut scores_rx) = tokio::sync::mpsc::channel(16);
+    let (tickers, tokens, market_summary) = match &manifest.markets {
+        Markets::Manual {
+            kalshi,
+            polymarket,
+            yes_token,
+            no_token,
+        } => (
+            vec![kalshi.clone()],
+            HashMap::from([
+                (yes_token.clone(), (polymarket.clone(), Outcome::Yes)),
+                (no_token.clone(), (polymarket.clone(), Outcome::No)),
+            ]),
+            format!("Kalshi {kalshi} / Polymarket {polymarket}"),
+        ),
+        Markets::Nfl { pairs, .. } | Markets::Sports { pairs, .. } => {
+            let tickers = pairs.iter().map(|p| p.kalshi_market_id.clone()).collect();
+            let tokens = pairs
+                .iter()
+                .flat_map(|p| {
+                    [
+                        (
+                            p.polymarket_yes_token_id.clone(),
+                            (p.polymarket_market_id.clone(), Outcome::Yes),
+                        ),
+                        (
+                            p.polymarket_no_token_id.clone(),
+                            (p.polymarket_market_id.clone(), Outcome::No),
+                        ),
+                    ]
+                })
+                .collect();
+            let summary = pairs
+                .iter()
+                .map(|p| p.event_key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if manifest.sportsbook_prior {
+                let key = std::env::var("ODDS_API_KEY")
+                    .map_err(|_| "this run needs the ODDS_API_KEY environment variable")?;
+                let client = SportsbookClient::new(key).map_err(|e| e.to_string())?;
+                let games = pairs
+                    .iter()
+                    .filter(|p| p.sport == Sport::Nfl)
+                    .cloned()
+                    .collect();
+                background_tasks.spawn(poll_sportsbook(client, games, scores_tx.clone()));
+            }
+            background_tasks.spawn(poll_sports_scores(scores_tx.clone(), pairs.clone()));
+            (tickers, tokens, summary)
+        }
+    };
+    drop(scores_tx);
     let kalshi = KalshiPollingFeed::new(
         KalshiClient::new().map_err(|e| e.to_string())?,
         tickers,
-        Duration::from_millis(kalshi_poll_interval_ms),
+        Duration::from_millis(manifest.kalshi_poll_interval_ms),
         None,
     );
-    let settlement_tokens = polymarket_tokens.clone();
-    let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, polymarket_tokens)
+    let settlement_tokens = tokens.clone();
+    let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, tokens)
         .await
         .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
     let mut feed = PairedMarketFeed::new(kalshi, polymarket);
-    engine.configure_shadow_execution(execution_delay_ms, max_quote_age_ms, slippage_bps);
     if !headless && ui_build_is_stale() {
         build_ui()?;
     }
@@ -671,46 +773,17 @@ async fn run_shadow(
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
         .await
         .map_err(|e| format!("failed to bind shadow dashboard at {url}: {e}"))?;
-    let session_started_at = chrono::Utc::now().timestamp_millis();
-    let duration_ms = duration_minutes.saturating_mul(60_000);
-    if output.try_exists().map_err(|error| error.to_string())? {
-        return Err(format!(
-            "shadow recording already exists at {}",
-            output.display()
-        ));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if resuming {
+        bundle.record_restart(now_ms).map_err(|e| e.to_string())?;
+        engine.prepare_shadow_restart(now_ms);
     }
-    let mut bundle = BundleWriter::create(
-        &output,
-        Manifest {
-            schema_version: shadow_bundle::SCHEMA_VERSION,
-            run_id: String::new(),
-            engine_version: strathub_core::VERSION.to_string(),
-            git_revision: option_env!("STRATHUB_GIT_REVISION")
-                .or(option_env!("GITHUB_SHA"))
-                .map(str::to_owned),
-            started_at_ms: session_started_at,
-            duration_ms,
-            initial_cash_usd,
-            max_exposure_usd,
-            max_drawdown_pct,
-            risk_limits: Some(risk_limits),
-            delay_ms: execution_delay_ms,
-            shared_execution_depth: true,
-            max_quote_age_ms,
-            slippage_bps,
-            kalshi_poll_interval_ms,
-            markets,
-            sportsbook_prior,
-        },
-    )
-    .map_err(|error| error.to_string())?;
     let mut writer = DatasetWriter::create_new(&output).map_err(|e| e.to_string())?;
-    let control_revision = engine.control_revision();
-    engine.start_shadow_session_at(duration_ms, session_started_at);
     if !headless && !no_open {
         let _ = open_browser(&url);
     }
-    let server_engine = engine.clone();
+    let (control_sender, mut controls) = tokio::sync::mpsc::channel(16);
+    let server_engine = engine.clone().with_shadow_controls(control_sender);
     let server_task = tokio::spawn(async move {
         if headless {
             strathub_engine::serve_on_listener(listener, server_engine).await
@@ -725,12 +798,13 @@ async fn run_shadow(
     });
 
     println!(
-        "Starting local paper shadow run for {} minute(s) on {}. No venue orders will be submitted.",
-        duration_minutes, market_summary
+        "{} local paper shadow run {} on {}.",
+        if resuming { "Resuming" } else { "Starting" },
+        manifest.run_id,
+        market_summary,
     );
-    let start_instant = Instant::now();
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(duration_minutes.saturating_mul(60));
+    let remaining_ms = deadline_ms.saturating_sub(now_ms).max(0) as u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
     let interval = Duration::from_secs(5);
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -756,7 +830,7 @@ async fn run_shadow(
         }
     });
     let mut stop_reason = "completed";
-    let mut simulated_fills = 0u64;
+    let mut simulated_fills = fills;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
@@ -765,6 +839,14 @@ async fn run_shadow(
                     stop_reason = "interrupted";
                     break;
                 }
+            }
+            Some(request) = controls.recv() => {
+                let received_at_ms = chrono::Utc::now().timestamp_millis();
+                bundle.append(received_at_ms, BundleEvent::Control { control: request.control.clone() })
+                    .map_err(|e| e.to_string())?;
+                bundle.flush().map_err(|e| e.to_string())?;
+                let result = engine.apply_shadow_control(request.control, received_at_ms);
+                let _ = request.reply.send(result);
             }
             _ = samples.tick() => {
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
@@ -824,34 +906,36 @@ async fn run_shadow(
 
     let finished_at_ms = chrono::Utc::now().timestamp_millis();
     engine.finish_shadow_session_at(stop_reason, finished_at_ms);
-    let controls_changed = engine.control_revision() != control_revision;
+    drop(controls);
     engine.set_running(false);
     background_tasks.shutdown().await;
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
-    let bundle_summary = BundleSummary::from_engine(&engine, controls_changed, 0, simulated_fills)
+    let bundle_summary = BundleSummary::from_engine(&engine, false, 0, simulated_fills)
         .map_err(|e| e.to_string())?;
     let bundle_path = bundle.finish(bundle_summary).map_err(|e| e.to_string())?;
     println!("Shadow run bundle: {}", bundle_path.display());
     let snapshot = engine.snapshot();
-    let elapsed = start_instant.elapsed().as_secs_f64();
+    let elapsed = finished_at_ms.saturating_sub(manifest.started_at_ms).max(0) as f64 / 60_000.0;
+    let started_at = chrono::DateTime::from_timestamp_millis(manifest.started_at_ms)
+        .ok_or("invalid recorded session start")?;
     let total_pnl = snapshot.total_pnl_usd;
     let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
     let report = format!(
         "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)",
         started_at.to_rfc3339(),
-        elapsed / 60.0,
+        elapsed,
         market_summary,
-        initial_cash_usd,
+        manifest.initial_cash_usd,
         snapshot.events_processed,
         simulated_fills,
         snapshot.realized_pnl_usd,
         snapshot.unrealized_pnl_usd,
         snapshot.total_fees_usd,
         total_pnl,
-        execution_delay_ms,
-        max_quote_age_ms,
-        slippage_bps,
+        manifest.delay_ms,
+        manifest.max_quote_age_ms,
+        manifest.slippage_bps,
         snapshot.shadow_session.as_ref().map_or(0, |s| s.stale_opportunities),
         snapshot.shadow_session.as_ref().map_or(0.0, |s| s.estimated_slippage_cost_usd),
         snapshot.positions.iter().filter(|p| p.quantity.abs() > 1e-9).count(),
@@ -1444,6 +1528,22 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             .and_then(|report| {
                 serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
             }),
+        Some(Command::ResumeShadow {
+            path,
+            port,
+            headless,
+            no_open,
+        }) => {
+            resume_shadow(
+                path,
+                ShadowView {
+                    port,
+                    headless,
+                    no_open,
+                },
+            )
+            .await
+        }
         Some(Command::RecoverRun { path }) => {
             shadow_bundle::recover_run(&path).map_err(|error| error.to_string())
         }

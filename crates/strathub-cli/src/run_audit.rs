@@ -31,6 +31,7 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         let entry = entry?;
         match entry.event {
             Event::Gap { source } => *gaps.entry(source).or_default() += 1,
+            Event::Restart => *gaps.entry("process_restart".into()).or_default() += 1,
             Event::Market {
                 event,
                 execution_reports,

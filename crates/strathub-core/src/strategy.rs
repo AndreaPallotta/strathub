@@ -123,6 +123,8 @@ pub trait Strategy: Send {
     fn params(&self) -> &StrategyParams;
     fn update_params(&mut self, params: StrategyParams) -> Result<(), CoreError>;
     fn on_start(&mut self) {}
+    /// Discards transient quote caches when a paper session reconnects.
+    fn on_feed_reset(&mut self) {}
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, book: &OrderBook) -> Vec<OrderIntent>;
     fn on_fill(&mut self, _fill: &Fill) {}
     fn on_settle(&mut self, _record: &SettlementRecord) {}

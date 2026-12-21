@@ -122,6 +122,8 @@ pub(crate) fn compare(
         ),
     ];
     let mut execution_books = BTreeMap::new();
+    let mut restart_at_ms = None;
+    let mut running = true;
 
     for entry in timeline(path)? {
         let Entry {
@@ -130,7 +132,23 @@ pub(crate) fn compare(
             ..
         } = entry?;
         match event {
+            Event::Control {
+                control:
+                    strathub_engine::shadow_control::ShadowControl::Running { running: new_state },
+            } => {
+                running = new_state;
+            }
+            Event::Restart => {
+                execution_books.clear();
+                restart_at_ms = Some(received_at_ms);
+            }
             Event::Market { event, fills, .. } => {
+                if !running
+                    || matches!(&event, FeedEvent::OrderBookSnapshot(book)
+                    if restart_at_ms.is_some_and(|restart| book.timestamp_ms < restart))
+                {
+                    continue;
+                }
                 update_books_and_marks(
                     &event,
                     &mut execution_books,

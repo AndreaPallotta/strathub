@@ -473,3 +473,40 @@ async fn nfl_shadow_strategy_and_exit_estimates_are_visible_in_the_api() {
     assert_eq!(exits["latest"]["full_close_pnl_usd"], 0.0);
     assert!(exits["five_minutes_ago"].is_null());
 }
+
+#[tokio::test]
+async fn shadow_dashboard_commands_wait_for_session_acknowledgment() {
+    let engine = EngineHandle::with_default_strategies(EngineConfig::default()).unwrap();
+    let (sender, mut commands) = tokio::sync::mpsc::channel(1);
+    let dashboard = engine.clone().with_shadow_controls(sender);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { serve_on_listener(listener, dashboard).await });
+
+    let request = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!(
+                "http://{addr}/api/strategies/mean_reversion_mm/observe-only"
+            ))
+            .json(&json!({ "observe_only": true }))
+            .send()
+            .await
+            .unwrap()
+    });
+    let command = tokio::time::timeout(Duration::from_secs(3), commands.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(engine
+        .strategies()
+        .iter()
+        .all(|strategy| strategy.routing_hold.is_none()));
+    assert!(!request.is_finished());
+    let result = engine.apply_shadow_control(command.control, 42);
+    command.reply.send(result).unwrap();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["routing_hold"]["since_ms"], 42);
+    server.abort();
+}
