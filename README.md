@@ -136,6 +136,20 @@ reports the reconstructed accounting without connecting to any feeds. Replay rep
 or an unsupported session explicitly, including sessions with dashboard control
 changes during recording.
 
+To resume a paper session after an unexpected process exit, use its original
+bundle path:
+
+```sh
+cargo run -p strathub-cli -- resume-shadow data/shadow/<capture>.ndjson.gz.bundle --headless
+```
+
+Resume preserves the original run ID, deadline, paper positions, strategy state
+and journaled dashboard controls. A single writer owns the bundle. The resumed
+session appends to the same timeline and writes a new gzip segment inside the
+bundle. It waits for fresh two-sided quotes from both venues before routing,
+and the NFL model also needs a fresh scoreboard. A normal Ctrl+C finalizes the
+session. Use `recover-run` for older bundles and for offline inspection.
+
 To compare exit policies on a completed paper capture, run:
 
 ```sh
