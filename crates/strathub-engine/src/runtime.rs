@@ -983,6 +983,16 @@ impl EngineHandle {
                         if let Some(reg) = inner.strategies.get_mut(&rec.strategy_id) {
                             reg.strategy.on_settle(&rec);
                         }
+                        if let Some(position) =
+                            inner.simulator.ledger().position(&PositionKey::new(
+                                &rec.strategy_id,
+                                rec.venue,
+                                &rec.market_id,
+                                rec.outcome,
+                            ))
+                        {
+                            positions.push(position.clone());
+                        }
                         settlements.push(rec);
                     }
                     ev.timestamp_ms

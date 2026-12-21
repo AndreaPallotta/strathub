@@ -97,6 +97,55 @@ pub fn parse_markets_response(json: &str) -> Result<Vec<MarketMetadata>, FeedErr
         .collect())
 }
 
+fn parse_final_outcome(body: &str, expected_ticker: &str) -> Result<Option<Outcome>, FeedError> {
+    #[derive(Deserialize)]
+    struct MarketResponse {
+        market: KalshiMarketRaw,
+    }
+    let market = serde_json::from_str::<MarketResponse>(body)
+        .map_err(|error| FeedError::Json(error.to_string()))?
+        .market;
+    if market.ticker != expected_ticker {
+        return Err(FeedError::InvalidPayload(
+            "Kalshi settlement ticker mismatch".into(),
+        ));
+    }
+    Ok(match (market.status.as_str(), market.result.as_deref()) {
+        ("finalized", Some("yes")) => Some(Outcome::Yes),
+        ("finalized", Some("no")) => Some(Outcome::No),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn only_finalized_binary_kalshi_outcomes_are_accepted() {
+    assert_eq!(
+        parse_final_outcome(
+            r#"{"market":{"ticker":"GAME","status":"determined","result":"yes"}}"#,
+            "GAME"
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_final_outcome(
+            r#"{"market":{"ticker":"GAME","status":"finalized","result":"yes"}}"#,
+            "GAME"
+        )
+        .unwrap(),
+        Some(Outcome::Yes)
+    );
+    assert_eq!(
+        parse_final_outcome(
+            r#"{"market":{"ticker":"GAME","status":"finalized","result":"scalar"}}"#,
+            "GAME"
+        )
+        .unwrap(),
+        None
+    );
+}
+
 #[derive(Deserialize)]
 struct KalshiOrderbookResponse {
     #[serde(default)]
@@ -404,6 +453,20 @@ impl KalshiClient {
         }
         let body = get_text_with_retry(&self.http, Venue::Kalshi, &url, &self.retry).await?;
         parse_markets_response(&body)
+    }
+
+    /// Reads only finalized binary outcomes from the public market endpoint.
+    pub async fn fetch_final_outcome(&self, ticker: &str) -> Result<Option<Outcome>, FeedError> {
+        if ticker.is_empty()
+            || !ticker
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err(FeedError::InvalidPayload("invalid Kalshi ticker".into()));
+        }
+        let url = format!("{}/markets/{ticker}", self.base_url);
+        let body = get_text_with_retry(&self.http, Venue::Kalshi, &url, &self.retry).await?;
+        parse_final_outcome(&body, ticker)
     }
 
     pub async fn fetch_orderbook(

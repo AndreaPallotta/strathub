@@ -97,3 +97,33 @@ fn shadow_routes_against_remaining_depth_and_reports_stale_quotes() {
         reports.last()
     );
 }
+
+#[test]
+fn paper_settlement_broadcasts_closed_position() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    engine.register_strategy(Box::new(Buyer("first", StrategyParams::new())), true);
+    let fills = engine
+        .process_feed_event_at(book("game", 1_000), 1_001)
+        .unwrap();
+    assert_eq!(fills.len(), 1);
+    let mut events = engine.subscribe();
+    engine
+        .process_feed_event_at(
+            FeedEvent::Settlement(strathub_core::SettlementEvent {
+                venue: Venue::Kalshi,
+                market_id: "game".into(),
+                winning_outcome: Outcome::Yes,
+                timestamp_ms: 2_000,
+            }),
+            2_000,
+        )
+        .unwrap();
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            strathub_engine::EngineEvent::PositionUpdate { position }
+                if position.key.strategy_id == "first" && position.quantity == 0.0
+        ))
+    );
+    assert_eq!(engine.snapshot().total_exposure_usd, 0.0);
+}

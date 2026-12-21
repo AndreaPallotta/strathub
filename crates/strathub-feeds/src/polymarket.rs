@@ -49,6 +49,58 @@ fn parse_string_or_array(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+fn final_binary_outcome(market: &Value, yes_token: &str, no_token: &str) -> Option<Outcome> {
+    if market["closed"].as_bool() != Some(true)
+        || market["umaResolutionStatus"].as_str() != Some("resolved")
+        || yes_token == no_token
+    {
+        return None;
+    }
+    let tokens = parse_string_or_array(market.get("clobTokenIds"));
+    let prices = parse_string_or_array(market.get("outcomePrices"));
+    let [first, second] = tokens.as_slice() else {
+        return None;
+    };
+    if !((first == yes_token && second == no_token) || (first == no_token && second == yes_token)) {
+        return None;
+    }
+    let [first_price, second_price] = prices.as_slice() else {
+        return None;
+    };
+    let winner = match (
+        first_price.parse::<f64>().ok()?,
+        second_price.parse::<f64>().ok()?,
+    ) {
+        (1.0, 0.0) => first,
+        (0.0, 1.0) => second,
+        _ => return None,
+    };
+    Some(if winner == yes_token {
+        Outcome::Yes
+    } else {
+        Outcome::No
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn final_polymarket_outcome_requires_resolution_and_exact_tokens() {
+    let mut market = serde_json::json!({
+        "closed": true, "umaResolutionStatus": "resolved",
+        "clobTokenIds": ["away", "home"], "outcomePrices": ["1", "0"]
+    });
+    assert_eq!(
+        final_binary_outcome(&market, "home", "away"),
+        Some(Outcome::No)
+    );
+    assert_eq!(final_binary_outcome(&market, "other", "away"), None);
+    market["outcomePrices"] = serde_json::json!(["0.5", "0.5"]);
+    assert_eq!(final_binary_outcome(&market, "home", "away"), None);
+    market["outcomePrices"] = serde_json::json!(["0", "1"]);
+    market["umaResolutionStatus"] = serde_json::json!("proposed");
+    assert_eq!(final_binary_outcome(&market, "home", "away"), None);
+}
+
 fn normalize_timestamp_ms(raw: i64) -> i64 {
     if raw > 0 && raw < 10_000_000_000 {
         raw.saturating_mul(1_000)
@@ -536,6 +588,28 @@ impl PolymarketClient {
         let markets_json =
             serde_json::to_string(&markets).map_err(|e| FeedError::Json(e.to_string()))?;
         parse_gamma_markets(&markets_json)
+    }
+
+    /// Resolves a binary Gamma market against the stored CLOB token orientation.
+    pub async fn fetch_final_outcome(
+        &self,
+        market_id: &str,
+        yes_token: &str,
+        no_token: &str,
+    ) -> Result<Option<Outcome>, FeedError> {
+        if market_id.is_empty() || !market_id.bytes().all(|c| c.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let url = format!("{}/markets/{market_id}", self.gamma_url);
+        let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+        let market: Value =
+            serde_json::from_str(&body).map_err(|error| FeedError::Json(error.to_string()))?;
+        if market["id"].as_str() != Some(market_id) {
+            return Err(FeedError::InvalidPayload(
+                "Polymarket settlement market mismatch".into(),
+            ));
+        }
+        Ok(final_binary_outcome(&market, yes_token, no_token))
     }
 
     pub async fn fetch_orderbook(

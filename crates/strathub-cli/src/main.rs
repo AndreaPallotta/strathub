@@ -2,6 +2,7 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
+mod live_settlement;
 mod shadow_bundle;
 
 use shadow_bundle::{
@@ -651,6 +652,7 @@ async fn run_shadow(
         Duration::from_millis(kalshi_poll_interval_ms),
         None,
     );
+    let settlement_tokens = polymarket_tokens.clone();
     let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, polymarket_tokens)
         .await
         .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
@@ -727,6 +729,11 @@ async fn run_shadow(
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel(1);
+    background_tasks.spawn(live_settlement::poll(
+        engine.clone(),
+        settlement_tokens,
+        feed_tx.clone(),
+    ));
     background_tasks.spawn(async move {
         loop {
             // Keep the pending feed read alive when a scoreboard or exit sample arrives.
