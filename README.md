@@ -139,6 +139,10 @@ slippage, and the run's venue fee schedules. After the exit, the counterfactual
 stops applying new strategy fills and continues to mark or settle residual
 positions. The report includes net exit proceeds and the value of unsold contracts.
 
+Use `strathub audit-run <bundle>` for a machine-readable summary of a
+completed session. It verifies the accounting and shows quote coverage, gaps,
+strategy routing outcomes, and whether the session recorded any order attempts.
+
 Use `--sportsbook-prior` with `--mode nfl-paper` to opt in to an NFL
 pregame prior from DraftKings via [The Odds API](https://the-odds-api.com/liveapi/guides/v4/).
 Set `ODDS_API_KEY` in your local environment before running. The session polls

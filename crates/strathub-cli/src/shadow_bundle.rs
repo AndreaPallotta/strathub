@@ -594,6 +594,11 @@ mod tests {
         let path = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
         let verified: serde_json::Value = serde_json::from_str(&replay(&path)?)?;
         assert_eq!(verified["verified"], true);
+        let audit: serde_json::Value = serde_json::from_str(&crate::run_audit::audit(&path)?)?;
+        assert_eq!(audit["activity"], "order_attempts_recorded");
+        assert_eq!(audit["reconstructed_account"]["fills"], fill_count);
+        assert_eq!(audit["quotes_by_venue"]["kalshi"]["quotes"], 1);
+
         let comparison = serde_json::to_value(crate::exit_compare::compare(&path, 0.0, 0)?)?;
         assert_eq!(comparison["policies"].as_array().unwrap().len(), 3);
         assert_eq!(comparison["policies"][0]["policy"]["kind"], "hold");
