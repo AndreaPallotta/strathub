@@ -28,6 +28,8 @@ use strathub_feeds::{
 
 mod scorecard;
 
+mod live_settlement;
+
 #[derive(Debug, Parser)]
 #[command(name = "strathub", about = "StratHub v3 prediction-market CLI", version = strathub_core::VERSION)]
 struct Cli {
@@ -656,6 +658,7 @@ async fn run_shadow(
         Duration::from_millis(kalshi_poll_interval_ms),
         None,
     );
+    let settlement_tokens = polymarket_tokens.clone();
     let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, polymarket_tokens)
         .await
         .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
@@ -732,6 +735,11 @@ async fn run_shadow(
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel(1);
+    background_tasks.spawn(live_settlement::poll(
+        engine.clone(),
+        settlement_tokens,
+        feed_tx.clone(),
+    ));
     background_tasks.spawn(async move {
         loop {
             // Keep the pending feed read alive when a scoreboard or exit sample arrives.
