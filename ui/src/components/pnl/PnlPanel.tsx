@@ -90,7 +90,7 @@ export function PnlPanel() {
       if (leagues.length === 0) return true;
       const instruments = [
         ...positions.filter((position) => position.strategy_id === strategy.id).map((position) => position.instrument),
-        ...trades.filter((trade) => trade.strategy_id === strategy.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
+        ...trades.filter((trade) => trade.strategy_id === strategy.id).map((trade) => trade.instrument ?? trade.kalshi_ticker),
       ];
       // A strategy-wide PnL series cannot be split safely across multiple leagues.
       return matchesPnlLeague(leagues, strategy.id, instruments, marketSports);
@@ -168,7 +168,7 @@ export function PnlPanel() {
                 color="gray"
                 onClick={handleClearSelection}
               >
-                Show Global PnL
+                {hasPresentationFilters ? 'Clear drill-down' : 'Show Global PnL'}
               </Button>
             )}
             <SegmentedControl

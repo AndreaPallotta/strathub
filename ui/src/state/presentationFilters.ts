@@ -56,9 +56,12 @@ export const usePresentationFilters = create<PresentationFilterState>((set) => (
   },
   addMarketSports(entries) {
     set((state) => {
+      const changes = entries.filter(({ marketId, sport }) =>
+        marketId && sport && state.marketSports[marketId.toLowerCase()] !== sport.toLowerCase());
+      if (changes.length === 0) return state;
       const marketSports = { ...state.marketSports };
-      for (const { marketId, sport } of entries) {
-        if (marketId && sport) marketSports[marketId.toLowerCase()] = sport.toLowerCase();
+      for (const { marketId, sport } of changes) {
+        marketSports[marketId.toLowerCase()] = sport.toLowerCase();
       }
       return { marketSports };
     });
@@ -75,11 +78,10 @@ export function strategyLeague(strategyId: string): string | null {
 
 export function instrumentLeague(instrument: string | undefined, marketSports: Record<string, string>): string | null {
   if (!instrument) return null;
-  const identifiers = instrument.toLowerCase().split(':');
-  for (const [marketId, sport] of Object.entries(marketSports)) {
-    if (identifiers.includes(marketId)) return sport;
-  }
-  return null;
+  const normalized = instrument.toLowerCase();
+  if (Object.hasOwn(marketSports, normalized)) return marketSports[normalized];
+  const marketId = normalized.split(':')[1];
+  return marketId && Object.hasOwn(marketSports, marketId) ? marketSports[marketId] : null;
 }
 
 export function matchesLeague(
@@ -93,7 +95,7 @@ export function matchesLeague(
     .map((instrument) => instrumentLeague(instrument, marketSports))
     .filter((sport): sport is string => sport !== null);
   const strategySport = strategyId ? strategyLeague(strategyId) : null;
-  const sports = direct.length > 0 ? direct : strategySport ? [strategySport] : ['unclassified'];
+  const sports = direct.length > 0 ? direct : [strategySport ?? 'unclassified'];
   return sports.some((sport) => leagues.includes(sport));
 }
 
@@ -113,6 +115,7 @@ export function matchesPnlLeague(
     else unclassified = true;
   }
   if (known.size > 1 || (known.size === 1 && unclassified)) return false;
-  const sport = known.values().next().value ?? strategyLeague(strategyId);
-  return sport ? leagues.includes(sport) : false;
+  const [knownSport] = known;
+  const sport = knownSport ?? strategyLeague(strategyId);
+  return sport !== null && leagues.includes(sport);
 }

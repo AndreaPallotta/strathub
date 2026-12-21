@@ -61,47 +61,28 @@ function App() {
     }
   }, [strategies, selectedStrategyId, setSelectedStrategy]);
 
-  const strategyInView = (strategyId: string) => {
-    if (selectedFilterStrategies.length > 0 && !selectedFilterStrategies.includes(strategyId)) return false;
-    const strategyPositions = positions.filter((position) => position.strategy_id === strategyId);
-    const strategyTrades = trades.filter((trade) => trade.strategy_id === strategyId);
-    return matchesLeague(
-      selectedLeagues,
-      strategyId,
-      [...strategyPositions.map((position) => position.instrument), ...strategyTrades.map((trade) => trade.instrument ?? trade.kalshi_ticker)],
-      marketSports,
-    );
-  };
+  const instrumentsFor = (strategyId: string) => [
+    ...positions.filter((position) => position.strategy_id === strategyId).map((position) => position.instrument),
+    ...trades.filter((trade) => trade.strategy_id === strategyId).map((trade) => trade.instrument ?? trade.kalshi_ticker),
+  ];
+  const strategyInView = (strategyId: string) =>
+    (selectedFilterStrategies.length === 0 || selectedFilterStrategies.includes(strategyId))
+    && (selectedLeagues.length === 0 || matchesLeague(selectedLeagues, strategyId, instrumentsFor(strategyId), marketSports));
   const visibleStrategies = strategies.filter((strategy) => strategyInView(strategy.id));
   const visiblePositions = positions.filter((position) =>
     (selectedFilterStrategies.length === 0 || selectedFilterStrategies.includes(position.strategy_id ?? ''))
     && matchesLeague(selectedLeagues, position.strategy_id, [position.instrument], marketSports));
-  const latestPnl = selectedFilterStrategies.length === 0 && selectedLeagues.length === 0
+  const filteredView = selectedFilterStrategies.length > 0 || selectedLeagues.length > 0;
+  const scopedPnl = filteredView ? visibleStrategies
+    .filter((strategy) => selectedLeagues.length === 0
+      || matchesPnlLeague(selectedLeagues, strategy.id, instrumentsFor(strategy.id), marketSports))
+    .map((strategy) => strategyPnl[strategy.id]?.at(-1)?.pnl) : [];
+  const latestPnl = !filteredView
     ? pnlSeries.at(-1)?.pnl ?? null
-    : (() => {
-      const latestValues = visibleStrategies
-        .filter((strategy) => matchesPnlLeague(
-          selectedLeagues,
-          strategy.id,
-          [
-            ...positions.filter((position) => position.strategy_id === strategy.id).map((position) => position.instrument),
-            ...trades.filter((trade) => trade.strategy_id === strategy.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
-          ],
-          marketSports,
-        ))
-        .map((strategy) => strategyPnl[strategy.id]?.at(-1)?.pnl)
-        .filter((value): value is number => value !== undefined);
-      return latestValues.length > 0 ? latestValues.reduce((sum, value) => sum + value, 0) : null;
-    })();
-  const activeStratsCount = visibleStrategies.filter((strategy) => strategy.enabled && matchesPnlLeague(
-    selectedLeagues,
-    strategy.id,
-    [
-      ...positions.filter((position) => position.strategy_id === strategy.id).map((position) => position.instrument),
-      ...trades.filter((trade) => trade.strategy_id === strategy.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
-    ],
-    marketSports,
-  )).length;
+    : scopedPnl.length > 0 && scopedPnl.length === visibleStrategies.length && scopedPnl.every((pnl) => pnl !== undefined)
+      ? scopedPnl.reduce((total, pnl) => total + pnl, 0)
+      : null;
+  const activeStratsCount = visibleStrategies.filter((strategy) => strategy.enabled).length;
   const totalOpenPositions = visiblePositions
     .filter((position) => Math.abs(position.size) > 1e-9)
     .reduce((sum, position) => sum + Math.abs(position.size), 0);
@@ -118,7 +99,7 @@ function App() {
                 <Paper p="sm" radius="md" withBorder style={{ background: 'rgba(255,255,255,0.02)' }}>
                   <Group justify="space-between">
                     <Text size="xs" c="dimmed" fw={600} tt="uppercase">
-                      Net Portfolio PnL
+                      {filteredView ? 'Net PnL in view' : 'Net Portfolio PnL'}
                     </Text>
                     <ThemeIcon
                       size="sm"
@@ -150,7 +131,7 @@ function App() {
                     </ThemeIcon>
                   </Group>
                   <Text size="xl" fw={700} c="sky" mt={2}>
-                    {activeStratsCount} / {strategies.length}
+                    {activeStratsCount} / {visibleStrategies.length}
                   </Text>
                 </Paper>
               </Grid.Col>

@@ -66,7 +66,7 @@ export function StrategiesPanel() {
         s.id,
         [
           ...positions.filter((position) => position.strategy_id === s.id).map((position) => position.instrument),
-          ...trades.filter((trade) => trade.strategy_id === s.id).flatMap((trade) => [trade.instrument, trade.kalshi_ticker]),
+          ...trades.filter((trade) => trade.strategy_id === s.id).map((trade) => trade.instrument ?? trade.kalshi_ticker),
         ],
         marketSports,
       )) return false;
