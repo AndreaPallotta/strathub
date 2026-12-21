@@ -386,3 +386,67 @@ async fn daemon_rest_api_and_ws_stream_contract_tests() {
         .unwrap();
     assert!(fills.is_empty());
 }
+
+#[tokio::test]
+async fn nfl_shadow_strategy_and_exit_estimates_are_visible_in_the_api() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    engine.enable_nfl_fair_value(true);
+    engine.start_shadow_session(60_000);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_engine = engine.clone();
+    tokio::spawn(async move {
+        let _ = serve_on_listener(listener, server_engine).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api");
+    let snapshot: Value = client
+        .get(format!("{base}/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["strategies"][0]["id"], "nfl_fair_value");
+    assert_eq!(snapshot["strategies"][0]["shadow_only"], true);
+    assert_eq!(snapshot["strategies"][0]["enabled"], true);
+    let toggled = client
+        .post(format!("{base}/strategies/nfl_fair_value/toggle"))
+        .json(&json!({"enabled": false}))
+        .send()
+        .await
+        .unwrap();
+    assert!(toggled.status().is_success());
+    let candidates: Value = client
+        .get(format!("{base}/nfl-candidates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(candidates["enabled"], false);
+
+    engine.finish_shadow_session("completed");
+    let exits: Value = client
+        .get(format!("{base}/shadow-exits"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        exits["latest"]["timestamp_ms"],
+        engine
+            .snapshot()
+            .shadow_session
+            .unwrap()
+            .completed_at_ms
+            .unwrap()
+    );
+    assert_eq!(exits["latest"]["full_close_pnl_usd"], 0.0);
+    assert!(exits["five_minutes_ago"].is_null());
+}

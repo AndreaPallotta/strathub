@@ -40,6 +40,8 @@ pub struct StrategySummary {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub shadow_only: bool,
     pub params: StrategyParams,
     pub param_schema: Vec<ParamSpec>,
 }

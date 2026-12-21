@@ -6,6 +6,7 @@ pub mod metrics;
 mod nfl_fair;
 pub mod python_worker;
 pub mod runtime;
+mod shadow_exits;
 pub mod sports;
 pub mod types;
 pub mod webhooks;
@@ -15,6 +16,7 @@ pub use api::{build_router, serve_on_listener, serve_on_listener_with_static};
 pub use metrics::{ProcessMetrics, ProcessMonitor};
 pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
 pub use runtime::EngineHandle;
+pub use shadow_exits::{ShadowExitComparison, ShadowExitSample};
 pub use types::{
     BacktestJobRequest, EngineConfig, EngineEvent, EngineSnapshot, LogEntry, OptimizeJobRequest,
     ShadowSessionStatus, StrategySummary, TradingMode,

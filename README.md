@@ -122,3 +122,16 @@ contracts at the qualifying ask, at least 2¢ of estimated edge per contract, an
 another usable quote at the same price or better after the execution delay.
 The strategy opens at most one paper position per game. Session PnL uses market
 marks. The scoreboard does not settle positions.
+
+### Compare paper exits
+
+During a shadow session, the dashboard estimates what selling all open contracts
+would yield using fresh visible bids, shared book depth, adverse slippage and
+venue taker fees. The current sample and the sample about five minutes earlier
+use the positions and quotes seen at those times. The session report includes
+the cutoff estimate. When bids are stale, missing or too thin, it shows how
+many contracts could not be sold and omits a full-close PnL.
+
+Sampling runs every five seconds and at session end. The most recent 24 hours
+of samples are saved beside the market recording as `.exits.json` after graceful
+shutdown. These comparisons leave the paper portfolio and fill history intact.

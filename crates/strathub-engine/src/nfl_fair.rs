@@ -29,6 +29,7 @@ pub(crate) struct Candidate {
 
 pub(crate) struct NflFair {
     pub paper_fills: bool,
+    pub enabled: bool,
     pending: BTreeMap<Instrument, (tokio::time::Instant, f64)>,
 }
 
@@ -36,7 +37,26 @@ impl NflFair {
     pub fn new(paper_fills: bool) -> Self {
         Self {
             paper_fills,
+            enabled: true,
             pending: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn summary(&self) -> crate::StrategySummary {
+        crate::StrategySummary {
+            id: STRATEGY_ID.to_string(),
+            name: "NFL Fair Value".to_string(),
+            enabled: self.enabled,
+            shadow_only: true,
+            params: Default::default(),
+            param_schema: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.pending.clear();
         }
     }
 

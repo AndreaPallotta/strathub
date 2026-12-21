@@ -42,11 +42,15 @@ async fn get_snapshot(State(engine): State<EngineHandle>) -> impl IntoResponse {
 
 async fn get_nfl_candidates(State(engine): State<EngineHandle>) -> Json<Value> {
     Json(match engine.nfl_candidates() {
-        Some((paper_fills, candidates)) => {
-            json!({ "paper_fills": paper_fills, "candidates": candidates })
+        Some((enabled, paper_fills, candidates)) => {
+            json!({ "enabled": enabled, "paper_fills": paper_fills, "candidates": candidates })
         }
         None => Value::Null,
     })
+}
+
+async fn get_shadow_exits(State(engine): State<EngineHandle>) -> impl IntoResponse {
+    Json(engine.shadow_exit_comparison())
 }
 
 async fn get_games(State(engine): State<EngineHandle>) -> impl IntoResponse {
@@ -254,6 +258,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/api/health", get(get_health))
         .route("/api/snapshot", get(get_snapshot))
         .route("/api/nfl-candidates", get(get_nfl_candidates))
+        .route("/api/shadow-exits", get(get_shadow_exits))
         .route("/api/games", get(get_games))
         .route("/api/metrics", get(get_metrics))
         .route("/api/datasets", get(get_datasets))

@@ -17,6 +17,7 @@ interface Candidate {
 }
 
 interface Rankings {
+  enabled?: boolean;
   paper_fills: boolean;
   candidates: Candidate[];
 }
@@ -64,7 +65,7 @@ export function NflCandidatesPanel() {
     <Card withBorder radius="md" p="md">
       <Text fw={600}>NFL fair-value estimates</Text>
       <Text size="sm" c="dimmed" mb="xs">
-        {rankings.paper_fills ? 'Paper entries enabled.' : 'Candidate list only.'} Fair value starts at 50% and adjusts
+        {rankings.enabled === false ? 'Strategy paused.' : rankings.paper_fills ? 'Paper entries enabled.' : 'Candidate list only.'} Fair value starts at 50% and adjusts
         for score and regulation time remaining. Estimated edge includes modeled taker fees and adverse slippage.
       </Text>
       {failed && <Alert color="yellow">Candidate updates are temporarily unavailable.</Alert>}
@@ -86,7 +87,7 @@ export function NflCandidatesPanel() {
                 <Table.Td>{row.fair === null ? '—' : `${(row.fair * 100).toFixed(1)}%`}</Table.Td>
                 <Table.Td>{cents(row.edge)}</Table.Td>
                 <Table.Td>{age(row.quote_age_ms)} / {age(row.scoreboard_age_ms)}</Table.Td>
-                <Table.Td>{row.reason}</Table.Td>
+                <Table.Td>{rankings.enabled === false ? 'Strategy paused' : row.reason}</Table.Td>
               </Table.Tr>
             ))}
           </Table.Tbody>

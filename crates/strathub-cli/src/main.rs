@@ -4,6 +4,7 @@ mod backtest_cmd;
 use backtest_cmd::{run_backtest_cmd, run_optimize_cmd, CliStrategy};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::time::{Duration, Instant};
@@ -453,7 +454,7 @@ async fn run_shadow(
         max_exposure_usd,
         ..EngineConfig::default()
     };
-    let mut scoreboard_tasks = tokio::task::JoinSet::new();
+    let mut background_tasks = tokio::task::JoinSet::new();
     let (engine, tickers, polymarket_tokens, market_summary) =
         if let Some((kalshi, poly, yes, no)) = manual_pair {
             if yes == no {
@@ -509,7 +510,7 @@ async fn run_shadow(
             engine.track_nfl_games(games.clone());
             let scoreboard_engine = engine.clone();
             let scoreboard_games = games.clone();
-            scoreboard_tasks
+            background_tasks
                 .spawn(async move { poll_nfl_scores(scoreboard_engine, scoreboard_games).await });
             let tokens = games
                 .into_iter()
@@ -569,6 +570,17 @@ async fn run_shadow(
     let start_instant = Instant::now();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(duration_minutes.saturating_mul(60));
+    let exit_engine = engine.clone();
+    background_tasks.spawn(async move {
+        let interval = Duration::from_secs(5);
+        let mut samples =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            samples.tick().await;
+            exit_engine.sample_shadow_exit();
+        }
+    });
     let mut stop_reason = "completed";
     let mut simulated_fills = 0u64;
     loop {
@@ -602,7 +614,7 @@ async fn run_shadow(
 
     engine.set_running(false);
     engine.finish_shadow_session(stop_reason);
-    scoreboard_tasks.shutdown().await;
+    background_tasks.shutdown().await;
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
     let snapshot = engine.snapshot();
@@ -631,12 +643,50 @@ async fn run_shadow(
         event_count,
     );
     println!("{report}");
+    if let Some(exits) = engine.shadow_exit_comparison() {
+        print_exit_estimate("Estimated exit at session end", &exits.latest);
+        if let Some(earlier) = exits.five_minutes_ago {
+            print_exit_estimate("Estimated exit about five minutes earlier", &earlier);
+        }
+        let mut history_path = output.as_os_str().to_os_string();
+        history_path.push(".exits.json");
+        let history_path = PathBuf::from(history_path);
+        let saved = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let contents = serde_json::to_vec_pretty(&engine.shadow_exit_history())?;
+            std::fs::File::create_new(&history_path)?.write_all(&contents)?;
+            Ok(())
+        })();
+        match saved {
+            Ok(()) => println!("Paper exit estimate history: {}", history_path.display()),
+            Err(error) => eprintln!(
+                "Could not save exit estimates to {}: {error}",
+                history_path.display()
+            ),
+        }
+    }
     if let Some(candidates) = engine.nfl_candidate_report() {
         println!("{candidates}");
     }
     let _ = tokio::signal::ctrl_c().await;
     server_task.abort();
     Ok("Shadow dashboard stopped".to_string())
+}
+
+fn print_exit_estimate(label: &str, sample: &strathub_engine::ShadowExitSample) {
+    let timestamp = chrono::DateTime::from_timestamp_millis(sample.timestamp_ms)
+        .map(|time| time.format("%H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| sample.timestamp_ms.to_string());
+    if let Some(pnl) = sample.full_close_pnl_usd {
+        println!(
+            "{label} ({timestamp}): {pnl:+.2} USD PnL, after estimated exit fees of ${:.2}.",
+            sample.exit_fees_usd
+        );
+    } else {
+        println!(
+            "{label} ({timestamp}): full close unavailable. {:.2} contracts could be sold, {:.2} remain. Gross proceeds ${:.2}, estimated exit fees ${:.2}.",
+            sample.closeable_contracts, sample.unclosed_contracts, sample.proceeds_usd, sample.exit_fees_usd,
+        );
+    }
 }
 
 async fn poll_nfl_scores(engine: EngineHandle, pairs: Vec<strathub_feeds::NflMarketPair>) {

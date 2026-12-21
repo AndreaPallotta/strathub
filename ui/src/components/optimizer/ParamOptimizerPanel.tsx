@@ -13,7 +13,7 @@ import {
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconFlame, IconPlayerPlay } from '@tabler/icons-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { runOptimization } from '../../api/engine';
 import { useEngineStore } from '../../state/engineStore';
 import type { OptimizationReport } from '../../types/engine';
@@ -33,7 +33,8 @@ function buildGridValues(start: number, end: number, step: number): number[] {
 }
 
 export function ParamOptimizerPanel() {
-  const strategies = useEngineStore((s) => s.strategies);
+  const allStrategies = useEngineStore((s) => s.strategies);
+  const strategies = useMemo(() => allStrategies.filter((s) => !s.shadow_only), [allStrategies]);
   const datasets = useEngineStore((s) => s.datasets);
   const addLog = useEngineStore((s) => s.addLog);
 
