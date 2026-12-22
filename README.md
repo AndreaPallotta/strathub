@@ -52,6 +52,18 @@ cargo run -p strathub-cli -- kalshi-demo-check
 The check reports demo cash, portfolio value, resting-order count and occupied
 markets. It uses Kalshi's demo endpoint and makes authenticated portfolio reads.
 
+To save a reviewed primary-demo-account checkpoint and compare it later:
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-check --checkpoint /path/to/demo-baseline.json --initialize-checkpoint
+cargo run -p strathub-cli -- kalshi-demo-check --checkpoint /path/to/demo-baseline.json
+```
+
+Checkpoint creation requires a new file. The comparison uses two matching
+observations and checks available cash, resting order state, and open positions.
+It ties the checkpoint to the configured demo key and omits mark-to-market
+portfolio value from the comparison.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.

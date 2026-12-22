@@ -1,10 +1,14 @@
 use crate::FeedError;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::header::HeaderValue;
-use ring::{rand::SystemRandom, signature};
+use ring::{digest, rand::SystemRandom, signature};
 use rustls_pki_types::{pem::PemObject, PrivateKeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 use zeroize::Zeroizing;
 
 const DEMO_ORIGIN: &str = "https://external-api.demo.kalshi.co";
@@ -81,9 +85,13 @@ struct OrdersPage {
     cursor: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DemoOrder {
     order_id: String,
+    ticker: String,
+    book_side: String,
+    yes_price_dollars: String,
+    remaining_count_fp: String,
 }
 
 #[derive(Deserialize)]
@@ -92,10 +100,21 @@ struct PositionsPage {
     cursor: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DemoPosition {
     ticker: String,
+    exchange_index: i64,
     position_fp: String,
+    market_exposure_dollars: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DemoCheckpoint {
+    schema_version: u32,
+    key_fingerprint: [u8; 32],
+    balance_cents: i64,
+    resting_orders: BTreeMap<String, DemoOrder>,
+    positions: Vec<DemoPosition>,
 }
 
 #[derive(Debug, Serialize)]
@@ -170,32 +189,69 @@ impl KalshiDemoClient {
     }
 
     pub async fn check_account(&self) -> Result<DemoAccountCheck, FeedError> {
-        let balance: DemoBalance = self.get("balance", &[]).await?;
-        let orders = self.count_resting_orders().await?;
-        let positions = self.count_occupied_markets().await?;
+        let (balance, state) = self.account_state().await?;
         Ok(DemoAccountCheck {
             environment: "kalshi_demo",
             balance_cents: balance.balance,
             portfolio_value_cents: balance.portfolio_value,
-            resting_orders: orders,
-            occupied_markets: positions,
+            resting_orders: state.resting_orders.len(),
+            occupied_markets: state.positions.len(),
         })
     }
 
-    async fn count_resting_orders(&self) -> Result<usize, FeedError> {
+    /// Reads twice so a changing account cannot be accepted as an initial checkpoint.
+    pub async fn reconciliation_checkpoint(&self) -> Result<DemoCheckpoint, FeedError> {
+        let (_, first) = self.account_state().await?;
+        let (_, second) = self.account_state().await?;
+        if first != second {
+            return Err(FeedError::InvalidPayload(
+                "Kalshi demo account changed during reconciliation".into(),
+            ));
+        }
+        Ok(second)
+    }
+
+    async fn account_state(&self) -> Result<(DemoBalance, DemoCheckpoint), FeedError> {
+        let balance: DemoBalance = self.get("balance", &[("subaccount", "0")]).await?;
+        let resting_orders = self.resting_orders().await?;
+        let positions = self.occupied_markets().await?;
+        let mut key_fingerprint = [0; 32];
+        key_fingerprint
+            .copy_from_slice(digest::digest(&digest::SHA256, self.key_id.as_bytes()).as_ref());
+        let checkpoint = DemoCheckpoint {
+            schema_version: 1,
+            key_fingerprint,
+            balance_cents: balance.balance,
+            resting_orders,
+            positions,
+        };
+        Ok((balance, checkpoint))
+    }
+
+    async fn resting_orders(&self) -> Result<BTreeMap<String, DemoOrder>, FeedError> {
         let mut cursor = String::new();
         let mut visited = BTreeSet::new();
-        let mut orders = BTreeSet::new();
+        let mut orders = BTreeMap::new();
         for _ in 0..100 {
             let page: OrdersPage = self
                 .get(
                     "orders",
-                    &[("status", "resting"), ("cursor", cursor.as_str())],
+                    &[
+                        ("subaccount", "0"),
+                        ("status", "resting"),
+                        ("cursor", cursor.as_str()),
+                    ],
                 )
                 .await?;
-            orders.extend(page.orders.into_iter().map(|order| order.order_id));
+            for order in page.orders {
+                if orders.insert(order.order_id.clone(), order).is_some() {
+                    return Err(FeedError::InvalidPayload(
+                        "duplicate Kalshi demo order during reconciliation".into(),
+                    ));
+                }
+            }
             if page.cursor.is_empty() {
-                return Ok(orders.len());
+                return Ok(orders);
             }
             if !visited.insert(page.cursor.clone()) {
                 break;
@@ -207,13 +263,16 @@ impl KalshiDemoClient {
         ))
     }
 
-    async fn count_occupied_markets(&self) -> Result<usize, FeedError> {
+    async fn occupied_markets(&self) -> Result<Vec<DemoPosition>, FeedError> {
         let mut cursor = String::new();
         let mut visited = BTreeSet::new();
-        let mut markets = BTreeSet::new();
+        let mut positions = BTreeMap::new();
         for _ in 0..100 {
             let page: PositionsPage = self
-                .get("positions", &[("cursor", cursor.as_str())])
+                .get(
+                    "positions",
+                    &[("subaccount", "0"), ("cursor", cursor.as_str())],
+                )
                 .await?;
             for position in page.market_positions {
                 let quantity: f64 = position
@@ -224,12 +283,18 @@ impl KalshiDemoClient {
                     .ok_or_else(|| {
                         FeedError::InvalidPayload("invalid Kalshi demo position quantity".into())
                     })?;
-                if quantity != 0.0 {
-                    markets.insert(position.ticker);
+                if quantity != 0.0
+                    && positions
+                        .insert((position.exchange_index, position.ticker.clone()), position)
+                        .is_some()
+                {
+                    return Err(FeedError::InvalidPayload(
+                        "duplicate Kalshi demo position during reconciliation".into(),
+                    ));
                 }
             }
             if page.cursor.is_empty() {
-                return Ok(markets.len());
+                return Ok(positions.into_values().collect());
             }
             if !visited.insert(page.cursor.clone()) {
                 break;
@@ -267,12 +332,15 @@ mod tests {
                 ("/balance", r#"{"balance":12345,"portfolio_value":200}"#),
                 (
                     "/orders",
-                    r#"{"orders":[{"order_id":"1"}],"cursor":"another"}"#,
+                    r#"{"orders":[{"order_id":"1","ticker":"GAME-A","book_side":"ask","yes_price_dollars":"0.6000","remaining_count_fp":"1.00"}],"cursor":"another"}"#,
                 ),
-                ("/orders", r#"{"orders":[{"order_id":"2"}],"cursor":""}"#),
+                (
+                    "/orders",
+                    r#"{"orders":[{"order_id":"2","ticker":"GAME-B","book_side":"bid","yes_price_dollars":"0.5000","remaining_count_fp":"3.00"}],"cursor":""}"#,
+                ),
                 (
                     "/positions",
-                    r#"{"market_positions":[{"ticker":"GAME-A","position_fp":"-1.25"},{"ticker":"GAME-B","position_fp":"0.00"}],"cursor":""}"#,
+                    r#"{"market_positions":[{"ticker":"GAME-A","exchange_index":0,"position_fp":"-1.25","market_exposure_dollars":"0.4000"},{"ticker":"GAME-B","exchange_index":0,"position_fp":"0.00","market_exposure_dollars":"0.0000"}],"cursor":""}"#,
                 ),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
