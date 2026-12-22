@@ -111,7 +111,7 @@ struct DemoPosition {
     market_exposure_dollars: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemoCheckpoint {
     schema_version: u32,
     key_fingerprint: [u8; 32],
@@ -121,6 +121,20 @@ pub struct DemoCheckpoint {
 }
 
 impl DemoCheckpoint {
+    pub fn available_cents(&self) -> i64 {
+        self.balance_cents
+    }
+
+    pub fn has_resting_orders(&self) -> bool {
+        !self.resting_orders.is_empty()
+    }
+
+    pub fn positions(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.positions
+            .iter()
+            .map(|p| (p.ticker.as_str(), p.position_fp.as_str()))
+    }
+
     pub fn same_account_as(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version && self.key_fingerprint == other.key_fingerprint
     }

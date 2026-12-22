@@ -26,8 +26,11 @@ pub struct DemoFill {
     fill_id: String,
     order_id: String,
     pub count_fp: String,
-    yes_price_dollars: String,
-    fee_cost: String,
+    pub yes_price_dollars: String,
+    pub fee_cost: String,
+    pub is_taker: bool,
+    pub book_side: String,
+    pub ticker: String,
 }
 
 #[derive(Deserialize)]
@@ -65,8 +68,57 @@ fn validate_token(value: &str) -> Result<(), FeedError> {
 }
 
 impl KalshiDemoClient {
+    /// Return NO bids whose complementary prices form the YES ask side.
+    pub async fn demo_no_bids(&self, ticker: &str) -> Result<Vec<(String, String)>, FeedError> {
+        validate_token(ticker)?;
+        #[derive(Deserialize)]
+        struct BookResponse {
+            orderbook_fp: Book,
+        }
+        #[derive(Deserialize)]
+        struct Book {
+            no_dollars: Vec<(String, String)>,
+        }
+        let response = self
+            .http
+            .get(format!(
+                "{}/trade-api/v2/markets/{ticker}/orderbook",
+                self.origin
+            ))
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|_| FeedError::Http("Kalshi demo book request failed".into()))?;
+        if !response.status().is_success() {
+            return Err(FeedError::Http(format!(
+                "Kalshi demo book returned {}",
+                response.status()
+            )));
+        }
+        let response: BookResponse = response
+            .json()
+            .await
+            .map_err(|_| FeedError::Json("invalid Kalshi demo orderbook".into()))?;
+        Ok(response.orderbook_fp.no_dollars)
+    }
+
     /// Place one post-only YES bid for at most five cents with a short venue expiry.
     pub async fn submit_smoke_bid(
+        &self,
+        ticker: &str,
+        client_id: &str,
+        cents: u8,
+        expires_at: i64,
+    ) -> Result<DemoSubmission, FeedError> {
+        if !(1..=5).contains(&cents) {
+            return Err(invalid("Kalshi demo smoke bid exceeds its price bound"));
+        }
+        self.submit_routed_bid(ticker, client_id, cents, expires_at)
+            .await
+    }
+
+    /// Route one post-only YES contract as an expiring demo order.
+    pub async fn submit_routed_bid(
         &self,
         ticker: &str,
         client_id: &str,
@@ -76,7 +128,7 @@ impl KalshiDemoClient {
         validate_token(ticker)?;
         validate_token(client_id)?;
         let now = chrono::Utc::now().timestamp();
-        if !(1..=5).contains(&cents) || !(now + 12..=now + 60).contains(&expires_at) {
+        if !(1..=99).contains(&cents) || !(now + 12..=now + 60).contains(&expires_at) {
             return Err(invalid(
                 "Kalshi demo bid exceeds price or expiration bounds",
             ));
