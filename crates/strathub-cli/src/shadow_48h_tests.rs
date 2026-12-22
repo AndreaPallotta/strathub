@@ -25,7 +25,7 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
         max_quote_age_ms: 5_000,
         slippage_bps: 50.0,
         kalshi_poll_interval_ms: 1_000,
-        sportsbook_prior: false,
+        sportsbook_prior: true,
         markets: serde_json::from_value(json!({
             "type": "sports", "pairs": [], "fair_value": true, "paper_fills": true,
             "rolling": {"sports": ["nfl"], "max_games": 2}
@@ -112,8 +112,11 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
     let sample = activity.sample(&engine.snapshot(), &active, false, start + 301);
     writer.append(start + 301, Event::Activity { sample })?;
 
+    writer.append(start + 302, Event::SportsbookQuotaExhausted)?;
+    engine.stop_sportsbook_for_quota();
     drop(writer);
     let (mut writer, _, engine, fill_count) = BundleWriter::resume(&bundle_path)?;
+    assert!(engine.sportsbook_quota_exhausted());
     assert_eq!(fill_count, 1);
     assert!(engine.snapshot().total_exposure_usd > 0.0);
     assert_eq!(engine.active_shadow_games(), active);
@@ -139,6 +142,7 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
     let audit: Value = serde_json::from_str(&crate::run_audit::audit(&bundle)?)?;
     assert_eq!(audit["completed_48h_with_restart"], true);
     assert_eq!(audit["restart_count"], 1);
+    assert_eq!(audit["sportsbook_quota_exhausted"], true);
     assert_eq!(audit["subscription_changes"], 2);
     assert_eq!(audit["settlement_events"], 1);
     assert_eq!(audit["activity_windows"]["no_eligible_games"], 1);
