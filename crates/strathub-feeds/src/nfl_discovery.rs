@@ -119,7 +119,7 @@ fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, 
 
 pub(crate) fn team_aliases(sport: Sport) -> &'static [(&'static str, &'static [&'static str])] {
     match sport {
-        Sport::NcaaFootball => &[],
+        Sport::NcaaFootball | Sport::NcaaBasketball => &[],
         Sport::Nfl => NFL_TEAMS,
         Sport::Nba => &[
             ("ATL", &["hawks", "atlanta"]),
@@ -370,7 +370,7 @@ pub fn pair_sports_markets(
                 OutcomeSemantics::TwoWayMatchWinner
             },
             settlement_semantics: match sport {
-                Sport::Nfl | Sport::Nba | Sport::NcaaFootball => {
+                Sport::Nfl | Sport::Nba | Sport::NcaaFootball | Sport::NcaaBasketball => {
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
@@ -490,7 +490,7 @@ mod tests {
                 OutcomeSemantics::TwoWayMatchWinner
             );
             let expected_settlement = match sport {
-                Sport::Nfl | Sport::Nba | Sport::NcaaFootball => {
+                Sport::Nfl | Sport::Nba | Sport::NcaaFootball | Sport::NcaaBasketball => {
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,

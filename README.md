@@ -264,7 +264,10 @@ an unambiguous Kalshi winner contract, and an equivalent Polymarket moneyline.
 Use `--mode all-paper` for the generic paper strategy across selected leagues.
 NFL Fair Value and NFL In-Game keep their NFL eligibility filters.
 
-Use `--mode all-paper` to select NFL, NBA, NHL, and MLS.
+The basketball selector includes NCAA Division I men's basketball. Use
+`--leagues ncaa-basketball` to select it separately.
+
+Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,
 strategy list, and run length:
