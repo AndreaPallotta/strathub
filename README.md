@@ -211,7 +211,12 @@ once a minute until the tracked NFL kickoffs. It uses complete two-outcome
 moneylines observed in the last five minutes and falls back to the equal-team
 prior when a quote is missing, stale, or ambiguous. In-game fair value continues
 to use the scoreboard. Capture files include source and receipt timestamps and
-normalized probabilities.
+normalized probabilities. If The Odds API reports exhausted credits, the
+session stops polling, clears the sportsbook prior, and skips new pregame NFL
+Fair Value entries. In-game evaluation continues using the scoreboard. Open
+paper positions keep their marks and can settle. The stop is recorded in the
+bundle and survives a resume. Start a new session to use sportsbook data again
+after credits replenish.
 
 ```sh
 cargo run -p strathub-cli -- shadow --mode nfl-paper --sportsbook-prior

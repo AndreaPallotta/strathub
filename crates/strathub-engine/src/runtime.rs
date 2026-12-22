@@ -56,6 +56,7 @@ struct EngineInner {
     shadow_restart_at_ms: Option<i64>,
     shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
+    sportsbook_quota_exhausted: bool,
     finished_sports_games: BTreeSet<(strathub_feeds::Sport, String)>,
     nfl_venue_local_exits: bool,
     nfl_strategies: BTreeMap<&'static str, NflFair>,
@@ -314,6 +315,7 @@ impl EngineHandle {
                 shadow_restart_at_ms: None,
                 shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
+                sportsbook_quota_exhausted: false,
                 finished_sports_games: BTreeSet::new(),
                 nfl_venue_local_exits: false,
                 nfl_strategies: BTreeMap::new(),
@@ -405,6 +407,7 @@ impl EngineHandle {
             delay_ms: inner.shadow_execution_delay_ms,
             max_age_ms: inner.shadow_max_quote_age_ms,
             slippage_bps: inner.shadow_slippage_bps,
+            sportsbook_quota_exhausted: inner.sportsbook_quota_exhausted,
         };
         Some((
             strategy.enabled,
@@ -512,8 +515,35 @@ impl EngineHandle {
         inner.finished_sports_games.extend(finished);
     }
 
+    pub fn sportsbook_quota_exhausted(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .sportsbook_quota_exhausted
+    }
+
+    pub fn stop_sportsbook_for_quota(&self) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        if inner.sportsbook_quota_exhausted {
+            return;
+        }
+        inner.sportsbook_quota_exhausted = true;
+        for game in &mut inner.tracked_games {
+            game.sportsbook_quote = None;
+            game.nfl_kickoff_prior = None;
+        }
+        for strategy in inner.nfl_strategies.values_mut() {
+            strategy.clear_pending();
+        }
+        let entry = inner.push_log("WARN", "Sportsbook credits exhausted. Pregame NFL entries are paused and in-game evaluation uses the scoreboard.");
+        let _ = self.events_tx.send(EngineEvent::Log { entry });
+    }
+
     pub fn update_sportsbook_quotes(&self, quotes: &[strathub_feeds::sportsbook::SportsbookQuote]) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        if inner.sportsbook_quota_exhausted {
+            return;
+        }
         let restart = inner.shadow_restart_at_ms;
         for game in &mut inner.tracked_games {
             game.update_sportsbook(quotes);
@@ -1187,6 +1217,7 @@ impl EngineHandle {
                                 delay_ms: inner.shadow_execution_delay_ms,
                                 max_age_ms: inner.shadow_max_quote_age_ms,
                                 slippage_bps: inner.shadow_slippage_bps,
+                                sportsbook_quota_exhausted: inner.sportsbook_quota_exhausted,
                             };
                             intents.extend(nfl.order(&inputs, &book));
                         }

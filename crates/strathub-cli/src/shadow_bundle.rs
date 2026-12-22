@@ -162,6 +162,7 @@ pub(crate) enum Event {
     Sportsbook {
         quotes: Vec<SportsbookQuote>,
     },
+    SportsbookQuotaExhausted,
     Gap {
         source: String,
     },
@@ -603,6 +604,7 @@ fn replay_timeline(
                     engine.update_sportsbook_quotes(&quotes);
                 }
             }
+            Event::SportsbookQuotaExhausted => engine.stop_sportsbook_for_quota(),
             Event::Gap { .. } => {}
             Event::Control { control } => {
                 // Rejected requests were journaled before applying, too.
@@ -739,8 +741,14 @@ mod tests {
             (1_000, "in_progress", 0, 0.65, 0.67),
             (2_000, "in_progress", 7, 0.62, 0.65),
             (3_000, "in_progress", 7, 0.35, 0.38),
+            (4_000, "in_progress", 7, 0.44, 0.46),
         ] {
             let now = kickoff + offset;
+            if offset == 4_000 {
+                // With the prior still applied, this bid would not qualify for a sale.
+                writer.append(now, Event::SportsbookQuotaExhausted)?;
+                engine.stop_sportsbook_for_quota();
+            }
             let keys = vec!["fixture".into()];
             let states = vec![serde_json::from_value(json!({
                 "provider_id": "fixture", "scheduled_start_ms": kickoff,
@@ -780,8 +788,16 @@ mod tests {
                 )?;
             }
         }
-        assert_eq!(sides, [OrderSide::Buy, OrderSide::Sell, OrderSide::Buy]);
-        engine.finish_shadow_session_at("completed", kickoff + 4_000);
+        assert_eq!(
+            sides,
+            [
+                OrderSide::Buy,
+                OrderSide::Sell,
+                OrderSide::Buy,
+                OrderSide::Sell
+            ]
+        );
+        engine.finish_shadow_session_at("completed", kickoff + 5_000);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, sides.len() as u64)?)?;
         replay(&path)?;
         fs::remove_dir_all(temp)?;
