@@ -14,6 +14,7 @@ pub enum Sport {
     Nhl,
     Mls,
     NcaaFootball,
+    NcaaBasketball,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,18 +27,19 @@ pub enum SportFamily {
 }
 
 impl Sport {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Nfl,
         Self::Nba,
         Self::Nhl,
         Self::Mls,
         Self::NcaaFootball,
+        Self::NcaaBasketball,
     ];
 
     pub const fn family(self) -> SportFamily {
         match self {
             Self::Nfl | Self::NcaaFootball => SportFamily::Football,
-            Self::Nba => SportFamily::Basketball,
+            Self::Nba | Self::NcaaBasketball => SportFamily::Basketball,
             Self::Nhl => SportFamily::Hockey,
             Self::Mls => SportFamily::Soccer,
         }
@@ -50,6 +52,7 @@ impl Sport {
             Self::Nhl => "nhl",
             Self::Mls => "mls",
             Self::NcaaFootball => "ncaa_football",
+            Self::NcaaBasketball => "ncaa_basketball",
         }
     }
 
@@ -60,6 +63,7 @@ impl Sport {
             Self::Nhl => "KXNHLGAME",
             Self::Mls => "KXMLSGAME",
             Self::NcaaFootball => "KXNCAAFGAME",
+            Self::NcaaBasketball => "KXNCAAMBGAME",
         }
     }
 
@@ -70,6 +74,7 @@ impl Sport {
             Self::Nhl => "hockey/nhl",
             Self::Mls => "soccer/usa.1",
             Self::NcaaFootball => "football/college-football",
+            Self::NcaaBasketball => "basketball/mens-college-basketball",
         }
     }
 }
@@ -273,7 +278,12 @@ pub(crate) fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Op
         let (minutes, seconds) = clock.split_once(':')?;
         let minutes: u32 = minutes.parse().ok()?;
         let seconds: u32 = seconds.parse().ok()?;
-        (minutes <= 15 && seconds < 60).then_some(minutes * 60 + seconds)
+        let max_minutes = if sport == Sport::NcaaBasketball {
+            20
+        } else {
+            15
+        };
+        (minutes <= max_minutes && seconds < 60).then_some(minutes * 60 + seconds)
     });
     let away_team = team(away)?;
     let home_team = team(home)?;

@@ -24,6 +24,13 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
             rules_phrase: "overtime is included",
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
         }),
+        Sport::NcaaBasketball => Some(CollegeMarketRules {
+            polymarket_slug: "cbb",
+            espn_group: Some("50"),
+            game_label: "men's college basketball",
+            rules_phrase: "overtime is included",
+            settlement: SettlementSemantics::GameWinnerIncludingOvertime,
+        }),
         _ => None,
     }
 }
@@ -266,6 +273,59 @@ mod tests {
     use super::*;
     use crate::{parse_gamma_markets, parse_markets_response};
     use serde_json::json;
+
+    fn verify_winner_fixture(
+        league: Sport,
+        ticker: &str,
+        claim: &str,
+        kickoff: &str,
+        teams: [(&str, &str); 2],
+        clock: Option<u32>,
+        rules: &str,
+    ) {
+        let [away, home] = teams;
+        let event = json!({"id":"fixture","date":kickoff,"competitions":[{
+            "status":{"type":{"name":"STATUS_IN_PROGRESS"},"displayClock":"19:30"},
+            "competitors":[
+                {"homeAway":"away","team":{"abbreviation":away.0,"location":away.1}},
+                {"homeAway":"home","team":{"abbreviation":home.0,"location":home.1}}
+            ]
+        }]});
+        let game = parse_college_game(&event, 1, league).unwrap();
+        assert_eq!(game.state.clock_seconds, clock);
+        let kalshi = parse_markets_response(
+            &json!({"markets":[{
+                "ticker":ticker,"status":"active","rules_primary":claim
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let poly = parse_gamma_markets(
+            &json!([{
+                "id":"100","question":"fixture winner","active":true,"gameStartTime":kickoff,
+                "outcomes":serde_json::to_string(&[away.1,home.1]).unwrap(),
+                "clobTokenIds":"[\"1001\",\"1002\"]",
+                "description":rules
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let paired = pair_college_markets(league, &kalshi, &poly, &[game]);
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].kalshi_yes_team, home.0);
+        assert_eq!(paired[0].polymarket_yes_token_id, "1002");
+    }
+
+    #[test]
+    fn basketball_recognizes_a_mens_game_and_twenty_minute_half() {
+        verify_winner_fixture(
+            Sport::NcaaBasketball,
+            "KXNCAAMBGAME-26DEC21NEOMHOW-HOW",
+            "If Howard wins the Omaha vs Howard men's college basketball game originally scheduled for Dec 21, 2026, then the market resolves to Yes.",
+            "2026-12-21T20:00:00Z", [("NEOM","Omaha"), ("HOW","Howard")], Some(1170),
+            "Overtime is included if played.",
+        );
+    }
 
     #[test]
     fn football_pairs_only_unambiguous_same_day_winner_rules() {
