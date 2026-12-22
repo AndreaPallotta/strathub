@@ -471,7 +471,13 @@ mod tests {
                     "DELETE",
                     "/events/orders/order-1",
                     "200 OK",
-                    r#"{"order_id":"order-1","client_order_id":"test-1","reduced_by":"1.00"}"#,
+                    r#"{"order_id":"order-1","reduced_by":"1.00"}"#,
+                ),
+                (
+                    "DELETE",
+                    "/events/orders/order-1",
+                    "200 OK",
+                    r#"{"order_id":"order-1","client_order_id":"different-order","reduced_by":"1.00"}"#,
                 ),
                 (
                     "GET",
@@ -584,6 +590,12 @@ mod tests {
             .cancel_smoke_bid("GAME-A", "test-1", &receipt.order_id)
             .await
             .unwrap();
+        assert!(client
+            .cancel_smoke_bid("GAME-A", "test-1", &receipt.order_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different order"));
         let order = client
             .find_smoke_order("GAME-A", "test-1", expiration - 60)
             .await

@@ -200,10 +200,13 @@ enum Command {
         #[arg(long, required = true)]
         confirm_demo: bool,
     },
-    /// Read the venue outcome of a previously journaled Kalshi demo smoke test.
+    /// Read the venue outcome of a journaled Kalshi demo order.
     KalshiDemoInspect {
+        #[arg(long, required_unless_present = "active", conflicts_with = "active")]
+        journal: Option<PathBuf>,
+        /// Read the active intent from the local safety directory.
         #[arg(long)]
-        journal: PathBuf,
+        active: bool,
     },
     /// Route one fresh strategy-supplied YES bid through the guarded demo account.
     KalshiDemoRoute {
@@ -219,6 +222,9 @@ enum Command {
         observed_at: chrono::DateTime<chrono::Utc>,
         #[arg(long, required = true)]
         confirm_demo: bool,
+        /// Interrupt the command after a 1-cent demo bid is acknowledged so recovery can be tested.
+        #[arg(long)]
+        recovery_test: bool,
     },
     /// Persistently stop demo submissions and cancel the recorded smoke order.
     KalshiDemoHalt,
@@ -1618,14 +1624,17 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             journal,
             confirm_demo: _,
         }) => demo_smoke::run(&ticker, bid_cents, &journal).await,
-        Some(Command::KalshiDemoInspect { journal }) => demo_smoke::inspect(&journal).await,
+        Some(Command::KalshiDemoInspect { journal, active: _ }) => {
+            demo_smoke::inspect(journal.as_deref()).await
+        }
         Some(Command::KalshiDemoRoute {
             signal_id,
             ticker,
             bid_cents,
             observed_at,
             confirm_demo: _,
-        }) => demo_smoke::route(&signal_id, &ticker, bid_cents, observed_at).await,
+            recovery_test,
+        }) => demo_smoke::route(&signal_id, &ticker, bid_cents, observed_at, recovery_test).await,
         Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
         None | Some(Command::Version) => Ok(format_version()),

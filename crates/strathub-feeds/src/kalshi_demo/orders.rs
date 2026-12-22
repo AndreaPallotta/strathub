@@ -36,7 +36,7 @@ pub struct DemoFill {
 #[derive(Deserialize)]
 struct Cancelled {
     order_id: String,
-    client_order_id: String,
+    client_order_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +174,12 @@ impl KalshiDemoClient {
                 None,
             )
             .await?;
-        if response.order_id != order_id || response.client_order_id != client_id {
+        if response.order_id != order_id
+            || response
+                .client_order_id
+                .as_deref()
+                .is_some_and(|id| id != client_id)
+        {
             return Err(invalid("Kalshi demo cancel returned a different order"));
         }
         Ok(())

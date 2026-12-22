@@ -221,10 +221,18 @@ fn safety_error(error: impl std::fmt::Display) -> String {
     format!("Kalshi demo safety gate: {error}")
 }
 
-pub(crate) async fn inspect(journal: &Path) -> Result<String, String> {
-    let file =
-        File::open(journal).map_err(|error| format!("Could not open demo journal: {error}"))?;
-    let intent: Intent = serde_json::from_reader(file).map_err(|error| error.to_string())?;
+pub(crate) async fn inspect(journal: Option<&Path>) -> Result<String, String> {
+    let intent: Intent = if let Some(journal) = journal {
+        let file =
+            File::open(journal).map_err(|error| format!("Could not open demo journal: {error}"))?;
+        serde_json::from_reader(file).map_err(|error| error.to_string())?
+    } else {
+        Safety::local()
+            .map_err(safety_error)?
+            .active()
+            .map_err(safety_error)?
+            .ok_or("There is no active demo intent.")?
+    };
     if intent.version != 1 {
         return Err("Unsupported demo journal version".into());
     }
