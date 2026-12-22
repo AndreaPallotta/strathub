@@ -28,6 +28,7 @@ use strathub_feeds::{
     POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 
+mod position_exit_compare;
 mod scorecard;
 
 mod live_settlement;
@@ -350,6 +351,14 @@ enum Command {
         /// Attempt the cutoff exit this many seconds before the recorded session end.
         #[arg(long, default_value_t = 0)]
         cutoff_seconds_before_end: u64,
+    },
+    /// Compare executable profit exits for individual strategy positions.
+    ComparePositionExits {
+        path: PathBuf,
+        #[arg(long)]
+        strategy: String,
+        #[arg(long)]
+        profit_usd: f64,
     },
     /// Continue an interrupted paper session from its verified bundle.
     ResumeShadow {
@@ -1601,6 +1610,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::CompareSignals { path }) => {
             shadow_bundle::compare_signals(&path).map_err(|e| e.to_string())
         }
+        Some(Command::ComparePositionExits {
+            path,
+            strategy,
+            profit_usd,
+        }) => position_exit_compare::compare(&path, &strategy, profit_usd)
+            .map_err(|error| error.to_string()),
         Some(Command::CompareRun {
             path,
             edge_profit_usd,

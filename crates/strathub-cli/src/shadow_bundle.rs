@@ -788,6 +788,15 @@ mod tests {
         );
         engine.finish_shadow_session_at("completed", kickoff + 5_000);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, sides.len() as u64)?)?;
+        let position_exit: serde_json::Value = serde_json::from_str(
+            &crate::position_exit_compare::compare(&path, "nfl_in_game", 0.10)?,
+        )?;
+        assert_eq!(position_exit["exits"].as_array().unwrap().len(), 1);
+        assert_eq!(position_exit["counterfactual"]["open_contracts"], 0.0);
+        assert_eq!(
+            position_exit["later_fills_suppressed_for_exited_positions"],
+            3
+        );
         replay(&path)?;
         fs::remove_dir_all(temp)?;
         Ok(())
