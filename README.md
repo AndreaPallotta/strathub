@@ -242,6 +242,18 @@ another usable quote at the same price or better after the execution delay.
 The strategy opens at most one paper position per game. Session PnL uses market
 marks. The scoreboard does not settle positions.
 
+To benchmark sports cross-venue pricing on recorded books:
+
+```sh
+cargo run -p strathub-cli -- benchmark-cross-venue <bundle> --minimum-edge-usd 0.10
+```
+
+This offline experiment models complementary two-way positions on Kalshi and
+Polymarket with separate execution delays. It reports completed pairs,
+unmatched exposure and recorded mean-reversion PnL. Only settlement events
+present in the capture are applied. The simulated second leg can move against
+the first after it fills.
+
 ### NFL in-game paper strategy
 
 Start shortly before kickoff and leave time for the full game:
