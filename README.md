@@ -119,6 +119,18 @@ session finalizes.
 cargo run -p strathub-cli -- shadow --sports nfl,nba --strategies mean-reversion,nfl-fair-value --headless
 ```
 
+Use `--mode all-paper` (or `--mode all`) to select NFL, NBA, NHL, and MLS.
+Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
+NFL games, each with its own paper positions. You can override the leagues,
+strategy list, and run length:
+
+```sh
+cargo run -p strathub-cli -- shadow --mode all-paper --sports nba,nfl --duration-minutes 120
+```
+
+The game cap is shared. When multiple leagues have usable pairs, the earliest
+game in each gets a slot before the remaining slots are filled by kickoff time.
+
 Each shadow run writes a `.bundle` directory beside its market capture. Use the
 path printed at shutdown to inspect the manifest and final accounting or replay
 the recorded feed and scoreboard inputs offline.
@@ -208,7 +220,8 @@ Start shortly before kickoff and leave time for the full game:
 cargo run -p strathub-cli -- shadow --sports nfl --strategies nfl-in-game --duration-minutes 240
 ```
 
-NFL In-Game is opt-in. It uses up to five contracts and one open position
+NFL In-Game is also included in the all-paper preset. It uses up to five
+contracts and one open position
 per game for this strategy. During regulation it buys when fair value exceeds
 the ask by at least 2¢ per contract after estimated fees and slippage. It sells
 when the net executable bid exceeds the fair value of holding by the same
