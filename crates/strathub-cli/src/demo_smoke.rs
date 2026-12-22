@@ -6,12 +6,16 @@ use std::{
 };
 use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoFill, DemoOrderState, KalshiDemoClient};
 
+mod routing;
 mod safety;
+pub(crate) use routing::route;
 use safety::Safety;
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
     version: u32,
+    #[serde(default)]
+    route: Option<routing::RouteMeta>,
     ticker: String,
     client_order_id: String,
     bid_cents: u8,
@@ -58,6 +62,7 @@ pub(crate) async fn run(ticker: &str, bid_cents: u8, journal: &Path) -> Result<S
     let now = chrono::Utc::now();
     let intent = Intent {
         version: 1,
+        route: None,
         ticker: ticker.into(),
         client_order_id: format!(
             "strathub-smoke-{}-{}",
@@ -185,6 +190,11 @@ pub(crate) async fn resume() -> Result<String, String> {
         if intent.version != 1 || !client.owns_checkpoint(&intent.baseline) {
             return Err("Demo stays halted. The active intent belongs to a different demo key or journal version.".into());
         }
+        if intent.route.is_some() {
+            routing::recover(&safety, &client, &intent).await?;
+            safety.resume(&marker).map_err(safety_error)?;
+            return Ok("Demo submissions resumed after routing reconciliation.".into());
+        }
         let evidence = observe(&client, &intent).await.map_err(safety_error)?;
         // A lost or rejected submission can leave no order. Wait past venue
         // expiration and require the original account state before clearing it.
@@ -198,14 +208,9 @@ pub(crate) async fn resume() -> Result<String, String> {
             ));
         }
         safety.clear_active().map_err(safety_error)?;
-    } else if !client
-        .reconciliation_checkpoint()
-        .await
-        .map_err(safety_error)?
-        .is_flat_with_available_cash(0)
-    {
+    } else if !routing::check_resume(&safety, &client).await? {
         return Err(
-            "Demo stays halted until the primary account is flat with no resting orders.".into(),
+            "Demo stays halted because the account differs from the routing journal.".into(),
         );
     }
     safety.resume(&marker).map_err(safety_error)?;
@@ -234,6 +239,13 @@ async fn observe(
     client: &KalshiDemoClient,
     intent: &Intent,
 ) -> Result<Evidence, strathub_feeds::FeedError> {
+    Ok(observe_with_checkpoint(client, intent).await?.0)
+}
+
+async fn observe_with_checkpoint(
+    client: &KalshiDemoClient,
+    intent: &Intent,
+) -> Result<(Evidence, DemoCheckpoint), strathub_feeds::FeedError> {
     let order = client
         .find_smoke_order(
             &intent.ticker,
@@ -254,16 +266,19 @@ async fn observe(
     let account_matches_baseline = current == intent.baseline;
     let (fills_match_order, canceled_without_fill) =
         reconcile_order(order.as_ref(), &fills, account_matches_baseline);
-    Ok(Evidence {
-        environment: "kalshi_demo",
-        client_order_id: intent.client_order_id.clone(),
-        expires_at: intent.expires_at,
-        order,
-        fills,
-        fills_match_order,
-        account_matches_baseline,
-        canceled_without_fill,
-    })
+    Ok((
+        Evidence {
+            environment: "kalshi_demo",
+            client_order_id: intent.client_order_id.clone(),
+            expires_at: intent.expires_at,
+            order,
+            fills,
+            fills_match_order,
+            account_matches_baseline,
+            canceled_without_fill,
+        },
+        current,
+    ))
 }
 
 fn reconcile_order(
@@ -323,6 +338,7 @@ mod tests {
         let fill: DemoFill = serde_json::from_value(json!({
             "fill_id":"fill-1", "order_id":"order-1", "count_fp":"0.25",
             "yes_price_dollars":"0.0500", "fee_cost":"0.0000",
+            "is_taker":false, "book_side":"bid", "ticker":"GAME-A",
         }))
         .unwrap();
         let canceled = order("canceled", "0.00", "0.00");
