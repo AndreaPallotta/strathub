@@ -2,6 +2,7 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod cross_venue_benchmark;
+mod demo_checkpoint;
 mod exit_compare;
 mod nfl_model_benchmark;
 mod rolling_games;
@@ -178,7 +179,14 @@ enum Command {
     /// Show version and workspace crate info
     Version,
     /// Verify a local Kalshi demo key with read-only portfolio requests.
-    KalshiDemoCheck,
+    KalshiDemoCheck {
+        /// Compare a fresh account snapshot against this local checkpoint.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Create a checkpoint at a new path.
+        #[arg(long, requires = "checkpoint")]
+        initialize_checkpoint: bool,
+    },
     /// Start the engine and the dashboard together.
     Up {
         #[arg(long)]
@@ -1538,7 +1546,10 @@ fn checks_len() -> usize {
 
 async fn run_cli(cli: Cli) -> Result<String, String> {
     match cli.command {
-        Some(Command::KalshiDemoCheck) => {
+        Some(Command::KalshiDemoCheck {
+            checkpoint,
+            initialize_checkpoint,
+        }) => {
             let key_id = std::env::var("KALSHI_DEMO_KEY_ID")
                 .map_err(|_| "set KALSHI_DEMO_KEY_ID to the demo key ID")?;
             let path = std::env::var_os("KALSHI_DEMO_PRIVATE_KEY_FILE")
@@ -1547,6 +1558,14 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             let client =
                 strathub_feeds::kalshi_demo::KalshiDemoClient::from_key_file(&key_id, &path)
                     .map_err(|error| error.to_string())?;
+            if let Some(path) = checkpoint {
+                let current = client
+                    .reconciliation_checkpoint()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return demo_checkpoint::compare_or_create(&path, &current, initialize_checkpoint)
+                    .map_err(|error| error.to_string());
+            }
             let account = client
                 .check_account()
                 .await
