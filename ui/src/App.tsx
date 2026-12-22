@@ -23,7 +23,7 @@ import { PresentationFilters } from './components/filters/PresentationFilters';
 import { useEngineStream } from './hooks/useEngineStream';
 import { useEngineStore } from './state/engineStore';
 import { loadPrefs, savePrefs } from './lib/prefs';
-import { matchesLeague, matchesPnlLeague, pnlSeriesForStrategy, usePresentationFilters } from './state/presentationFilters';
+import { matchesLeague, matchesPnlLeague, pnlForView, pnlSeriesForStrategy, usePresentationFilters } from './state/presentationFilters';
 
 function App() {
   useEngineStream();
@@ -74,15 +74,20 @@ function App() {
     && matchesLeague(selectedLeagues, position.strategy_id, [position.instrument], marketSports));
   const filteredView = selectedFilterStrategies.length > 0 || selectedLeagues.length > 0;
   const onlyStrategyId = strategies.length === 1 ? strategies[0].id : undefined;
-  const scopedPnl = filteredView ? visibleStrategies
+  const latestPoint = pnlSeries.at(-1);
+  const exactFilteredPnl = latestPoint && filteredView
+    ? pnlForView(latestPoint, selectedFilterStrategies, selectedLeagues)
+    : undefined;
+  const scopedPnl = filteredView && exactFilteredPnl === undefined ? visibleStrategies
     .filter((strategy) => selectedLeagues.length === 0
       || matchesPnlLeague(selectedLeagues, strategy.id, instrumentsFor(strategy.id), marketSports))
     .map((strategy) => pnlSeriesForStrategy(strategy.id, onlyStrategyId, strategyPnl, pnlSeries).at(-1)?.pnl) : [];
   const latestPnl = !filteredView
-    ? pnlSeries.at(-1)?.pnl ?? null
-    : scopedPnl.length > 0 && scopedPnl.length === visibleStrategies.length && scopedPnl.every((pnl) => pnl !== undefined)
+    ? latestPoint?.pnl ?? null
+    : exactFilteredPnl ?? (scopedPnl.length > 0 && scopedPnl.length === visibleStrategies.length
+      && scopedPnl.every((pnl) => pnl !== undefined)
       ? scopedPnl.reduce((total, pnl) => total + pnl, 0)
-      : null;
+      : null);
   const activeStratsCount = visibleStrategies.filter((strategy) => strategy.enabled).length;
   const totalOpenPositions = visiblePositions
     .filter((position) => Math.abs(position.size) > 1e-9)

@@ -13,6 +13,7 @@ import type {
   DaemonPosition,
   DaemonProcessMetrics,
   ExecutionReport,
+  PnlBreakdown,
   ShadowSessionStatus,
   Strategy,
   TradingMode,
@@ -44,6 +45,8 @@ type DaemonWsEvent =
       type: 'pnl_update';
       timestamp_ms: number;
       equity_usd: number;
+      feed_event_index?: number;
+      breakdown?: PnlBreakdown[];
       total_pnl_usd: number;
       realized_pnl_usd: number;
       unrealized_pnl_usd: number;
@@ -136,7 +139,7 @@ export function useEngineStream() {
               pnl: evt.total_pnl_usd,
             });
           } else {
-            s.addPnlPoint({ t: evt.timestamp_ms, pnl: evt.total_pnl_usd });
+            s.addPnlPoint({ t: evt.timestamp_ms, pnl: evt.total_pnl_usd, breakdown: evt.breakdown }, evt.feed_event_index);
           }
           break;
         case 'metrics':

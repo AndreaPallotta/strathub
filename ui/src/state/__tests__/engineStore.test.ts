@@ -60,6 +60,8 @@ describe('engineStore Zustand state', () => {
       cash_usd: 9950,
       equity_usd: 10010,
       total_pnl_usd: 10,
+      pnl_timestamp_ms: 1000,
+      pnl_breakdown: [{ strategy_id: 'arb_1', sport: null, pnl_usd: 10 }],
       realized_pnl_usd: 5,
       unrealized_pnl_usd: 5,
       total_exposure_usd: 50,
@@ -119,6 +121,13 @@ describe('engineStore Zustand state', () => {
     expect(state.trades).toHaveLength(1);
     expect(state.logs).toEqual(['[info] engine booted']);
     expect(state.metrics?.lastCpu).toBe(4.5);
+    expect(state.pnlSeries).toEqual([{
+      t: 1000, pnl: 10, breakdown: [{ strategy_id: 'arb_1', sport: null, pnl_usd: 10 }],
+    }]);
+    state.addPnlPoint({ t: 900, pnl: 2 }, 41);
+    state.addPnlPoint({ t: 1100, pnl: 11, breakdown: [] }, 43);
+    expect(useEngineStore.getState().pnlSeries.map((point) => point.t)).toEqual([1000, 1100]);
+
   });
 
   it('tracks runtime state, datasets and keeps per-strategy params isolated on update', () => {

@@ -131,3 +131,11 @@ export function pnlSeriesForStrategy(
   if (points?.length) return points;
   return id === onlyStrategyId ? portfolioPnl : [];
 }
+
+export function pnlForView(point: PnlPoint, strategyIds: string[], leagues: string[]): number | undefined {
+  return point.breakdown?.reduce((sum, row) => {
+    const strategyMatches = strategyIds.length === 0 || strategyIds.includes(row.strategy_id);
+    const leagueMatches = leagues.length === 0 || leagues.includes(row.sport ?? 'unclassified');
+    return strategyMatches && leagueMatches ? sum + row.pnl_usd : sum;
+  }, 0);
+}

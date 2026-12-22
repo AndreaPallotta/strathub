@@ -152,3 +152,54 @@ fn observe_only_evaluates_and_reports_without_filling_other_strategies_orders() 
         .unwrap();
     assert!(fills.iter().any(|fill| fill.strategy_id == "held"));
 }
+
+#[test]
+fn filtered_pnl_includes_fees_and_settlement_with_sport_attribution() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    let pair = serde_json::from_value(serde_json::json!({
+        "sport": "nfl", "event_key": "fixture", "away_team": "NE", "home_team": "KC",
+        "kickoff_ms": 30_000, "kalshi_market_id": "game", "kalshi_yes_team": "NE",
+        "polymarket_market_id": "poly", "polymarket_yes_token_id": "1",
+        "polymarket_no_token_id": "2"
+    }))
+    .unwrap();
+    engine.track_sports_games(vec![pair]);
+    engine.register_strategy(Box::new(Buyer("fair", StrategyParams::new())), true);
+    let mut events = engine.subscribe();
+    engine
+        .process_feed_event_at(book("game", 1_000), 1_001)
+        .unwrap();
+    let event = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            strathub_engine::EngineEvent::PnlUpdate { breakdown, .. } => Some(breakdown),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(event.len(), 1);
+    assert_eq!(event[0].strategy_id, "fair");
+    assert_eq!(event[0].sport, Some(strathub_feeds::Sport::Nfl));
+    assert!(event[0].pnl_usd < 0.0);
+    assert!((event[0].pnl_usd - engine.snapshot().total_pnl_usd).abs() < 1e-8);
+    assert_eq!(engine.snapshot().pnl_timestamp_ms, Some(1_000));
+
+    engine.track_sports_games(vec![]);
+    engine
+        .process_feed_event_at(
+            FeedEvent::Settlement(strathub_core::SettlementEvent {
+                venue: Venue::Kalshi,
+                market_id: "game".into(),
+                winning_outcome: Outcome::Yes,
+                timestamp_ms: 2_000,
+            }),
+            2_000,
+        )
+        .unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.total_exposure_usd, 0.0);
+    assert_eq!(
+        snapshot.pnl_breakdown[0].sport,
+        Some(strathub_feeds::Sport::Nfl)
+    );
+    assert!(snapshot.pnl_breakdown[0].pnl_usd > 0.0);
+    assert!((snapshot.pnl_breakdown[0].pnl_usd - snapshot.total_pnl_usd).abs() < 1e-8);
+}

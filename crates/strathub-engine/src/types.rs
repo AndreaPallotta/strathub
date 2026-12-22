@@ -126,6 +126,14 @@ pub struct ExecutionReport {
     pub exposure_after_usd: f64,
 }
 
+/// Net ledger PnL attributed to a strategy and an optional sports league.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PnlBreakdown {
+    pub strategy_id: String,
+    pub sport: Option<strathub_feeds::Sport>,
+    pub pnl_usd: f64,
+}
+
 /// Full point-in-time state snapshot returned over REST and dashboard bootstrap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
@@ -138,6 +146,9 @@ pub struct EngineSnapshot {
     pub cash_usd: f64,
     pub equity_usd: f64,
     pub total_pnl_usd: f64,
+    pub pnl_timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub pnl_breakdown: Vec<PnlBreakdown>,
     pub realized_pnl_usd: f64,
     pub unrealized_pnl_usd: f64,
     pub total_exposure_usd: f64,
@@ -197,6 +208,8 @@ pub enum EngineEvent {
     },
     PnlUpdate {
         timestamp_ms: i64,
+        feed_event_index: u64,
+        breakdown: Vec<PnlBreakdown>,
         equity_usd: f64,
         total_pnl_usd: f64,
         realized_pnl_usd: f64,
