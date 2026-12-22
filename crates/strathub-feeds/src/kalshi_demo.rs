@@ -1,6 +1,6 @@
 use crate::FeedError;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::header::HeaderValue;
+use reqwest::{header::HeaderValue, Method};
 use ring::{digest, rand::SystemRandom, signature};
 use rustls_pki_types::{pem::PemObject, PrivateKeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -10,6 +10,9 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
+
+mod orders;
+pub use orders::{DemoFill, DemoOrderState, DemoSubmission};
 
 const DEMO_ORIGIN: &str = "https://external-api.demo.kalshi.co";
 const BASE_PATH: &str = "/trade-api/v2/portfolio";
@@ -65,7 +68,7 @@ impl Signer {
     }
 }
 
-/// Authenticated event-contract demo account reads on a fixed demo API origin.
+/// Authenticated event-contract requests on a fixed demo API origin.
 pub struct KalshiDemoClient {
     origin: String,
     http: reqwest::Client,
@@ -145,6 +148,7 @@ impl KalshiDemoClient {
         key_id.set_sensitive(true);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| FeedError::Http("could not initialize Kalshi demo client".into()))?;
@@ -161,18 +165,32 @@ impl KalshiDemoClient {
         endpoint: &'static str,
         query: &[(&str, &str)],
     ) -> Result<T, FeedError> {
+        self.request(Method::GET, endpoint, query, None).await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        endpoint: &str,
+        query: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> Result<T, FeedError> {
         let path = format!("{BASE_PATH}/{endpoint}");
         let timestamp = chrono::Utc::now().timestamp_millis().to_string();
         let header = self
             .signer
-            .header(format!("{timestamp}GET{path}").as_bytes())?;
-        let response = self
+            .header(format!("{timestamp}{method}{path}").as_bytes())?;
+        let mut request = self
             .http
-            .get(format!("{}{path}", self.origin))
+            .request(method, format!("{}{path}", self.origin))
             .query(query)
             .header("KALSHI-ACCESS-KEY", self.key_id.clone())
             .header("KALSHI-ACCESS-TIMESTAMP", timestamp)
-            .header("KALSHI-ACCESS-SIGNATURE", header)
+            .header("KALSHI-ACCESS-SIGNATURE", header);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
             .send()
             .await
             .map_err(|_| FeedError::Http(format!("Kalshi demo {endpoint} request failed")))?;
@@ -314,7 +332,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn demo_reads_sign_without_query_or_exposing_secrets() {
+    async fn demo_requests_sign_without_query_or_exposing_secrets() {
         let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let der = Zeroizing::new(PrivateKeyDer::Pkcs8(pkcs8.as_ref().to_vec().into()));
         let mut client =
@@ -328,19 +346,55 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         client.origin = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            for (expected, body) in [
-                ("/balance", r#"{"balance":12345,"portfolio_value":200}"#),
+            for (method, expected, status, body) in [
                 (
+                    "GET",
+                    "/balance",
+                    "200 OK",
+                    r#"{"balance":12345,"portfolio_value":200}"#,
+                ),
+                (
+                    "GET",
                     "/orders",
+                    "200 OK",
                     r#"{"orders":[{"order_id":"1","ticker":"GAME-A","book_side":"ask","yes_price_dollars":"0.6000","remaining_count_fp":"1.00"}],"cursor":"another"}"#,
                 ),
                 (
+                    "GET",
                     "/orders",
+                    "200 OK",
                     r#"{"orders":[{"order_id":"2","ticker":"GAME-B","book_side":"bid","yes_price_dollars":"0.5000","remaining_count_fp":"3.00"}],"cursor":""}"#,
                 ),
                 (
+                    "GET",
                     "/positions",
+                    "200 OK",
                     r#"{"market_positions":[{"ticker":"GAME-A","exchange_index":0,"position_fp":"-1.25","market_exposure_dollars":"0.4000"},{"ticker":"GAME-B","exchange_index":0,"position_fp":"0.00","market_exposure_dollars":"0.0000"}],"cursor":""}"#,
+                ),
+                (
+                    "POST",
+                    "/events/orders",
+                    "201 Created",
+                    r#"{"order_id":"order-1","client_order_id":"test-1","fill_count":"0.00","remaining_count":"1.00"}"#,
+                ),
+                (
+                    "DELETE",
+                    "/events/orders/order-1",
+                    "200 OK",
+                    r#"{"order_id":"order-1","client_order_id":"test-1","reduced_by":"1.00"}"#,
+                ),
+                (
+                    "GET",
+                    "/orders",
+                    "200 OK",
+                    r#"{"orders":[{"order_id":"order-1","client_order_id":"test-1","status":"canceled","ticker":"GAME-A","fill_count_fp":"0.00","remaining_count_fp":"0.00"}],"cursor":""}"#,
+                ),
+                ("GET", "/fills", "200 OK", r#"{"fills":[],"cursor":""}"#),
+                (
+                    "POST",
+                    "/events/orders",
+                    "400 Bad Request",
+                    r#"{"internal":"demo-fixture"}"#,
                 ),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -356,6 +410,22 @@ mod tests {
                         Some((key.to_ascii_lowercase(), value))
                     })
                     .collect();
+                assert_eq!(request.split_whitespace().next(), Some(method));
+                if method == "POST" {
+                    let length = headers["content-length"].parse().unwrap();
+                    let mut bytes = vec![0; length];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["side"], "bid");
+                    assert_eq!(body["count"], "1.00");
+                    assert_eq!(body["price"], "0.0500");
+                    assert_eq!(body["post_only"], true);
+                    assert_eq!(body["cancel_order_on_pause"], true);
+                    assert_eq!(body["subaccount"], 0);
+                    assert!(
+                        body["expiration_time"].as_i64().unwrap() > chrono::Utc::now().timestamp()
+                    );
+                }
                 let target = request
                     .lines()
                     .next()
@@ -366,16 +436,51 @@ mod tests {
                 let path = target.split('?').next().unwrap();
                 assert_eq!(path, format!("{BASE_PATH}{expected}"));
                 assert_eq!(headers["kalshi-access-key"], "demo-fixture");
-                let message = format!("{}GET{path}", headers["kalshi-access-timestamp"]);
+                if method == "DELETE" {
+                    assert!(target.contains("market_ticker=GAME-A"));
+                }
+                let message = format!("{}{method}{path}", headers["kalshi-access-timestamp"]);
                 let signature = STANDARD.decode(headers["kalshi-access-signature"]).unwrap();
                 signature::UnparsedPublicKey::new(&signature::ED25519, &public)
                     .verify(message.as_bytes(), &signature)
                     .unwrap();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
         let account = client.check_account().await.unwrap();
+        let expiration = chrono::Utc::now().timestamp() + 55;
+        assert!(client
+            .submit_smoke_bid("GAME-A", "test-1", 6, expiration)
+            .await
+            .is_err());
+        let receipt = client
+            .submit_smoke_bid("GAME-A", "test-1", 5, expiration)
+            .await
+            .unwrap();
+        assert_eq!(receipt.remaining_count, "1.00");
+        client
+            .cancel_smoke_bid("GAME-A", "test-1", &receipt.order_id)
+            .await
+            .unwrap();
+        let order = client
+            .find_smoke_order("GAME-A", "test-1", expiration - 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(order.status, "canceled");
+        assert!(client
+            .smoke_fills(&order.order_id)
+            .await
+            .unwrap()
+            .is_empty());
+        let rejection = client
+            .submit_smoke_bid("GAME-A", "test-1", 5, expiration)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rejection.contains("400"));
+        assert!(!rejection.contains("demo-fixture"));
         task.await.unwrap();
         assert_eq!(account.balance_cents, 12345);
         assert_eq!(account.resting_orders, 2);
