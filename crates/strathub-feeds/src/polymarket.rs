@@ -536,12 +536,8 @@ impl PolymarketClient {
             get_text_with_retry(&self.http, Venue::Polymarket, &sports_url, &self.retry).await?;
         let sports: Value =
             serde_json::from_str(&sports_body).map_err(|e| FeedError::Json(e.to_string()))?;
-        let league = match sport {
-            crate::Sport::Nfl => "nfl",
-            crate::Sport::Nba => "nba",
-            crate::Sport::Nhl => "nhl",
-            crate::Sport::Mls => "mls",
-        };
+        let league = crate::college::market_rules(sport)
+            .map_or_else(|| sport.league_key(), |rules| rules.polymarket_slug);
         let series = sports_series_id(&sports, league).ok_or_else(|| {
             FeedError::SchemaDrift(format!("Polymarket sports metadata has no {league} series"))
         })?;
