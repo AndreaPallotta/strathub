@@ -4,10 +4,10 @@ import { useEngineStore } from '../../state/engineStore';
 import { usePresentationFilters } from '../../state/presentationFilters';
 
 const LEAGUES = [
-  { value: 'nfl', label: 'NFL' },
-  { value: 'nba', label: 'NBA' },
-  { value: 'nhl', label: 'NHL' },
-  { value: 'mls', label: 'MLS' },
+  { group: 'Football', items: [{ value: 'nfl', label: 'NFL' }] },
+  { group: 'Basketball', items: [{ value: 'nba', label: 'NBA' }] },
+  { group: 'Hockey', items: [{ value: 'nhl', label: 'NHL' }] },
+  { group: 'Soccer', items: [{ value: 'mls', label: 'MLS' }] },
   { value: 'unclassified', label: 'Unclassified' },
 ];
 

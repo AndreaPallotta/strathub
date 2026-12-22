@@ -250,6 +250,14 @@ session finalizes.
 cargo run -p strathub-cli -- shadow --sports nfl,nba --strategies mean-reversion,nfl-fair-value --headless
 ```
 
+Use sport names for discovery and `--leagues` to narrow the selection. Existing
+league names remain valid in `--sports`, and `--mode nfl-paper` remains NFL-only.
+
+```sh
+cargo run -p strathub-cli -- shadow --mode all-paper --sports football,basketball
+cargo run -p strathub-cli -- shadow --mode all-paper --sports football --leagues nfl
+```
+
 Use `--mode all-paper` to select NFL, NBA, NHL, and MLS.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,

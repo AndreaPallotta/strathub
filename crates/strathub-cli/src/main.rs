@@ -53,21 +53,49 @@ enum CliVenue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliSport {
+    Football,
+    Basketball,
+    Baseball,
+    Hockey,
+    Soccer,
     Nfl,
     Nba,
     Nhl,
     Mls,
 }
 
-impl From<CliSport> for Sport {
-    fn from(value: CliSport) -> Self {
-        match value {
-            CliSport::Nfl => Sport::Nfl,
-            CliSport::Nba => Sport::Nba,
-            CliSport::Nhl => Sport::Nhl,
-            CliSport::Mls => Sport::Mls,
-        }
+impl CliSport {
+    fn leagues(self) -> Vec<Sport> {
+        use strathub_feeds::game_state::SportFamily;
+        let family = match self {
+            Self::Football => SportFamily::Football,
+            Self::Basketball => SportFamily::Basketball,
+            Self::Baseball => SportFamily::Baseball,
+            Self::Hockey => SportFamily::Hockey,
+            Self::Soccer => SportFamily::Soccer,
+            Self::Nfl => return vec![Sport::Nfl],
+            Self::Nba => return vec![Sport::Nba],
+            Self::Nhl => return vec![Sport::Nhl],
+            Self::Mls => return vec![Sport::Mls],
+        };
+        Sport::ALL
+            .into_iter()
+            .filter(|league| league.family() == family)
+            .collect()
     }
+}
+
+fn parse_league(value: &str) -> Result<Sport, String> {
+    let key = value.to_ascii_lowercase().replace('-', "_");
+    Sport::ALL
+        .into_iter()
+        .find(|league| league.league_key() == key)
+        .ok_or_else(|| {
+            format!(
+                "unknown league {value:?}; expected one of {}",
+                Sport::ALL.map(Sport::league_key).join(", ")
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -104,28 +132,37 @@ impl ShadowSelection {
         mode: Option<ShadowMode>,
         nfl: bool,
         sports: Vec<CliSport>,
+        leagues: &[Sport],
         strategies: &[ShadowStrategy],
         nfl_fair_value: bool,
         nfl_paper_fills: bool,
     ) -> Result<Self, String> {
-        if nfl && !sports.is_empty() {
-            return Err("--nfl cannot be combined with --sports; use --sports nfl,...".into());
+        if nfl && (!sports.is_empty() || !leagues.is_empty()) {
+            return Err(
+                "--nfl cannot be combined with --sports or --leagues; use --leagues nfl".into(),
+            );
         }
-        let sports = if !sports.is_empty() {
-            sports
+        let selected = if !sports.is_empty() {
+            sports.iter().copied().flat_map(CliSport::leagues).collect()
+        } else if !leagues.is_empty() {
+            leagues.to_vec()
         } else if nfl || mode == Some(ShadowMode::NflPaper) {
-            vec![CliSport::Nfl]
+            vec![Sport::Nfl]
         } else if mode == Some(ShadowMode::AllPaper) {
-            CliSport::value_variants().to_vec()
+            Sport::ALL.to_vec()
         } else {
             Vec::new()
         };
         let mut seen = BTreeSet::new();
-        let sports: Vec<_> = sports
+        let selected: Vec<_> = selected
             .into_iter()
-            .map(Sport::from)
-            .filter(|sport| seen.insert(*sport))
+            .filter(|league| leagues.is_empty() || leagues.contains(league))
+            .filter(|league| seen.insert(*league))
             .collect();
+        if selected.is_empty() && (!sports.is_empty() || !leagues.is_empty()) {
+            return Err("No supported leagues match the selected sports and leagues".into());
+        }
+        let sports = selected;
         let all = mode == Some(ShadowMode::AllPaper);
         let all_paper_nfl = all && sports.contains(&Sport::Nfl);
         let preset_nfl = mode == Some(ShadowMode::NflPaper) || all_paper_nfl;
@@ -246,7 +283,7 @@ enum Command {
     },
     /// Run a duration-bounded local paper simulation from paired public market feeds.
     #[command(
-        group(ArgGroup::new("nfl_source").args(["nfl", "mode", "sports"]).multiple(true)),
+        group(ArgGroup::new("nfl_source").args(["nfl", "mode", "sports", "leagues"]).multiple(true)),
         group(ArgGroup::new("fair_value_source").args(["nfl_fair_value", "mode", "strategies"]).multiple(true))
     )]
     Shadow {
@@ -256,9 +293,12 @@ enum Command {
         /// Discover and subscribe to eligible NFL games.
         #[arg(long)]
         nfl: bool,
-        /// Discover and subscribe to selected sports leagues (comma-separated or repeated).
+        /// Select sports for discovery. Existing league names also work here.
         #[arg(long, value_enum, value_delimiter = ',')]
         sports: Vec<CliSport>,
+        /// Select specific leagues, or narrow an existing sport selection.
+        #[arg(long, value_parser = parse_league, value_delimiter = ',')]
+        leagues: Vec<Sport>,
         /// Select which strategies can evaluate and submit paper orders.
         #[arg(long, value_enum, value_delimiter = ',', requires = "nfl_source", conflicts_with_all = ["nfl_fair_value", "nfl_paper_fills"])]
         strategies: Vec<ShadowStrategy>,
@@ -276,13 +316,13 @@ enum Command {
         sportsbook_prior: bool,
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=16))]
         max_games: u8,
-        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports"], conflicts_with_all = ["nfl", "mode", "sports"])]
+        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports", "leagues"], conflicts_with_all = ["nfl", "mode", "sports", "leagues"])]
         kalshi_market: Option<String>,
-        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports"], conflicts_with_all = ["nfl", "mode", "sports"])]
+        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports", "leagues"], conflicts_with_all = ["nfl", "mode", "sports", "leagues"])]
         polymarket_market: Option<String>,
-        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports"], conflicts_with_all = ["nfl", "mode", "sports"])]
+        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports", "leagues"], conflicts_with_all = ["nfl", "mode", "sports", "leagues"])]
         polymarket_yes_token: Option<String>,
-        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports"], conflicts_with_all = ["nfl", "mode", "sports"])]
+        #[arg(long, required_unless_present_any = ["nfl", "mode", "sports", "leagues"], conflicts_with_all = ["nfl", "mode", "sports", "leagues"])]
         polymarket_no_token: Option<String>,
         #[arg(long, default_value_t = 60)]
         duration_minutes: u64,
@@ -693,7 +733,9 @@ async fn run_shadow(
         return Err("--duration-minutes must be greater than zero".into());
     }
     if (nfl_fair_value || nfl_in_game) && !sports.contains(&Sport::Nfl) {
-        return Err("NFL strategies require NFL discovery. Include nfl in --sports.".into());
+        return Err(
+            "NFL strategies require NFL discovery. Use --sports football or --leagues nfl.".into(),
+        );
     }
     if !slippage_bps.is_finite() || slippage_bps < 0.0 || slippage_bps > 10_000.0 {
         return Err("--slippage-bps must be between 0 and 10000".into());
@@ -1651,6 +1693,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::Shadow {
             nfl,
             sports,
+            leagues,
             mode,
             max_games,
             nfl_fair_value,
@@ -1681,6 +1724,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 mode,
                 nfl,
                 sports,
+                &leagues,
                 &strategies,
                 nfl_fair_value,
                 nfl_paper_fills,
@@ -2051,13 +2095,17 @@ mod tests {
     #[test]
     fn all_paper_defaults_to_all_sports_and_honors_overrides() {
         assert!(Cli::try_parse_from(["strathub", "shadow", "--mode", "all"]).is_err());
-        let default =
-            ShadowSelection::resolve(Some(ShadowMode::AllPaper), false, vec![], &[], false, false)
-                .unwrap();
-        assert_eq!(
-            default.sports,
-            vec![Sport::Nfl, Sport::Nba, Sport::Nhl, Sport::Mls]
-        );
+        let default = ShadowSelection::resolve(
+            Some(ShadowMode::AllPaper),
+            false,
+            vec![],
+            &[],
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(default.sports, Sport::ALL.to_vec());
         assert_eq!(default.mean_reversion, Some(true));
         assert!(default.nfl_fair_value && default.nfl_paper_fills);
         assert!(default.nfl_in_game);
@@ -2066,6 +2114,7 @@ mod tests {
             Some(ShadowMode::AllPaper),
             false,
             vec![CliSport::Nba],
+            &[],
             &[],
             false,
             false,
@@ -2100,13 +2149,48 @@ mod tests {
             panic!("expected a shadow command");
         };
         let selected =
-            ShadowSelection::resolve(mode, false, sports, &strategies, false, false).unwrap();
+            ShadowSelection::resolve(mode, false, sports, &[], &strategies, false, false).unwrap();
         assert_eq!(mode, Some(ShadowMode::AllPaper));
         assert_eq!(duration_minutes, 120);
         assert_eq!(selected.sports, vec![Sport::Nba, Sport::Nfl]);
         assert_eq!(selected.mean_reversion, Some(false));
         assert!(selected.nfl_paper_fills);
         assert!(!selected.nfl_in_game);
+    }
+
+    #[test]
+    fn sports_expand_and_explicit_leagues_narrow_selection() {
+        let run = |sports, leagues: &[Sport]| {
+            ShadowSelection::resolve(None, false, sports, leagues, &[], false, false)
+        };
+        let mixed = run(
+            vec![CliSport::Football, CliSport::Nfl, CliSport::Basketball],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(mixed.sports.first(), Some(&Sport::Nfl));
+        assert_eq!(
+            mixed
+                .sports
+                .iter()
+                .filter(|&&league| league == Sport::Nfl)
+                .count(),
+            1
+        );
+        assert!(mixed.sports.contains(&Sport::Nba));
+        assert_eq!(
+            run(
+                vec![CliSport::Football, CliSport::Basketball],
+                &[Sport::Nfl]
+            )
+            .unwrap()
+            .sports,
+            [Sport::Nfl]
+        );
+        assert_eq!(run(vec![], &[Sport::Nhl]).unwrap().sports, [Sport::Nhl]);
+        assert!(run(vec![CliSport::Football], &[Sport::Nhl]).is_err());
+        assert!(Cli::try_parse_from(["strathub", "shadow", "--leagues", "nfl"]).is_ok());
+        assert!(Cli::try_parse_from(["strathub", "shadow", "--leagues", "football"]).is_err());
     }
 
     #[test]

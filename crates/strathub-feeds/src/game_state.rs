@@ -15,8 +15,35 @@ pub enum Sport {
     Mls,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SportFamily {
+    Football,
+    Basketball,
+    Baseball,
+    Hockey,
+    Soccer,
+}
+
 impl Sport {
     pub const ALL: [Self; 4] = [Self::Nfl, Self::Nba, Self::Nhl, Self::Mls];
+
+    pub const fn family(self) -> SportFamily {
+        match self {
+            Self::Nfl => SportFamily::Football,
+            Self::Nba => SportFamily::Basketball,
+            Self::Nhl => SportFamily::Hockey,
+            Self::Mls => SportFamily::Soccer,
+        }
+    }
+
+    pub const fn league_key(self) -> &'static str {
+        match self {
+            Self::Nfl => "nfl",
+            Self::Nba => "nba",
+            Self::Nhl => "nhl",
+            Self::Mls => "mls",
+        }
+    }
 
     pub const fn kalshi_game_series(self) -> &'static str {
         match self {
