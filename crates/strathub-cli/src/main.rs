@@ -784,7 +784,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     if let Some(config) = rolling {
         background_tasks.spawn(rolling_games::poll(config.clone(), discovery_tx));
     }
-    let sportsbook = if manifest.sportsbook_prior {
+    let mut sportsbook = if manifest.sportsbook_prior && !engine.sportsbook_quota_exhausted() {
         let key = std::env::var("ODDS_API_KEY")
             .map_err(|_| "this run needs the ODDS_API_KEY environment variable")?;
         Some(SportsbookClient::new(key).map_err(|e| e.to_string())?)
@@ -864,6 +864,12 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     let mut stop_reason = "completed";
     let mut simulated_fills = fills;
     loop {
+        stop_exhausted_sportsbook(
+            &mut sportsbook,
+            &mut bundle,
+            &engine,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
             signal = tokio::signal::ctrl_c() => {
@@ -921,6 +927,10 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
             }
             Some(scoreboard) = inputs.context.recv() => {
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
+                if matches!(scoreboard, BundleEvent::SportsbookQuotaExhausted) {
+                    stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, received_at_ms)?;
+                    continue;
+                }
                 match &scoreboard {
                     BundleEvent::GameStates { keys, states } => engine.update_game_states(keys, states),
                     BundleEvent::Sportsbook { quotes } => engine.update_sportsbook_quotes(quotes),
@@ -929,6 +939,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
             }
             Some((received_at_ms, Ok(Some(event)))) = inputs.feed.recv() => {
+                stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, received_at_ms)?;
                 let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
                 writer.write_event(event.clone()).map_err(|e| e.to_string())?;
                 let result = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
@@ -951,6 +962,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
 
     let finished_at_ms = chrono::Utc::now().timestamp_millis();
+    stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, finished_at_ms)?;
     engine.finish_shadow_session_at(stop_reason, finished_at_ms);
     drop(controls);
     engine.set_running(false);
@@ -1039,6 +1051,26 @@ fn print_exit_estimate(label: &str, sample: &strathub_engine::ShadowExitSample) 
     }
 }
 
+fn stop_exhausted_sportsbook(
+    sportsbook: &mut Option<SportsbookClient>,
+    bundle: &mut BundleWriter,
+    engine: &EngineHandle,
+    now_ms: i64,
+) -> Result<(), String> {
+    if sportsbook
+        .as_ref()
+        .is_some_and(SportsbookClient::quota_exhausted)
+    {
+        bundle
+            .append(now_ms, BundleEvent::SportsbookQuotaExhausted)
+            .map_err(|error| error.to_string())?;
+        engine.stop_sportsbook_for_quota();
+        *sportsbook = None;
+        eprintln!("Sportsbook credits exhausted. Stopped polling for this session.");
+    }
+    Ok(())
+}
+
 async fn poll_sportsbook(
     client: SportsbookClient,
     games: Vec<strathub_feeds::SportsMarketPair>,
@@ -1066,6 +1098,10 @@ async fn poll_sportsbook(
                     })
                 });
                 BundleEvent::Sportsbook { quotes }
+            }
+            Err(strathub_feeds::FeedError::SportsbookQuotaExhausted) => {
+                let _ = sender.send(BundleEvent::SportsbookQuotaExhausted).await;
+                break;
             }
             Err(error) if !unavailable => {
                 unavailable = true;

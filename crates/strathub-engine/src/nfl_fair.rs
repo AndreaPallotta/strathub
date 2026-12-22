@@ -259,6 +259,7 @@ pub(crate) struct Inputs<'a> {
     pub delay_ms: u64,
     pub max_age_ms: u64,
     pub slippage_bps: f64,
+    pub sportsbook_quota_exhausted: bool,
 }
 
 fn matches_game_market(game: &TrackedGame, venue: Venue, market: &str) -> bool {
@@ -354,7 +355,16 @@ fn evaluate(
         .state
         .as_ref()
         .map(|state| input.now_ms.saturating_sub(state.observed_at_ms));
-    let fair_input = fair_value(game, outcome, input.now_ms);
+    let pregame_quota_hold = input.sportsbook_quota_exhausted
+        && game
+            .state
+            .as_ref()
+            .is_some_and(|state| matches!(state.status, GameStatus::Scheduled));
+    let fair_input = if pregame_quota_hold {
+        None
+    } else {
+        fair_value(game, outcome, input.now_ms)
+    };
     let fair = fair_input.map(|(probability, _, _)| probability);
     let fee = ask.map(|level| {
         input.simulator.fee_schedule(venue).calculate_fee(
@@ -370,6 +380,8 @@ fn evaluate(
         game.mapping
     } else if !score_age.is_some_and(|age| (0..=MAX_SCORE_AGE_MS).contains(&age)) {
         "scoreboard data overdue"
+    } else if pregame_quota_hold {
+        "sportsbook credits exhausted; pregame entries paused"
     } else if fair.is_none() {
         "outside supported game state"
     } else if !age.is_some_and(|age| {
@@ -522,6 +534,7 @@ mod tests {
             delay_ms: 250,
             max_age_ms: 1_000,
             slippage_bps: 0.0,
+            sportsbook_quota_exhausted: false,
         };
         let mut strategy = NflFair::new(STRATEGY_ID, true);
         assert!(strategy.order(&input, &book).is_empty());
@@ -529,5 +542,13 @@ mod tests {
         assert!(strategy.order(&input, &book).is_empty());
         input.now_ms += 1;
         assert_eq!(strategy.order(&input, &book).len(), 1);
+        input.sportsbook_quota_exhausted = true;
+        input.now_ms += input.delay_ms as i64;
+        let candidates = NflFair::rank(&input);
+        assert!(candidates.iter().all(|candidate| {
+            candidate.fair.is_none()
+                && candidate.reason == "sportsbook credits exhausted; pregame entries paused"
+        }));
+        assert!(strategy.order(&input, &book).is_empty());
     }
 }
