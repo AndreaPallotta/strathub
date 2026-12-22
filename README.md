@@ -162,6 +162,11 @@ bundle. It waits for fresh two-sided quotes from both venues before routing,
 and the NFL model also needs a fresh scoreboard. A normal Ctrl+C finalizes the
 session. Use `recover-run` for older bundles and for offline inspection.
 
+Shadow sessions automatically hold paper routing when either venue lacks fresh,
+two-sided quotes. NFL strategies also require fresh scoreboard and quote inputs
+for a tracked NFL game. A healthy feed clears automatic holds. Operator and
+strategy-error holds require review.
+
 To compare exit policies on a completed paper capture, run:
 
 ```sh
