@@ -260,6 +260,7 @@ pub(crate) struct Inputs<'a> {
     pub max_age_ms: u64,
     pub slippage_bps: f64,
     pub sportsbook_quota_exhausted: bool,
+    pub require_pregame_prior: bool,
 }
 
 fn matches_game_market(game: &TrackedGame, venue: Venue, market: &str) -> bool {
@@ -365,6 +366,9 @@ fn evaluate(
     } else {
         fair_value(game, outcome, input.now_ms)
     };
+    let missing_pregame_prior = input.require_pregame_prior
+        && fair_input.is_some_and(|(_, source, _)| source == "equal_teams");
+    let fair_input = fair_input.filter(|_| !missing_pregame_prior);
     let fair = fair_input.map(|(probability, _, _)| probability);
     let fee = ask.map(|level| {
         input.simulator.fee_schedule(venue).calculate_fee(
@@ -382,6 +386,8 @@ fn evaluate(
         "scoreboard data overdue"
     } else if pregame_quota_hold {
         "sportsbook credits exhausted; pregame entries paused"
+    } else if missing_pregame_prior {
+        "waiting for a usable pregame team-strength prior"
     } else if fair.is_none() {
         "outside supported game state"
     } else if !age.is_some_and(|age| {
@@ -535,6 +541,7 @@ mod tests {
             max_age_ms: 1_000,
             slippage_bps: 0.0,
             sportsbook_quota_exhausted: false,
+            require_pregame_prior: false,
         };
         let mut strategy = NflFair::new(STRATEGY_ID, true);
         assert!(strategy.order(&input, &book).is_empty());
@@ -542,6 +549,12 @@ mod tests {
         assert!(strategy.order(&input, &book).is_empty());
         input.now_ms += 1;
         assert_eq!(strategy.order(&input, &book).len(), 1);
+        input.require_pregame_prior = true;
+        assert!(NflFair::rank(&input).iter().all(|candidate| {
+            candidate.fair.is_none()
+                && candidate.reason == "waiting for a usable pregame team-strength prior"
+        }));
+        assert!(strategy.order(&input, &book).is_empty());
         input.sportsbook_quota_exhausted = true;
         input.now_ms += input.delay_ms as i64;
         let candidates = NflFair::rank(&input);

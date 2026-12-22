@@ -35,6 +35,8 @@ pub(crate) enum Markets {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mean_reversion: Option<bool>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nfl_require_pregame_prior: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_game: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rolling: Option<RollingDiscovery>,
@@ -67,6 +69,15 @@ impl Markets {
                 let engine = EngineHandle::new(config)?;
                 if *fair_value {
                     engine.enable_nfl_fair_value(*paper_fills);
+                    if matches!(
+                        self,
+                        Self::Sports {
+                            nfl_require_pregame_prior: true,
+                            ..
+                        }
+                    ) {
+                        engine.require_nfl_pregame_prior();
+                    }
                 }
                 if matches!(self, Self::Sports { in_game: true, .. }) {
                     engine.enable_nfl_in_game();
@@ -978,10 +989,14 @@ mod tests {
             slippage_bps: 0.0,
             kalshi_poll_interval_ms: 1_000,
             sportsbook_prior: true,
-            markets: Markets::Nfl {
+            markets: Markets::Sports {
                 pairs: vec![pair],
                 fair_value: true,
                 paper_fills: true,
+                mean_reversion: None,
+                nfl_require_pregame_prior: true,
+                rolling: None,
+                in_game: false,
             },
         };
         let temp = std::env::temp_dir().join(format!(
