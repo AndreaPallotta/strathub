@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub struct CollegeMarketRules {
-    pub polymarket_slug: &'static str,
+    pub polymarket_slug: Option<&'static str>,
     pub allow_kalshi_only: bool,
     pub(crate) espn_group: Option<&'static str>,
     game_label: &'static str,
@@ -20,7 +20,7 @@ pub struct CollegeMarketRules {
 pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
     match league {
         Sport::NcaaFootball => Some(CollegeMarketRules {
-            polymarket_slug: "cfb",
+            polymarket_slug: Some("cfb"),
             espn_group: Some("80"),
             allow_kalshi_only: false,
             game_label: "college football",
@@ -28,7 +28,7 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
         }),
         Sport::NcaaBasketball => Some(CollegeMarketRules {
-            polymarket_slug: "cbb",
+            polymarket_slug: Some("cbb"),
             espn_group: Some("50"),
             allow_kalshi_only: false,
             game_label: "men's college basketball",
@@ -36,7 +36,7 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
         }),
         Sport::NcaaBaseball => Some(CollegeMarketRules {
-            polymarket_slug: "ncaabaseball",
+            polymarket_slug: Some("ncaabaseball"),
             espn_group: None,
             allow_kalshi_only: true,
             game_label: "college baseball",
@@ -44,24 +44,33 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
             settlement: SettlementSemantics::GameWinnerIncludingExtraInnings,
         }),
         Sport::NcaaHockey => Some(CollegeMarketRules {
-            polymarket_slug: "ncaahockey",
+            polymarket_slug: Some("ncaahockey"),
             espn_group: None,
             allow_kalshi_only: true,
             game_label: "men's college hockey",
             rules_phrase: "overtime and shootouts are included",
             settlement: SettlementSemantics::OfficialGameWinner,
         }),
+        Sport::NcaaSoccer => Some(CollegeMarketRules {
+            polymarket_slug: None,
+            espn_group: None,
+            allow_kalshi_only: true,
+            game_label: "professional ncaa mens soccer soccer",
+            rules_phrase:
+                "after 90 minutes plus stoppage time (does not include extra time or penalties)",
+            settlement: SettlementSemantics::RegulationFirstNinetyMinutes,
+        }),
         _ => None,
     }
 }
 
 pub struct CollegeGame {
-    state: GameState,
-    away_names: BTreeSet<String>,
-    home_names: BTreeSet<String>,
+    pub(crate) state: GameState,
+    pub(crate) away_names: BTreeSet<String>,
+    pub(crate) home_names: BTreeSet<String>,
 }
 
-fn normalize(name: &str) -> String {
+pub(crate) fn normalize(name: &str) -> String {
     name.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -144,15 +153,31 @@ fn kalshi_claim<'a>(
     } else {
         None
     };
-    let (winner, rest) = description.strip_prefix("If ")?.split_once(" wins the ")?;
+    let description_lower = description.to_ascii_lowercase();
+    let (winner, rest) = if league == Sport::NcaaSoccer {
+        if !description_lower.contains(rules.rules_phrase) {
+            return None;
+        }
+        match description.strip_prefix("If Tie is the result of the ") {
+            Some(matchup) => ("DRAW", matchup),
+            None => description.strip_prefix("If ")?.split_once(" wins the ")?,
+        }
+    } else {
+        description.strip_prefix("If ")?.split_once(" wins the ")?
+    };
     let (first, rest) = rest.split_once(" vs ")?;
+    if league == Sport::NcaaSoccer
+        && (winner == "DRAW")
+            != matchup
+                .rsplit_once('-')
+                .is_some_and(|(_, outcome)| matches!(outcome, "TIE" | "DRAW"))
+    {
+        return None;
+    }
     let game_boundary = format!(" {} game originally scheduled for ", rules.game_label);
     let boundary = rest.to_ascii_lowercase().find(&game_boundary)?;
     let second = &rest[..boundary];
-    if !rest
-        .to_ascii_lowercase()
-        .ends_with("then the market resolves to yes.")
-    {
+    if !description_lower.ends_with("then the market resolves to yes.") {
         return None;
     }
     Some(Claim {
@@ -236,7 +261,11 @@ pub fn pair_college_markets(
                         .is_some_and(|start| matches_local_time(start, &claim))
             });
             let game = games.next()?;
-            let winner = game.side(claim.winner)?;
+            let winner = if claim.winner == "DRAW" {
+                None
+            } else {
+                Some(game.side(claim.winner)?)
+            };
             if games.next().is_some()
                 || !matches!(
                     game.state.status,
@@ -250,7 +279,7 @@ pub fn pair_college_markets(
                 .filter(|candidate| candidate.1.state.provider_id == game.state.provider_id);
             let polymarket = match (matches.next(), matches.next()) {
                 (Some((pm, _, first_home, yes, no)), None) => {
-                    let (yes, no) = if winner == *first_home {
+                    let (yes, no) = if winner? == *first_home {
                         (yes, no)
                     } else {
                         (no, yes)
@@ -272,12 +301,16 @@ pub fn pair_college_markets(
                 home_team: state.home_team.clone(),
                 kickoff_ms: state.scheduled_start_ms,
                 kalshi_market_id: market.market_id.clone(),
-                kalshi_yes_team: if winner {
-                    state.home_team.clone()
-                } else {
-                    state.away_team.clone()
+                kalshi_yes_team: match winner {
+                    Some(true) => state.home_team.clone(),
+                    Some(false) => state.away_team.clone(),
+                    None => "DRAW".into(),
                 },
-                outcome_semantics: OutcomeSemantics::TwoWayMatchWinner,
+                outcome_semantics: if league == Sport::NcaaSoccer {
+                    OutcomeSemantics::RegulationMatchOutcome
+                } else {
+                    OutcomeSemantics::TwoWayMatchWinner
+                },
                 settlement_semantics: rules.settlement,
                 polymarket,
             })

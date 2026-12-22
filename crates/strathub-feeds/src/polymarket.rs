@@ -530,14 +530,17 @@ impl PolymarketClient {
         sport: crate::Sport,
         limit: usize,
     ) -> Result<Vec<MarketMetadata>, FeedError> {
+        let Some(league) = crate::college::market_rules(sport)
+            .map_or_else(|| Some(sport.league_key()), |rules| rules.polymarket_slug)
+        else {
+            return Ok(Vec::new());
+        };
         let limit = limit.clamp(1, 50);
         let sports_url = format!("{}/sports", self.gamma_url);
         let sports_body =
             get_text_with_retry(&self.http, Venue::Polymarket, &sports_url, &self.retry).await?;
         let sports: Value =
             serde_json::from_str(&sports_body).map_err(|e| FeedError::Json(e.to_string()))?;
-        let league = crate::college::market_rules(sport)
-            .map_or_else(|| sport.league_key(), |rules| rules.polymarket_slug);
         let series = sports_series_id(&sports, league).ok_or_else(|| {
             FeedError::SchemaDrift(format!("Polymarket sports metadata has no {league} series"))
         })?;

@@ -17,6 +17,7 @@ pub enum Sport {
     NcaaBasketball,
     NcaaBaseball,
     NcaaHockey,
+    NcaaSoccer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,7 @@ pub enum SportFamily {
 }
 
 impl Sport {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Nfl,
         Self::Nba,
         Self::Nhl,
@@ -38,6 +39,7 @@ impl Sport {
         Self::NcaaBasketball,
         Self::NcaaBaseball,
         Self::NcaaHockey,
+        Self::NcaaSoccer,
     ];
 
     pub const fn family(self) -> SportFamily {
@@ -46,7 +48,7 @@ impl Sport {
             Self::Nba | Self::NcaaBasketball => SportFamily::Basketball,
             Self::NcaaBaseball => SportFamily::Baseball,
             Self::Nhl | Self::NcaaHockey => SportFamily::Hockey,
-            Self::Mls => SportFamily::Soccer,
+            Self::Mls | Self::NcaaSoccer => SportFamily::Soccer,
         }
     }
 
@@ -60,6 +62,7 @@ impl Sport {
             Self::NcaaBasketball => "ncaa_basketball",
             Self::NcaaBaseball => "ncaa_baseball",
             Self::NcaaHockey => "ncaa_hockey",
+            Self::NcaaSoccer => "ncaa_soccer",
         }
     }
 
@@ -73,11 +76,12 @@ impl Sport {
             Self::NcaaBasketball => "KXNCAAMBGAME",
             Self::NcaaBaseball => "KXNCAABBGAME",
             Self::NcaaHockey => "KXNCAAHGAME",
+            Self::NcaaSoccer => "KXNCAAMSOCCERGAME",
         }
     }
 
-    pub const fn espn_path(self) -> &'static str {
-        match self {
+    pub const fn espn_path(self) -> Option<&'static str> {
+        Some(match self {
             Self::Nfl => "football/nfl",
             Self::Nba => "basketball/nba",
             Self::Nhl => "hockey/nhl",
@@ -86,7 +90,8 @@ impl Sport {
             Self::NcaaBasketball => "basketball/mens-college-basketball",
             Self::NcaaBaseball => "baseball/college-baseball",
             Self::NcaaHockey => "hockey/mens-college-hockey",
-        }
+            Self::NcaaSoccer => return None,
+        })
     }
 }
 
@@ -185,7 +190,12 @@ impl EspnScoreboard {
         let dates = date.format("%Y%m%d").to_string();
         let url = format!(
             "https://site.api.espn.com/apis/site/v2/sports/{}/scoreboard",
-            self.sport.espn_path()
+            self.sport
+                .espn_path()
+                .ok_or_else(|| FeedError::InvalidPayload(format!(
+                    "No ESPN scoreboard for {}",
+                    self.sport.league_key()
+                )))?
         );
         let mut request = self.client.get(url).query(&[
             ("dates", dates.as_str()),
@@ -414,7 +424,7 @@ mod tests {
             }]
         });
         for (sport, path) in expected_paths {
-            assert_eq!(sport.espn_path(), path);
+            assert_eq!(sport.espn_path(), Some(path));
             let state = parse_game(&event, 42, sport).expect("valid scoreboard fixture");
             assert_eq!(state.sport, sport);
             assert_eq!(state.away_team, "AWY");
