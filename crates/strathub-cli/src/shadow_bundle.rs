@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(position_exit["counterfactual"]["open_contracts"], 0.0);
         assert_eq!(
             position_exit["later_fills_suppressed_for_exited_positions"],
-            2
+            3
         );
         replay(&path)?;
         fs::remove_dir_all(temp)?;

@@ -2,7 +2,6 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
-mod position_exit_compare;
 mod rolling_games;
 mod run_activity;
 mod run_audit;
@@ -29,6 +28,7 @@ use strathub_feeds::{
     POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 
+mod position_exit_compare;
 mod scorecard;
 
 mod live_settlement;
@@ -342,15 +342,7 @@ enum Command {
     ReplayRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals { path: PathBuf },
-    /// Compare executable profit exits for individual strategy positions.
-    ComparePositionExits {
-        path: PathBuf,
-        #[arg(long)]
-        strategy: String,
-        #[arg(long)]
-        profit_usd: f64,
-    },
-    /// Compare recorded portfolio liquidation policies.
+    /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
     CompareRun {
         path: PathBuf,
         /// Trigger the edge exit on a sampled executable full-close PnL above this amount.
@@ -359,6 +351,14 @@ enum Command {
         /// Attempt the cutoff exit this many seconds before the recorded session end.
         #[arg(long, default_value_t = 0)]
         cutoff_seconds_before_end: u64,
+    },
+    /// Compare executable profit exits for individual strategy positions.
+    ComparePositionExits {
+        path: PathBuf,
+        #[arg(long)]
+        strategy: String,
+        #[arg(long)]
+        profit_usd: f64,
     },
     /// Continue an interrupted paper session from its verified bundle.
     ResumeShadow {
