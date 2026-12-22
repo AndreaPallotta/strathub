@@ -264,6 +264,18 @@ bundle. Use `compare-signals` on bundles with matched sportsbook observations to
 measure how that prior changes trades and PnL. Compare the results across
 held-out games and include fees, unresolved positions, and quote gaps.
 
+To replay a profit exit for each position in one strategy, run:
+
+```sh
+cargo run -p strathub-cli -- compare-position-exits <bundle> --strategy nfl_in_game --profit-usd 0.50
+```
+
+The replay requires a full-position executable bid, net of both sides' fees and
+exit slippage, and a confirming quote after the recorded execution delay.
+Later recorded fills for a position that exited are omitted. Other strategies
+keep their recorded fills. The report compares realized PnL, marks, and residual
+exposure, with any later fills omitted shown explicitly.
+
 ### Compare paper exits
 
 During a shadow session, the dashboard estimates what selling all open contracts

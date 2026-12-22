@@ -2,6 +2,7 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
+mod position_exit_compare;
 mod rolling_games;
 mod run_activity;
 mod run_audit;
@@ -341,7 +342,15 @@ enum Command {
     ReplayRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals { path: PathBuf },
-    /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
+    /// Compare executable profit exits for individual strategy positions.
+    ComparePositionExits {
+        path: PathBuf,
+        #[arg(long)]
+        strategy: String,
+        #[arg(long)]
+        profit_usd: f64,
+    },
+    /// Compare recorded portfolio liquidation policies.
     CompareRun {
         path: PathBuf,
         /// Trigger the edge exit on a sampled executable full-close PnL above this amount.
@@ -1565,6 +1574,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::CompareSignals { path }) => {
             shadow_bundle::compare_signals(&path).map_err(|e| e.to_string())
         }
+        Some(Command::ComparePositionExits {
+            path,
+            strategy,
+            profit_usd,
+        }) => position_exit_compare::compare(&path, &strategy, profit_usd)
+            .map_err(|error| error.to_string()),
         Some(Command::CompareRun {
             path,
             edge_profit_usd,
