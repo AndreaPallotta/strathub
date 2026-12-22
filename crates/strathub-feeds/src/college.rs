@@ -43,6 +43,14 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
             rules_phrase: "extra innings are included",
             settlement: SettlementSemantics::GameWinnerIncludingExtraInnings,
         }),
+        Sport::NcaaHockey => Some(CollegeMarketRules {
+            polymarket_slug: "ncaahockey",
+            espn_group: None,
+            allow_kalshi_only: true,
+            game_label: "men's college hockey",
+            rules_phrase: "overtime and shootouts are included",
+            settlement: SettlementSemantics::OfficialGameWinner,
+        }),
         _ => None,
     }
 }
@@ -355,6 +363,48 @@ mod tests {
             "2026-12-21T20:00:00Z", [("NEOM","Omaha"), ("HOW","Howard")], Some(1170),
             "Overtime is included if played.",
         );
+    }
+
+    #[test]
+    fn hockey_pairs_a_final_winner_and_rejects_a_regulation_only_book() {
+        let ticker = "KXNCAAHGAME-26DEC19UAFAUG-UAF";
+        let rule = "If Alaska wins the Alaska vs Augustana men's college hockey game originally scheduled for Dec 19, 2026, then the market resolves to Yes.";
+        let kickoff = "2026-12-19T20:00:00Z";
+        verify_winner_fixture(
+            Sport::NcaaHockey,
+            ticker,
+            rule,
+            kickoff,
+            [("AUSD", "Augustana"), ("AKFB", "Alaska")],
+            Some(1170),
+            "Overtime and shootouts are included.",
+        );
+        let away = json!({"homeAway":"away","team":{"abbreviation":"AKFB","location":"Alaska"}});
+        let home = json!({"homeAway":"home","team":{"abbreviation":"AUSD","location":"Augustana"}});
+        let game = parse_college_game(
+            &json!({"id":"hockey","date":kickoff,"competitions":[{
+                "status":{"type":{"name":"STATUS_SCHEDULED"}}, "competitors":[away,home]
+            }]}),
+            1,
+            Sport::NcaaHockey,
+        )
+        .unwrap();
+        let kalshi = parse_markets_response(
+            &json!({"markets":[{"ticker":ticker,"status":"active","rules_primary":rule}]})
+                .to_string(),
+        )
+        .unwrap();
+        let poly = parse_gamma_markets(&json!([{
+            "id":"9","active":true,"gameStartTime":kickoff,"outcomes":"[\"Alaska\",\"Augustana\"]",
+            "clobTokenIds":"[\"1001\",\"1002\"]","description":"End of regulation only."
+        }]).to_string()).unwrap();
+        let pairs = pair_college_markets(Sport::NcaaHockey, &kalshi, &poly, &[game]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            pairs[0].settlement_semantics,
+            SettlementSemantics::OfficialGameWinner
+        );
+        assert!(pairs[0].polymarket.is_none());
     }
 
     #[test]
