@@ -3,6 +3,7 @@
 pub mod error;
 pub mod game_state;
 pub mod kalshi;
+pub mod kalshi_demo;
 pub mod nfl_discovery;
 pub mod paired;
 pub mod pairs;

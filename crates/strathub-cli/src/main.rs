@@ -178,6 +178,8 @@ impl From<CliOutcome> for Outcome {
 enum Command {
     /// Show version and workspace crate info
     Version,
+    /// Verify a local Kalshi demo key with read-only portfolio requests.
+    KalshiDemoCheck,
     /// Start the engine and the dashboard together.
     Up {
         #[arg(long)]
@@ -1543,6 +1545,22 @@ fn checks_len() -> usize {
 
 async fn run_cli(cli: Cli) -> Result<String, String> {
     match cli.command {
+        Some(Command::KalshiDemoCheck) => {
+            let key_id = std::env::var("KALSHI_DEMO_KEY_ID")
+                .map_err(|_| "set KALSHI_DEMO_KEY_ID to the demo key ID")?;
+            let path = std::env::var_os("KALSHI_DEMO_PRIVATE_KEY_FILE")
+                .map(PathBuf::from)
+                .ok_or("set KALSHI_DEMO_PRIVATE_KEY_FILE to the local demo PEM file")?;
+            let client =
+                strathub_feeds::kalshi_demo::KalshiDemoClient::from_key_file(&key_id, &path)
+                    .map_err(|error| error.to_string())?;
+            let account = client
+                .check_account()
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::to_string_pretty(&account).map_err(|error| error.to_string())
+        }
+
         None | Some(Command::Version) => Ok(format_version()),
         Some(Command::Doctor) => Ok(doctor()),
         Some(Command::Dev {
