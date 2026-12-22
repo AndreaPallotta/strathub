@@ -276,6 +276,10 @@ out. Without a usable prior, it uses score and clock. The optional prior
 uses pregame data. Live venue books drive execution. Overtime is outside this
 policy, and positions still held can settle through the existing venue feed.
 
+New bundles allow NFL In-Game exits when the book used to close and the required
+scoreboard inputs are fresh. Other venue feed holds still block new entries.
+Manual and accounting holds, restart warmup, and route limits apply to exits.
+
 To evaluate it, capture full games, then run `audit-run` and `replay-run` on the
 bundle. Use `compare-signals` on bundles with matched sportsbook observations to
 measure how that prior changes trades and PnL. Compare the results across
