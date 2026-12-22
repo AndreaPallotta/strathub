@@ -57,6 +57,7 @@ struct EngineInner {
     shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
     finished_sports_games: BTreeSet<(strathub_feeds::Sport, String)>,
+    nfl_venue_local_exits: bool,
     nfl_strategies: BTreeMap<&'static str, NflFair>,
     shadow_execution_delay_ms: u64,
     shadow_max_quote_age_ms: u64,
@@ -168,15 +169,30 @@ impl EngineInner {
             param_schema: reg.strategy.param_schema(),
         }
     }
-    fn routing_hold(&self, id: &str) -> Option<&RoutingHold> {
+    fn sticky_routing_hold(&self, id: &str) -> Option<&RoutingHold> {
         self.accounting_hold
             .as_ref()
             .or_else(|| self.routing_holds.get(id))
+    }
+
+    fn routing_hold(&self, id: &str) -> Option<&RoutingHold> {
+        self.sticky_routing_hold(id)
             .or(self.market_feed_hold.as_ref())
             .or(self
                 .nfl_feed_hold
                 .as_ref()
                 .filter(|_| self.nfl_strategies.contains_key(id)))
+    }
+
+    fn intent_routing_hold(&self, intent: &strathub_core::OrderIntent) -> Option<&RoutingHold> {
+        if self.nfl_venue_local_exits
+            && intent.strategy_id == IN_GAME_ID
+            && intent.side == OrderSide::Sell
+        {
+            self.sticky_routing_hold(&intent.strategy_id)
+        } else {
+            self.routing_hold(&intent.strategy_id)
+        }
     }
 
     fn update_feed_holds(&mut self, now_ms: i64) -> bool {
@@ -223,7 +239,11 @@ impl EngineInner {
         let nfl_changed = set_feed_hold(&mut self.nfl_feed_hold, nfl_reason, now_ms);
         if market_changed || nfl_changed {
             for strategy in self.nfl_strategies.values_mut() {
-                strategy.clear_pending();
+                if self.nfl_venue_local_exits && strategy.id == IN_GAME_ID {
+                    strategy.clear_pending_entries();
+                } else {
+                    strategy.clear_pending();
+                }
             }
         }
         market_changed || nfl_changed
@@ -295,6 +315,7 @@ impl EngineHandle {
                 shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
                 finished_sports_games: BTreeSet::new(),
+                nfl_venue_local_exits: false,
                 nfl_strategies: BTreeMap::new(),
                 shadow_execution_delay_ms: 250,
                 shadow_max_quote_age_ms: 5_000,
@@ -348,6 +369,14 @@ impl EngineHandle {
 
     pub fn enable_nfl_in_game(&self) {
         self.enable_nfl_strategy(IN_GAME_ID, true);
+    }
+
+    /// Keeps NFL In-Game reductions available when a separate venue feed is stale.
+    pub fn enable_nfl_venue_local_exits(&self) {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .nfl_venue_local_exits = true;
     }
 
     fn enable_nfl_strategy(&self, id: &'static str, paper_fills: bool) {
@@ -1199,7 +1228,7 @@ impl EngineHandle {
                                 .strategy_exposure_usd(&intent.strategy_id),
                         };
                         let routing_block = inner
-                            .routing_hold(&intent.strategy_id)
+                            .intent_routing_hold(&intent)
                             .map(|hold| hold.reason.as_str())
                             .or_else(|| {
                                 inner
@@ -1524,5 +1553,50 @@ impl EngineHandle {
                 "Webhook delivery from headless strathub-engine succeeded.",
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod routing_gate_tests {
+    use super::*;
+
+    #[test]
+    fn venue_local_reduction_preserves_review_holds() {
+        let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+        engine.enable_nfl_in_game();
+        let sell = strathub_core::OrderIntent::new(
+            IN_GAME_ID,
+            Venue::Kalshi,
+            "game",
+            Outcome::Yes,
+            OrderSide::Sell,
+            5.0,
+            None,
+            "fixture",
+        )
+        .unwrap();
+        let mut buy = sell.clone();
+        buy.side = OrderSide::Buy;
+        engine.check_shadow_feed_health_at(1_000);
+        {
+            let inner = engine.inner.lock().unwrap();
+            assert!(inner.intent_routing_hold(&sell).is_some());
+        }
+        engine.enable_nfl_venue_local_exits();
+        {
+            let inner = engine.inner.lock().unwrap();
+            assert!(inner.intent_routing_hold(&sell).is_none());
+            assert!(inner.intent_routing_hold(&buy).is_some());
+        }
+        engine.set_strategy_observe_only(IN_GAME_ID, true).unwrap();
+        assert!(
+            engine
+                .inner
+                .lock()
+                .unwrap()
+                .intent_routing_hold(&sell)
+                .unwrap()
+                .requires_review
+        );
     }
 }

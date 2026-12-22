@@ -38,6 +38,8 @@ pub(crate) enum Markets {
         in_game: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rolling: Option<RollingDiscovery>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nfl_venue_local_exits: bool,
     },
 }
 
@@ -70,6 +72,15 @@ impl Markets {
                 }
                 if matches!(self, Self::Sports { in_game: true, .. }) {
                     engine.enable_nfl_in_game();
+                    if matches!(
+                        self,
+                        Self::Sports {
+                            nfl_venue_local_exits: true,
+                            ..
+                        }
+                    ) {
+                        engine.enable_nfl_venue_local_exits();
+                    }
                 }
                 if mean_reversion_override.unwrap_or(!fair_value) {
                     let strategy =

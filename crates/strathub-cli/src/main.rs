@@ -655,6 +655,7 @@ async fn run_shadow(
                 sports: selected_sports,
                 max_games,
             }),
+            nfl_venue_local_exits: true,
             fair_value: nfl_fair_value,
             paper_fills: nfl_paper_fills,
             mean_reversion,
