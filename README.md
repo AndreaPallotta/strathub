@@ -37,6 +37,21 @@ only needed when building the dashboard from source. Desktop installers have no
 publisher certificate or notarization configured. Update the Cargo and Tauri app
 versions to match the intended tag before releasing.
 
+## Kalshi demo account check
+
+Generate a separate key in the [Kalshi demo environment](https://docs.kalshi.com/getting_started/demo_env)
+and keep its private key file on your machine. Set these variables in your
+shell, then run the read-only check:
+
+```sh
+export KALSHI_DEMO_KEY_ID='your-demo-key-id'
+export KALSHI_DEMO_PRIVATE_KEY_FILE='/path/to/kalshi-demo-private-key.pem'
+cargo run -p strathub-cli -- kalshi-demo-check
+```
+
+The check reports demo cash, portfolio value, resting-order count and occupied
+markets. It uses Kalshi's demo endpoint and makes authenticated portfolio reads.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.

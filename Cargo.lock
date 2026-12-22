@@ -1365,16 +1365,20 @@ name = "strathub-feeds"
 version = "3.0.0-alpha.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "flate2",
  "futures-util",
  "reqwest",
+ "ring",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "strathub-core",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.26.2",
+ "zeroize",
 ]
 
 [[package]]
