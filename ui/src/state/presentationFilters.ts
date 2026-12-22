@@ -74,7 +74,7 @@ export const usePresentationFilters = create<PresentationFilterState>((set) => (
 }));
 
 export function strategyLeague(strategyId: string): string | null {
-  return strategyId === 'nfl_fair_value' ? 'nfl' : null;
+  return strategyId === 'nfl_fair_value' || strategyId === 'nfl_in_game' ? 'nfl' : null;
 }
 
 export function instrumentLeague(instrument: string | undefined, marketSports: Record<string, string>): string | null {

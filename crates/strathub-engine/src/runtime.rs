@@ -1,5 +1,5 @@
 use crate::metrics::{ProcessMetrics, ProcessMonitor};
-use crate::nfl_fair::{Candidate, Inputs, NflFair, STRATEGY_ID};
+use crate::nfl_fair::{Candidate, Inputs, NflFair, IN_GAME_ID, STRATEGY_ID};
 use crate::risk;
 use crate::shadow_exits::{self, ShadowExitComparison, ShadowExitSample};
 use crate::sports::TrackedGame;
@@ -53,7 +53,7 @@ struct EngineInner {
     shadow_restart_at_ms: Option<i64>,
     shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
-    nfl_fair: Option<NflFair>,
+    nfl_strategies: BTreeMap<&'static str, NflFair>,
     shadow_execution_delay_ms: u64,
     shadow_max_quote_age_ms: u64,
     shadow_slippage_bps: f64,
@@ -167,7 +167,7 @@ impl EngineInner {
         self.strategies
             .values()
             .map(Self::strategy_summary)
-            .chain(self.nfl_fair.as_ref().map(NflFair::summary))
+            .chain(self.nfl_strategies.values().map(NflFair::summary))
             .map(|summary| self.with_routing_hold(summary))
             .collect()
     }
@@ -220,7 +220,7 @@ impl EngineHandle {
                 shadow_restart_at_ms: None,
                 shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
-                nfl_fair: None,
+                nfl_strategies: BTreeMap::new(),
                 shadow_execution_delay_ms: 250,
                 shadow_max_quote_age_ms: 5_000,
                 shadow_slippage_bps: 50.0,
@@ -268,8 +268,18 @@ impl EngineHandle {
     }
 
     pub fn enable_nfl_fair_value(&self, paper_fills: bool) {
+        self.enable_nfl_strategy(STRATEGY_ID, paper_fills);
+    }
+
+    pub fn enable_nfl_in_game(&self) {
+        self.enable_nfl_strategy(IN_GAME_ID, true);
+    }
+
+    fn enable_nfl_strategy(&self, id: &'static str, paper_fills: bool) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
-        inner.nfl_fair = Some(NflFair::new(paper_fills));
+        inner
+            .nfl_strategies
+            .insert(id, NflFair::new(id, paper_fills));
         inner.simulator.set_venue_fee(
             Venue::Polymarket,
             FeeSchedule::BinaryVariance {
@@ -282,7 +292,7 @@ impl EngineHandle {
 
     pub(crate) fn nfl_candidates(&self) -> Option<(bool, bool, Vec<Candidate>)> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
-        let strategy = inner.nfl_fair.as_ref()?;
+        let strategy = inner.nfl_strategies.get(STRATEGY_ID)?;
         let inputs = Inputs {
             games: &inner.tracked_games,
             books: &inner.latest_books,
@@ -546,7 +556,7 @@ impl EngineHandle {
         for registered in inner.strategies.values_mut() {
             registered.strategy.on_feed_reset();
         }
-        if let Some(strategy) = inner.nfl_fair.as_mut() {
+        for strategy in inner.nfl_strategies.values_mut() {
             strategy.clear_pending();
         }
         if let Some(session) = inner.shadow_session.as_mut() {
@@ -677,12 +687,12 @@ impl EngineHandle {
         timestamp_ms: i64,
     ) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
-        let summary = if id == STRATEGY_ID {
-            inner.nfl_fair.as_ref().map(NflFair::summary)
-        } else {
-            inner.strategies.get(id).map(EngineInner::strategy_summary)
-        }
-        .ok_or_else(|| format!("strategy '{id}' not found"))?;
+        let summary = inner
+            .nfl_strategies
+            .get(id)
+            .map(NflFair::summary)
+            .or_else(|| inner.strategies.get(id).map(EngineInner::strategy_summary))
+            .ok_or_else(|| format!("strategy '{id}' not found"))?;
         if observe_only {
             inner
                 .routing_holds
@@ -695,10 +705,8 @@ impl EngineHandle {
         } else {
             inner.routing_holds.remove(id);
         }
-        if id == STRATEGY_ID {
-            if let Some(strategy) = inner.nfl_fair.as_mut() {
-                strategy.clear_pending();
-            }
+        if let Some(strategy) = inner.nfl_strategies.get_mut(id) {
+            strategy.clear_pending();
         }
         inner.control_revision += 1;
         let summary = inner.with_routing_hold(summary);
@@ -710,7 +718,7 @@ impl EngineHandle {
 
     pub fn toggle_strategy(&self, id: &str, enabled: bool) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
-        let summary = match inner.nfl_fair.as_mut().filter(|_| id == STRATEGY_ID) {
+        let summary = match inner.nfl_strategies.get_mut(id) {
             Some(nfl) => {
                 nfl.set_enabled(enabled);
                 nfl.summary()
@@ -747,8 +755,11 @@ impl EngineHandle {
         params: StrategyParams,
     ) -> Result<StrategySummary, String> {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
-        if id == STRATEGY_ID && inner.nfl_fair.is_some() {
-            return Err("NFL Fair Value has no editable strategy parameters".to_string());
+        if let Some(strategy) = inner.nfl_strategies.get(id) {
+            return Err(format!(
+                "{} has no editable strategy parameters",
+                strategy.summary().name
+            ));
         }
         let reg = inner
             .strategies
@@ -900,7 +911,7 @@ impl EngineHandle {
                         if let Some(session) = inner.shadow_session.as_mut() {
                             session.restart_warmup = false;
                         }
-                        if let Some(strategy) = inner.nfl_fair.as_mut() {
+                        for strategy in inner.nfl_strategies.values_mut() {
                             strategy.clear_pending();
                         }
                     }
@@ -962,10 +973,10 @@ impl EngineHandle {
                             }
                         }
                     }
-                    if let Some(nfl) = inner.nfl_fair.as_mut() {
-                        if book.venue == Venue::Kalshi {
-                            inner.simulator.update_mark(&book.complement_book());
-                        }
+                    if !inner.nfl_strategies.is_empty() && book.venue == Venue::Kalshi {
+                        inner.simulator.update_mark(&book.complement_book());
+                    }
+                    for nfl in inner.nfl_strategies.values_mut() {
                         if nfl.enabled
                             && nfl.paper_fills
                             && !inner.kill_switch.is_halted()
@@ -1071,7 +1082,11 @@ impl EngineHandle {
                                 continue;
                             }
                             let mut assumed_intent = intent.clone();
-                            if is_shadow && intent.strategy_id != STRATEGY_ID {
+                            if is_shadow
+                                && !inner
+                                    .nfl_strategies
+                                    .contains_key(intent.strategy_id.as_str())
+                            {
                                 if let Some(limit) = assumed_intent.limit_price {
                                     let slip = inner.shadow_slippage_bps / 10_000.0;
                                     let adjusted = match assumed_intent.side {

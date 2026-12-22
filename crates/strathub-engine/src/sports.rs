@@ -1,6 +1,6 @@
 use serde::Serialize;
 use strathub_feeds::{
-    game_state::{GameState, Sport},
+    game_state::{GameState, GameStatus, Sport},
     sportsbook::SportsbookQuote,
     SportsMarketPair,
 };
@@ -10,6 +10,8 @@ pub struct TrackedGame {
     pub pair: SportsMarketPair,
     pub state: Option<GameState>,
     pub(crate) sportsbook_quote: Option<SportsbookQuote>,
+    #[serde(skip)]
+    pub(crate) nfl_kickoff_prior: Option<SportsbookQuote>,
     pub mapping: &'static str,
 }
 
@@ -19,6 +21,7 @@ impl TrackedGame {
             pair,
             state: None,
             sportsbook_quote: None,
+            nfl_kickoff_prior: None,
             mapping: "waiting for scoreboard",
         }
     }
@@ -34,6 +37,17 @@ impl TrackedGame {
             (Some(quote), None) => Some(quote.clone()),
             _ => None,
         };
+        if let Some(quote) = self.sportsbook_quote.as_ref().filter(|quote| {
+            !self.state.as_ref().is_some_and(|state| {
+                matches!(state.status, GameStatus::InProgress | GameStatus::Final)
+            }) && quote.is_usable_at(self.pair.kickoff_ms.min(quote.kickoff_ms).saturating_sub(1))
+                && self
+                    .nfl_kickoff_prior
+                    .as_ref()
+                    .is_none_or(|previous| quote.source_at_ms >= previous.source_at_ms)
+        }) {
+            self.nfl_kickoff_prior = Some(quote.clone());
+        }
     }
 
     pub(crate) fn update(&mut self, states: &[GameState]) {

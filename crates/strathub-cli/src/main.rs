@@ -80,11 +80,13 @@ enum ShadowMode {
 enum ShadowStrategy {
     MeanReversion,
     NflFairValue,
+    NflInGame,
 }
 
 struct ShadowSelection {
     sports: Vec<Sport>,
     nfl_fair_value: bool,
+    nfl_in_game: bool,
     nfl_paper_fills: bool,
     mean_reversion: Option<bool>,
 }
@@ -117,13 +119,18 @@ impl ShadowSelection {
             .filter(|sport| seen.insert(*sport))
             .collect();
         let all = mode == Some(ShadowMode::AllPaper);
-        let preset_nfl =
-            mode == Some(ShadowMode::NflPaper) || (all && sports.contains(&Sport::Nfl));
+        let all_paper_nfl = all && sports.contains(&Sport::Nfl);
+        let preset_nfl = mode == Some(ShadowMode::NflPaper) || all_paper_nfl;
         let explicit = !strategies.is_empty();
         let selected_nfl = strategies.contains(&ShadowStrategy::NflFairValue);
         Ok(Self {
             sports,
             nfl_fair_value: selected_nfl || (!explicit && (nfl_fair_value || preset_nfl)),
+            nfl_in_game: if explicit {
+                strategies.contains(&ShadowStrategy::NflInGame)
+            } else {
+                all_paper_nfl
+            },
             nfl_paper_fills: selected_nfl || (!explicit && (nfl_paper_fills || preset_nfl)),
             mean_reversion: if explicit {
                 Some(strategies.contains(&ShadowStrategy::MeanReversion))
@@ -583,6 +590,7 @@ async fn run_shadow(
     sports: Vec<Sport>,
     max_games: u8,
     nfl_fair_value: bool,
+    nfl_in_game: bool,
     mean_reversion: Option<bool>,
     headless: bool,
     nfl_paper_fills: bool,
@@ -601,17 +609,15 @@ async fn run_shadow(
     if duration_minutes == 0 {
         return Err("--duration-minutes must be greater than zero".into());
     }
-    if nfl_fair_value && !sports.contains(&Sport::Nfl) {
-        return Err(
-            "--nfl-fair-value currently supports NFL only; omit it or select only NFL".into(),
-        );
+    if (nfl_fair_value || nfl_in_game) && !sports.contains(&Sport::Nfl) {
+        return Err("NFL strategies require NFL discovery. Include nfl in --sports.".into());
     }
     if !slippage_bps.is_finite() || slippage_bps < 0.0 || slippage_bps > 10_000.0 {
         return Err("--slippage-bps must be between 0 and 10000".into());
     }
 
-    if sportsbook_prior && !nfl_fair_value {
-        return Err("--sportsbook-prior requires the NFL fair-value strategy".into());
+    if sportsbook_prior && !(nfl_fair_value || nfl_in_game) {
+        return Err("--sportsbook-prior requires an NFL strategy".into());
     }
     let started_at = chrono::Utc::now();
     let output = record_to.unwrap_or_else(|| {
@@ -670,6 +676,7 @@ async fn run_shadow(
             fair_value: nfl_fair_value,
             paper_fills: nfl_paper_fills,
             mean_reversion,
+            in_game: nfl_in_game,
         }
     };
     if output.try_exists().map_err(|error| error.to_string())? {
@@ -1556,6 +1563,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 selection.sports,
                 max_games,
                 selection.nfl_fair_value,
+                selection.nfl_in_game,
                 selection.mean_reversion,
                 headless,
                 selection.nfl_paper_fills,
@@ -1898,6 +1906,7 @@ mod tests {
 
     #[test]
     fn all_paper_defaults_to_all_sports_and_honors_overrides() {
+        assert!(Cli::try_parse_from(["strathub", "shadow", "--mode", "all"]).is_err());
         let default =
             ShadowSelection::resolve(Some(ShadowMode::AllPaper), false, vec![], &[], false, false)
                 .unwrap();
@@ -1907,6 +1916,7 @@ mod tests {
         );
         assert_eq!(default.mean_reversion, Some(true));
         assert!(default.nfl_fair_value && default.nfl_paper_fills);
+        assert!(default.nfl_in_game);
 
         let nba = ShadowSelection::resolve(
             Some(ShadowMode::AllPaper),
@@ -1920,6 +1930,7 @@ mod tests {
         assert_eq!(nba.sports, vec![Sport::Nba]);
         assert_eq!(nba.mean_reversion, Some(true));
         assert!(!nba.nfl_fair_value && !nba.nfl_paper_fills);
+        assert!(!nba.nfl_in_game);
 
         let cli = Cli::try_parse_from([
             "strathub",
@@ -1946,10 +1957,12 @@ mod tests {
         };
         let selected =
             ShadowSelection::resolve(mode, false, sports, &strategies, false, false).unwrap();
+        assert_eq!(mode, Some(ShadowMode::AllPaper));
         assert_eq!(duration_minutes, 120);
         assert_eq!(selected.sports, vec![Sport::Nba, Sport::Nfl]);
         assert_eq!(selected.mean_reversion, Some(false));
         assert!(selected.nfl_paper_fills);
+        assert!(!selected.nfl_in_game);
     }
 
     #[test]
@@ -2053,6 +2066,29 @@ mod tests {
                 ..
             }) if sports == vec![CliSport::Nba, CliSport::Nhl, CliSport::Mls]
         ));
+    }
+
+    #[tokio::test]
+    async fn in_game_strategy_requires_nfl_discovery() {
+        let args = |sports| {
+            Cli::try_parse_from([
+                "strathub",
+                "shadow",
+                "--sports",
+                sports,
+                "--strategies",
+                "nfl-in-game",
+                "--sportsbook-prior",
+            ])
+            .unwrap()
+        };
+        assert!(matches!(
+            args("nfl").command,
+            Some(Command::Shadow { strategies, sportsbook_prior: true, .. })
+                if strategies == vec![ShadowStrategy::NflInGame]
+        ));
+        let error = run_cli(args("nba")).await.unwrap_err();
+        assert!(error.contains("NFL strategies require NFL discovery"));
     }
 
     #[test]

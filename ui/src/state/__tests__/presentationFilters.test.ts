@@ -16,6 +16,8 @@ describe('league filters', () => {
     expect(matchesPnlLeague(['unclassified'], 'generic', [], markets)).toBe(false);
     expect(matchesLeague(['nfl'], 'nfl_fair_value', [], markets)).toBe(true);
     expect(matchesPnlLeague(['nfl'], 'nfl_fair_value', [], markets)).toBe(true);
+    expect(matchesLeague(['nfl'], 'nfl_in_game', [], markets)).toBe(true);
+    expect(matchesLeague(['nba'], 'nfl_in_game', [], markets)).toBe(false);
     expect(matchesPnlLeague(['nba'], 'generic', ['game-123', 'other-market'], markets)).toBe(false);
     expect(matchesPnlLeague(['nba'], 'generic', ['game-123', 'kxnflgame-a'], markets)).toBe(false);
   });
