@@ -6,6 +6,9 @@ pub enum FeedError {
     #[error("HTTP transport error: {0}")]
     Http(String),
 
+    #[error("sportsbook usage credits exhausted")]
+    SportsbookQuotaExhausted,
+
     #[error("WebSocket error: {0}")]
     WebSocket(String),
 
