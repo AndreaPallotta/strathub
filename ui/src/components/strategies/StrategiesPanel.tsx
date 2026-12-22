@@ -202,14 +202,14 @@ export function StrategiesPanel() {
                         size="compact-xs"
                         variant="light"
                         disabled={pendingIds.includes(row.id) || !row.enabled}
-                        onClick={() => void updateStrategy(row.id, () => setStrategyObserveOnly(row.id, !row.routing_hold))}
+                        onClick={() => void updateStrategy(row.id, () => setStrategyObserveOnly(row.id, !row.routing_hold?.requires_review))}
                       >
-                        {row.routing_hold ? 'Resume routing' : 'Observe only'}
+                        {row.routing_hold?.requires_review ? 'Resume routing' : 'Observe only'}
                       </Button>
                       {row.routing_hold && (
                         <Text size="xs" c="orange">
                           {row.routing_hold.reason} since {new Date(row.routing_hold.since_ms).toLocaleTimeString()}.
-                          {row.routing_hold.requires_review && ' Review before resuming.'}
+                          {row.routing_hold.requires_review ? ' Review before resuming.' : ' Resumes on fresh inputs.'}
                         </Text>
                       )}
                     </Group>

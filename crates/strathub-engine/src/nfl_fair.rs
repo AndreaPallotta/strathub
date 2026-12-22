@@ -10,7 +10,7 @@ pub(crate) const STRATEGY_ID: &str = "nfl_fair_value";
 pub(crate) const IN_GAME_ID: &str = "nfl_in_game";
 const CONTRACTS: f64 = 5.0;
 const MIN_EDGE: f64 = 0.02;
-const MAX_SCORE_AGE_MS: i64 = 30_000;
+pub(crate) const MAX_SCORE_AGE_MS: i64 = 30_000;
 type Instrument = (Venue, String, Outcome);
 
 #[derive(Serialize)]

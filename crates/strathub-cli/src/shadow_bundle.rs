@@ -161,6 +161,7 @@ pub(crate) enum Event {
     MarketsUpdated {
         pairs: Vec<SportsMarketPair>,
     },
+    FeedHealth,
 
     Exit {
         sample: ShadowExitSample,
@@ -595,6 +596,7 @@ fn replay_timeline(
             }
             Event::Restart => engine.prepare_shadow_restart(received_at_ms),
             Event::MarketsUpdated { pairs } => engine.replace_shadow_games(pairs),
+            Event::FeedHealth => engine.check_shadow_feed_health_at(received_at_ms),
             Event::Exit { sample } => {
                 let actual = engine.sample_shadow_exit_at(received_at_ms);
                 if verify_recorded && actual.as_ref() != Some(&sample) {

@@ -844,6 +844,10 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     let interval = Duration::from_secs(5);
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    bundle
+        .append(now_ms, BundleEvent::FeedHealth)
+        .map_err(|e| e.to_string())?;
+    engine.check_shadow_feed_health_at(now_ms);
     let mut stop_reason = "completed";
     let mut simulated_fills = fills;
     loop {
@@ -865,6 +869,8 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
             }
             _ = samples.tick() => {
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
+                bundle.append(received_at_ms, BundleEvent::FeedHealth).map_err(|e| e.to_string())?;
+                engine.check_shadow_feed_health_at(received_at_ms);
                 if let Some(sample) = engine.sample_shadow_exit_at(received_at_ms) {
                     bundle.append(received_at_ms, BundleEvent::Exit { sample }).map_err(|e| e.to_string())?;
                     bundle.flush().map_err(|e| e.to_string())?;
