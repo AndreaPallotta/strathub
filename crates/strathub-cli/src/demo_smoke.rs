@@ -6,6 +6,9 @@ use std::{
 };
 use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoFill, DemoOrderState, KalshiDemoClient};
 
+mod safety;
+use safety::Safety;
+
 #[derive(Serialize, Deserialize)]
 struct Intent {
     version: u32,
@@ -39,6 +42,11 @@ pub(crate) fn client_from_env() -> Result<KalshiDemoClient, String> {
 }
 
 pub(crate) async fn run(ticker: &str, bid_cents: u8, journal: &Path) -> Result<String, String> {
+    let safety = Safety::local().map_err(safety_error)?;
+    let _lock = safety.try_execution_lock().map_err(safety_error)?;
+    safety
+        .check_submission(chrono::Utc::now())
+        .map_err(safety_error)?;
     let client = client_from_env()?;
     let baseline = client
         .reconciliation_checkpoint()
@@ -63,6 +71,14 @@ pub(crate) async fn run(ticker: &str, bid_cents: u8, journal: &Path) -> Result<S
     };
     write_new_json(journal, &intent)
         .map_err(|error| format!("Could not persist demo intent: {error}"))?;
+
+    safety.reserve(now, &intent).map_err(safety_error)?;
+    if safety.halted().map_err(safety_error)?.is_some() {
+        safety.clear_active().map_err(safety_error)?;
+        return Err(
+            "Demo was halted before sending the order. The daily reservation remains spent.".into(),
+        );
+    }
 
     let result = async {
         let receipt = client
@@ -97,17 +113,107 @@ pub(crate) async fn run(ticker: &str, bid_cents: u8, journal: &Path) -> Result<S
         Ok::<_, strathub_feeds::FeedError>((cancellation, evidence))
     }
     .await;
-    match result {
-        Ok((Ok(()), evidence)) if evidence.canceled_without_fill => json(&evidence),
-        Ok((cancellation, evidence)) => Err(format!(
+    let message = match result {
+        Ok((Ok(()), evidence)) if evidence.canceled_without_fill => {
+            safety.clear_active().map_err(safety_error)?;
+            return json(&evidence);
+        }
+        Ok((cancellation, evidence)) => format!(
             "Demo order lifecycle did not complete cleanly (cancel acknowledged: {}). Inspect journal {}.\n{}",
-            cancellation.is_ok(), journal.display(), json(&evidence)?
-        )),
-        Err(error) => Err(format!(
+            cancellation.is_ok(), journal.display(), json(&evidence).unwrap_or_else(|error| error)
+        ),
+        Err(error) => format!(
             "{error}. The prior submission may have reached Kalshi. Inspect journal {} before retrying.",
             journal.display()
-        )),
+        ),
+    };
+    if let Err(error) = safety.halt() {
+        return Err(format!("{message}\nCould not write the halt marker: {error}. The unresolved intent still blocks new orders."));
     }
+    Err(message)
+}
+
+pub(crate) async fn halt() -> Result<String, String> {
+    let safety = Safety::local().map_err(safety_error)?;
+    safety.halt().map_err(safety_error)?;
+    let result = cancel_halted_order(&safety).await;
+    result
+        .map(|detail| format!("Demo submissions are halted. {detail}"))
+        .map_err(|error| format!("Demo submissions are halted. {error}"))
+}
+
+async fn cancel_halted_order(safety: &Safety) -> Result<&'static str, String> {
+    let Some(intent) = safety.active().map_err(safety_error)? else {
+        return Ok("There is no recorded active order.");
+    };
+    let client = client_from_env()?;
+    if intent.version != 1 || !client.owns_checkpoint(&intent.baseline) {
+        return Err("The active intent belongs to a different demo key or journal version.".into());
+    }
+    let order = client
+        .find_smoke_order(
+            &intent.ticker,
+            &intent.client_order_id,
+            intent.submitted_after,
+        )
+        .await
+        .map_err(safety_error)?;
+    match order {
+        Some(order) if order.status == "resting" => {
+            client
+                .cancel_smoke_bid(&intent.ticker, &intent.client_order_id, &order.order_id)
+                .await
+                .map_err(safety_error)?;
+            Ok("Kalshi acknowledged cancellation. Run resume to reconcile the outcome.")
+        }
+        Some(_) => {
+            Ok("The recorded order is no longer resting. Run resume to reconcile the outcome.")
+        }
+        None => Ok("Kalshi did not return the recorded order. Check again after its expiration."),
+    }
+}
+
+pub(crate) async fn resume() -> Result<String, String> {
+    let safety = Safety::local().map_err(safety_error)?;
+    let _lock = safety.try_execution_lock().map_err(safety_error)?;
+    let marker = safety
+        .halted()
+        .map_err(safety_error)?
+        .ok_or("Demo submissions are not halted.")?;
+    let client = client_from_env()?;
+    if let Some(intent) = safety.active().map_err(safety_error)? {
+        if intent.version != 1 || !client.owns_checkpoint(&intent.baseline) {
+            return Err("Demo stays halted. The active intent belongs to a different demo key or journal version.".into());
+        }
+        let evidence = observe(&client, &intent).await.map_err(safety_error)?;
+        // A lost or rejected submission can leave no order. Wait past venue
+        // expiration and require the original account state before clearing it.
+        let absent_after_expiry = evidence.order.is_none()
+            && evidence.account_matches_baseline
+            && chrono::Utc::now().timestamp() >= intent.expires_at + 30;
+        if !evidence.canceled_without_fill && !absent_after_expiry {
+            return Err(format!(
+                "Demo stays halted. Resolve the recorded order or account discrepancy.\n{}",
+                json(&evidence)?
+            ));
+        }
+        safety.clear_active().map_err(safety_error)?;
+    } else if !client
+        .reconciliation_checkpoint()
+        .await
+        .map_err(safety_error)?
+        .is_flat_with_available_cash(0)
+    {
+        return Err(
+            "Demo stays halted until the primary account is flat with no resting orders.".into(),
+        );
+    }
+    safety.resume(&marker).map_err(safety_error)?;
+    Ok("Demo submissions resumed. Existing daily reservations are preserved.".into())
+}
+
+fn safety_error(error: impl std::fmt::Display) -> String {
+    format!("Kalshi demo safety gate: {error}")
 }
 
 pub(crate) async fn inspect(journal: &Path) -> Result<String, String> {

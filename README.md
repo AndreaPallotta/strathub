@@ -89,6 +89,32 @@ whether to try a new journal. An unexpected fill requires reviewing the demo
 position. The smoke test succeeds only after cancel acknowledgment, a
 canceled order with zero fills, and a return to the saved account baseline.
 
+The smoke test allows one submission attempt per UTC day per local OS account,
+including rejected or uncertain requests. It takes an exclusive local lock,
+uses a flat primary demo account as the starting point, and blocks new orders
+while a previous intent remains unresolved. Safety files live under
+`~/.local/state/strathub/kalshi-demo` on Unix and
+`%LOCALAPPDATA%/strathub/kalshi-demo` on Windows. Keep this state across runs.
+These controls govern the manual smoke test on this machine.
+
+Persistently halt new demo submissions with:
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-halt
+```
+
+The halt is written before any network requests. If the recorded order is
+resting, the command attempts to cancel that specific order. If it cannot
+confirm the order, the halt remains active and the order retains its short
+venue expiration. Use the same demo key to reconcile and explicitly resume:
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-resume --confirm-demo
+```
+
+Resume preserves the daily attempt reservation. An unresolved fill or account
+discrepancy keeps submissions halted.
+
 ```sh
 cargo run -p strathub-cli -- kalshi-demo-inspect \
   --journal data/shadow/kalshi-demo-smoke.json

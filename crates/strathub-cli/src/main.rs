@@ -205,6 +205,13 @@ enum Command {
         #[arg(long)]
         journal: PathBuf,
     },
+    /// Persistently stop demo submissions and cancel the recorded smoke order.
+    KalshiDemoHalt,
+    /// Clear the demo halt after checking the account and any recorded order.
+    KalshiDemoResume {
+        #[arg(long, required = true)]
+        confirm_demo: bool,
+    },
     /// Start the engine and the dashboard together.
     Up {
         #[arg(long)]
@@ -1597,6 +1604,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             confirm_demo: _,
         }) => demo_smoke::run(&ticker, bid_cents, &journal).await,
         Some(Command::KalshiDemoInspect { journal }) => demo_smoke::inspect(&journal).await,
+        Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
+        Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
         None | Some(Command::Version) => Ok(format_version()),
         Some(Command::Doctor) => Ok(doctor()),
         Some(Command::Dev {
