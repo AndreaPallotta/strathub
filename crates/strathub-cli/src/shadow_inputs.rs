@@ -47,6 +47,7 @@ impl ShadowInputs {
                     .collect(),
                 active
                     .iter()
+                    .filter_map(|pair| pair.polymarket.as_ref())
                     .flat_map(|pair| {
                         [
                             (
@@ -80,39 +81,41 @@ impl ShadowInputs {
                 tokens.clone(),
                 feed_tx.clone(),
             ));
-            let poly_context = ctx_tx.clone();
-            tasks.spawn(async move {
-                let mut lost = false;
-                loop {
-                    match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        PolymarketWsFeed::connect(POLYMARKET_WS_URL, tokens.clone()),
-                    )
-                    .await
-                    {
-                        Ok(Ok(feed)) => {
-                            if !pump(feed, feed_tx.clone(), poly_context.clone()).await {
-                                break;
+            if !tokens.is_empty() {
+                let poly_context = ctx_tx.clone();
+                tasks.spawn(async move {
+                    let mut lost = false;
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            PolymarketWsFeed::connect(POLYMARKET_WS_URL, tokens.clone()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(feed)) => {
+                                if !pump(feed, feed_tx.clone(), poly_context.clone()).await {
+                                    break;
+                                }
+                                lost = false;
                             }
-                            lost = false;
-                        }
-                        _ => {
-                            if !lost
-                                && poly_context
-                                    .send(BundleEvent::Gap {
-                                        source: "polymarket_connect".into(),
-                                    })
-                                    .await
-                                    .is_err()
-                            {
-                                break;
+                            _ => {
+                                if !lost
+                                    && poly_context
+                                        .send(BundleEvent::Gap {
+                                            source: "polymarket_connect".into(),
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
+                                }
+                                lost = true;
                             }
-                            lost = true;
                         }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
                     }
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            });
+                });
+            }
         }
         if !active.is_empty() {
             if let Some(client) = sportsbook {

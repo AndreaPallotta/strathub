@@ -1348,8 +1348,8 @@ async fn scan_sports_in_window(
         poly.list_sports_game_markets(sport, limit),
     )
     .map_err(|e| e.to_string())?;
-    let mut pairs = if strathub_feeds::college::market_rules(sport).is_some() {
-        let dates: BTreeSet<_> = ps
+    let mut pairs = if let Some(rules) = strathub_feeds::college::market_rules(sport) {
+        let mut dates: BTreeSet<_> = ps
             .iter()
             .filter_map(|market| market.game_start_ms)
             .filter(|kickoff| window.as_ref().is_none_or(|range| range.contains(kickoff)))
@@ -1358,6 +1358,20 @@ async fn scan_sports_in_window(
                 [4, 5].map(|hours| (start - chrono::TimeDelta::hours(hours)).date_naive())
             })
             .collect();
+        if rules.allow_kalshi_only && !ks.is_empty() {
+            let now = chrono::Utc::now().timestamp_millis();
+            let endpoints = window
+                .as_ref()
+                .map_or([now, now], |window| [*window.start(), *window.end()]);
+            dates.extend(
+                endpoints
+                    .into_iter()
+                    .filter_map(chrono::DateTime::from_timestamp_millis)
+                    .flat_map(|date| {
+                        [4, 5].map(|hours| (date - chrono::TimeDelta::hours(hours)).date_naive())
+                    }),
+            );
+        }
         let scoreboard = EspnScoreboard::new(sport).map_err(|error| error.to_string())?;
         let mut games = Vec::new();
         for date in dates {
@@ -1380,25 +1394,31 @@ async fn scan_sports_in_window(
     pairs.sort_by_key(|pair| pair.kickoff_ms);
     let mut rows = Vec::new();
     for pair in pairs {
-        let (k, y, n) = tokio::join!(
-            kalshi.fetch_orderbook(
-                &pair.kalshi_market_id,
-                chrono::Utc::now().timestamp_millis()
-            ),
-            poly.fetch_orderbook(
-                &pair.polymarket_market_id,
-                &pair.polymarket_yes_token_id,
-                Outcome::Yes
-            ),
-            poly.fetch_orderbook(
-                &pair.polymarket_market_id,
-                &pair.polymarket_no_token_id,
-                Outcome::No
-            ),
+        let kalshi_book = kalshi.fetch_orderbook(
+            &pair.kalshi_market_id,
+            chrono::Utc::now().timestamp_millis(),
         );
+        let poly_books = async {
+            let market = pair.polymarket.as_ref()?;
+            let (yes, no) = tokio::join!(
+                poly.fetch_orderbook(
+                    &market.polymarket_market_id,
+                    &market.polymarket_yes_token_id,
+                    Outcome::Yes
+                ),
+                poly.fetch_orderbook(
+                    &market.polymarket_market_id,
+                    &market.polymarket_no_token_id,
+                    Outcome::No
+                ),
+            );
+            Some((yes.ok(), no.ok()))
+        };
+        let (kalshi_book, poly_books) = tokio::join!(kalshi_book, poly_books);
+        let (y, n) = poly_books.unwrap_or((None, None));
         let now = chrono::Utc::now().timestamp_millis();
-        let quotes = [k, y, n].map(|result| {
-            let book = result.ok()?;
+        let quotes = [kalshi_book.ok(), y, n].map(|book| {
+            let book = book?;
             let ask = book.best_ask()?;
             Some(NflQuote {
                 bid: book.best_bid()?.price.value(),
@@ -1407,7 +1427,8 @@ async fn scan_sports_in_window(
                 age_ms: now.saturating_sub(book.timestamp_ms),
             })
         });
-        let usable = quotes.iter().all(|q| {
+        let expected_quotes = if pair.polymarket.is_some() { 3 } else { 1 };
+        let usable = quotes[..expected_quotes].iter().all(|q| {
             q.as_ref().is_some_and(|q| {
                 (0..=30_000).contains(&q.age_ms)
                     && q.ask - q.bid <= 0.10
@@ -1443,7 +1464,9 @@ async fn run_nfl_scan(limit: usize, min_top_depth: f64, json: bool) -> Result<St
         output.push_str(&format!(
             "{:<34} {:<9} {:<42} {}\n",
             row.pair.kalshi_market_id,
-            row.pair.polymarket_market_id,
+            row.pair
+                .market_id(strathub_core::Venue::Polymarket)
+                .unwrap_or("—"),
             quotes,
             if row.usable {
                 "eligible"

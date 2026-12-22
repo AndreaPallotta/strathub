@@ -197,6 +197,17 @@ impl EngineInner {
         }
     }
 
+    fn required_shadow_venues(&self) -> impl Iterator<Item = Venue> {
+        let needs_polymarket = self.tracked_games.is_empty()
+            || self
+                .tracked_games
+                .iter()
+                .any(|game| game.pair.requires_polymarket());
+        [Venue::Kalshi, Venue::Polymarket]
+            .into_iter()
+            .filter(move |venue| *venue == Venue::Kalshi || needs_polymarket)
+    }
+
     fn update_feed_holds(&mut self, now_ms: i64) -> bool {
         let fresh_book = |book: &OrderBook| {
             let age = now_ms.saturating_sub(book.timestamp_ms);
@@ -206,8 +217,8 @@ impl EngineInner {
                 && book.best_bid().is_some()
                 && book.best_ask().is_some()
         };
-        let market_reason = [Venue::Kalshi, Venue::Polymarket]
-            .into_iter()
+        let market_reason = self
+            .required_shadow_venues()
             .find(|venue| {
                 !self
                     .latest_books
@@ -224,14 +235,10 @@ impl EngineInner {
                     (0..=crate::nfl_fair::MAX_SCORE_AGE_MS)
                         .contains(&now_ms.saturating_sub(state.observed_at_ms))
                 })
-                && [
-                    (Venue::Kalshi, &game.pair.kalshi_market_id),
-                    (Venue::Polymarket, &game.pair.polymarket_market_id),
-                ]
-                .into_iter()
-                .all(|(venue, market)| {
+                && game.pair.polymarket.is_some()
+                && game.pair.venue_markets().all(|(venue, market)| {
                     self.latest_books.values().any(|book| {
-                        book.venue == venue && &book.market_id == market && fresh_book(book)
+                        book.venue == venue && book.market_id == market && fresh_book(book)
                     })
                 })
         });
@@ -447,13 +454,11 @@ impl EngineHandle {
     pub fn track_sports_games(&self, games: Vec<strathub_feeds::SportsMarketPair>) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         for pair in &games {
-            inner
-                .market_sports
-                .insert((Venue::Kalshi, pair.kalshi_market_id.clone()), pair.sport);
-            inner.market_sports.insert(
-                (Venue::Polymarket, pair.polymarket_market_id.clone()),
-                pair.sport,
-            );
+            for (venue, market) in pair.venue_markets() {
+                inner
+                    .market_sports
+                    .insert((venue, market.to_owned()), pair.sport);
+            }
         }
         inner.tracked_games = games.into_iter().map(TrackedGame::new).collect();
     }
@@ -477,13 +482,11 @@ impl EngineHandle {
         inner.tracked_games = pairs
             .into_iter()
             .map(|pair| {
-                inner
-                    .market_sports
-                    .insert((Venue::Kalshi, pair.kalshi_market_id.clone()), pair.sport);
-                inner.market_sports.insert(
-                    (Venue::Polymarket, pair.polymarket_market_id.clone()),
-                    pair.sport,
-                );
+                for (venue, market) in pair.venue_markets() {
+                    inner
+                        .market_sports
+                        .insert((venue, market.to_owned()), pair.sport);
+                }
                 match old_games.iter().position(|game| game.pair == pair) {
                     Some(index) => old_games.swap_remove(index),
                     None => TrackedGame::new(pair),
@@ -1131,7 +1134,7 @@ impl EngineHandle {
                         .as_ref()
                         .is_some_and(|session| session.restart_warmup);
                     if warming_up
-                        && [Venue::Kalshi, Venue::Polymarket].into_iter().all(|venue| {
+                        && inner.required_shadow_venues().all(|venue| {
                             inner.latest_books.values().any(|quote| {
                                 let age = received_at_ms.saturating_sub(quote.timestamp_ms);
                                 quote.venue == venue
@@ -1279,7 +1282,14 @@ impl EngineHandle {
                                     .as_ref()
                                     .filter(|session| session.restart_warmup)
                                     .map(|_| {
-                                        "Waiting for fresh books from both venues after restart"
+                                        if inner
+                                            .required_shadow_venues()
+                                            .any(|venue| venue == Venue::Polymarket)
+                                        {
+                                            "Waiting for fresh books from both venues after restart"
+                                        } else {
+                                            "Waiting for fresh Kalshi books after restart"
+                                        }
                                     })
                             });
                         if let Some(reason) = routing_block {
@@ -1602,6 +1612,23 @@ impl EngineHandle {
 #[cfg(test)]
 mod routing_gate_tests {
     use super::*;
+
+    #[test]
+    fn kalshi_only_baseball_warmup_does_not_wait_for_a_polymarket_book() {
+        let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+        let game = serde_json::from_value(serde_json::json!({
+            "sport": "ncaa_baseball", "event_key": "game", "away_team": "UNC",
+            "home_team": "OU", "kickoff_ms": 0, "kalshi_yes_team": "OU",
+            "kalshi_market_id": "KXNCAABBGAME-fixture",
+        }))
+        .unwrap();
+        engine.track_sports_games(vec![game]);
+        let inner = engine.inner.lock().unwrap();
+        assert_eq!(
+            inner.required_shadow_venues().collect::<Vec<_>>(),
+            [Venue::Kalshi]
+        );
+    }
 
     #[test]
     fn venue_local_reduction_preserves_review_holds() {

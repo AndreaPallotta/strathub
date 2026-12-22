@@ -45,10 +45,7 @@ impl Evidence {
     }
 
     fn contains_market(&self, venue: Venue, id: &str) -> bool {
-        id == match venue {
-            Venue::Kalshi => &self.pair.kalshi_market_id,
-            Venue::Polymarket => &self.pair.polymarket_market_id,
-        }
+        self.pair.market_id(venue) == Some(id)
     }
 }
 

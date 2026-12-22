@@ -6,6 +6,7 @@ import { usePresentationFilters } from '../../state/presentationFilters';
 const LEAGUES = [
   { group: 'Football', items: [{ value: 'nfl', label: 'NFL' }, { value: 'ncaa_football', label: 'NCAA football' }] },
   { group: 'Basketball', items: [{ value: 'nba', label: 'NBA' }, { value: 'ncaa_basketball', label: 'NCAA men’s basketball' }] },
+  { group: 'Baseball', items: [{ value: 'ncaa_baseball', label: 'NCAA baseball' }] },
   { group: 'Hockey', items: [{ value: 'nhl', label: 'NHL' }] },
   { group: 'Soccer', items: [{ value: 'mls', label: 'MLS' }] },
   { value: 'unclassified', label: 'Unclassified' },

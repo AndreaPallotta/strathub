@@ -122,16 +122,21 @@ impl RunActivity {
         now_ms: i64,
     ) -> ActivitySample {
         let session = snapshot.shadow_session.as_ref();
+        let needs_polymarket =
+            manual_pair || games.iter().any(SportsMarketPair::requires_polymarket);
         let healthy = session.is_some_and(|session| {
             !session.restart_warmup
-                && [Venue::Kalshi, Venue::Polymarket].into_iter().all(|venue| {
-                    self.quotes.get(&venue).is_some_and(|&quote| {
-                        let age = now_ms.saturating_sub(quote);
-                        age >= 0
-                            && (age as u64).saturating_add(session.execution_delay_ms)
-                                <= session.max_quote_age_ms
+                && [Venue::Kalshi, Venue::Polymarket]
+                    .into_iter()
+                    .filter(|venue| *venue == Venue::Kalshi || needs_polymarket)
+                    .all(|venue| {
+                        self.quotes.get(&venue).is_some_and(|&quote| {
+                            let age = now_ms.saturating_sub(quote);
+                            age >= 0
+                                && (age as u64).saturating_add(session.execution_delay_ms)
+                                    <= session.max_quote_age_ms
+                        })
                     })
-                })
         });
         let no_game_status = match self.discovery {
             Some(false) => Activity::FeedIssue,

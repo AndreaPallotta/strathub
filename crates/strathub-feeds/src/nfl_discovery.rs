@@ -1,6 +1,7 @@
 use crate::game_state::Sport;
 use crate::types::MarketMetadata;
 use serde::{Deserialize, Serialize};
+use strathub_core::Venue;
 
 const NFL_TEAMS: &[(&str, &[&str])] = &[
     ("ARI", &["cardinals", "arizona"]),
@@ -46,7 +47,6 @@ pub struct NflMarketPair {
     pub home_team: String,
     pub kickoff_ms: i64,
     pub kalshi_market_id: String,
-    pub polymarket_market_id: String,
     /// The affirmative proposition: a team code, or `DRAW` for an MLS regulation draw.
     pub kalshi_yes_team: String,
     /// Whether the proposition is a two-way winner or regulation-specific market outcome.
@@ -55,12 +55,42 @@ pub struct NflMarketPair {
     /// Venue settlement boundary represented by the matched proposition.
     #[serde(default = "default_settlement_semantics")]
     pub settlement_semantics: SettlementSemantics,
-    /// Token IDs corresponding to the Polymarket YES and NO sides of the proposition.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub polymarket: Option<PolymarketGameMarket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolymarketGameMarket {
+    pub polymarket_market_id: String,
     pub polymarket_yes_token_id: String,
     pub polymarket_no_token_id: String,
 }
 
-/// League-neutral name for the normalized two-venue game market mapping.
+impl NflMarketPair {
+    pub fn market_id(&self, venue: Venue) -> Option<&str> {
+        match venue {
+            Venue::Kalshi => Some(&self.kalshi_market_id),
+            Venue::Polymarket => self
+                .polymarket
+                .as_ref()
+                .map(|market| market.polymarket_market_id.as_str()),
+        }
+    }
+
+    pub fn requires_polymarket(&self) -> bool {
+        self.polymarket.is_some()
+            || !crate::college::market_rules(self.sport)
+                .is_some_and(|rules| rules.allow_kalshi_only)
+    }
+
+    pub fn venue_markets(&self) -> impl Iterator<Item = (Venue, &str)> {
+        [Venue::Kalshi, Venue::Polymarket]
+            .into_iter()
+            .filter_map(|venue| self.market_id(venue).map(|market| (venue, market)))
+    }
+}
+
+/// League-neutral name for a listed game with verified venue mappings.
 pub type SportsMarketPair = NflMarketPair;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +104,7 @@ pub enum OutcomeSemantics {
 #[serde(rename_all = "snake_case")]
 pub enum SettlementSemantics {
     GameWinnerIncludingOvertime,
+    GameWinnerIncludingExtraInnings,
     GameWinnerIncludingOvertimeAndShootout,
     RegulationFirstNinetyMinutes,
 }
@@ -119,7 +150,7 @@ fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, 
 
 pub(crate) fn team_aliases(sport: Sport) -> &'static [(&'static str, &'static [&'static str])] {
     match sport {
-        Sport::NcaaFootball | Sport::NcaaBasketball => &[],
+        Sport::NcaaFootball | Sport::NcaaBasketball | Sport::NcaaBaseball => &[],
         Sport::Nfl => NFL_TEAMS,
         Sport::Nba => &[
             ("ATL", &["hawks", "atlanta"]),
@@ -362,7 +393,6 @@ pub fn pair_sports_markets(
             away_team: away,
             home_team: home,
             kalshi_market_id: km.market_id.clone(),
-            polymarket_market_id: pm.market_id.clone(),
             kalshi_yes_team: selected,
             outcome_semantics: if sport == Sport::Mls {
                 OutcomeSemantics::RegulationMatchOutcome
@@ -373,11 +403,15 @@ pub fn pair_sports_markets(
                 Sport::Nfl | Sport::Nba | Sport::NcaaFootball | Sport::NcaaBasketball => {
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
+                Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
                 Sport::Mls => SettlementSemantics::RegulationFirstNinetyMinutes,
             },
-            polymarket_yes_token_id: yes_token.clone(),
-            polymarket_no_token_id: no_token.clone(),
+            polymarket: Some(PolymarketGameMarket {
+                polymarket_market_id: pm.market_id.clone(),
+                polymarket_yes_token_id: yes_token.clone(),
+                polymarket_no_token_id: no_token.clone(),
+            }),
         });
     }
     out
@@ -484,7 +518,14 @@ mod tests {
             assert_eq!(pairs[0].away_team, away_code);
             assert_eq!(pairs[0].home_team, home_code);
             assert_eq!(pairs[0].kalshi_yes_team, away_code);
-            assert_eq!(pairs[0].polymarket_yes_token_id, "yes-home");
+            assert_eq!(
+                pairs[0]
+                    .polymarket
+                    .as_ref()
+                    .unwrap()
+                    .polymarket_yes_token_id,
+                "yes-home"
+            );
             assert_eq!(
                 pairs[0].outcome_semantics,
                 OutcomeSemantics::TwoWayMatchWinner
@@ -493,6 +534,7 @@ mod tests {
                 Sport::Nfl | Sport::Nba | Sport::NcaaFootball | Sport::NcaaBasketball => {
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
+                Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
                 Sport::Mls => unreachable!(),
             };
@@ -538,16 +580,25 @@ mod tests {
                 SettlementSemantics::RegulationFirstNinetyMinutes
             );
             assert_eq!(
-                pair.polymarket_yes_token_id,
-                format!("{}-yes", pair.polymarket_market_id)
+                pair.polymarket.as_ref().unwrap().polymarket_yes_token_id,
+                format!(
+                    "{}-yes",
+                    pair.polymarket.as_ref().unwrap().polymarket_market_id
+                )
             );
         }
         let draw = pairs
             .iter()
             .find(|pair| pair.kalshi_yes_team == "DRAW")
             .unwrap();
-        assert_eq!(draw.polymarket_market_id, "draw");
-        assert_eq!(draw.polymarket_no_token_id, "draw-no");
+        assert_eq!(
+            draw.polymarket.as_ref().unwrap().polymarket_market_id,
+            "draw"
+        );
+        assert_eq!(
+            draw.polymarket.as_ref().unwrap().polymarket_no_token_id,
+            "draw-no"
+        );
     }
 
     #[test]

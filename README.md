@@ -267,6 +267,11 @@ NFL Fair Value and NFL In-Game keep their NFL eligibility filters.
 The basketball selector includes NCAA Division I men's basketball. Use
 `--leagues ncaa-basketball` to select it separately.
 
+The baseball selector includes NCAA baseball (`--leagues ncaa-baseball`).
+Timed Kalshi game identifiers distinguish same-day games between the same
+schools. Eligible Kalshi winner markets can run the generic paper strategy
+when a comparable Polymarket book is unavailable.
+
 Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,
