@@ -1,4 +1,5 @@
 //! College winner discovery uses the scoreboard as the common team and fixture identity.
+use crate::nfl_discovery::PolymarketGameMarket;
 use crate::{
     game_state::parse_game, GameState, MarketMetadata, OutcomeSemantics, SettlementSemantics,
     Sport, SportsMarketPair,
@@ -9,6 +10,7 @@ use std::collections::BTreeSet;
 
 pub struct CollegeMarketRules {
     pub polymarket_slug: &'static str,
+    pub allow_kalshi_only: bool,
     pub(crate) espn_group: Option<&'static str>,
     game_label: &'static str,
     rules_phrase: &'static str,
@@ -20,6 +22,7 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
         Sport::NcaaFootball => Some(CollegeMarketRules {
             polymarket_slug: "cfb",
             espn_group: Some("80"),
+            allow_kalshi_only: false,
             game_label: "college football",
             rules_phrase: "overtime is included",
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
@@ -27,9 +30,18 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
         Sport::NcaaBasketball => Some(CollegeMarketRules {
             polymarket_slug: "cbb",
             espn_group: Some("50"),
+            allow_kalshi_only: false,
             game_label: "men's college basketball",
             rules_phrase: "overtime is included",
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
+        }),
+        Sport::NcaaBaseball => Some(CollegeMarketRules {
+            polymarket_slug: "ncaabaseball",
+            espn_group: None,
+            allow_kalshi_only: true,
+            game_label: "college baseball",
+            rules_phrase: "extra innings are included",
+            settlement: SettlementSemantics::GameWinnerIncludingExtraInnings,
         }),
         _ => None,
     }
@@ -98,6 +110,7 @@ impl CollegeGame {
 #[derive(Clone, Copy)]
 struct Claim<'a> {
     date: &'a str,
+    local_minute: Option<u32>,
     winner: &'a str,
     first: &'a str,
     second: &'a str,
@@ -114,6 +127,15 @@ fn kalshi_claim<'a>(
         return None;
     }
     let date = matchup.get(..7)?;
+    let local_minute = if league == Sport::NcaaBaseball {
+        matchup.get(7..11).and_then(|time| {
+            let hours: u32 = time.get(..2)?.parse().ok()?;
+            let minutes: u32 = time.get(2..)?.parse().ok()?;
+            (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+        })
+    } else {
+        None
+    };
     let (winner, rest) = description.strip_prefix("If ")?.split_once(" wins the ")?;
     let (first, rest) = rest.split_once(" vs ")?;
     let game_boundary = format!(" {} game originally scheduled for ", rules.game_label);
@@ -127,6 +149,7 @@ fn kalshi_claim<'a>(
     }
     Some(Claim {
         date,
+        local_minute,
         winner,
         first,
         second,
@@ -182,7 +205,7 @@ pub fn pair_college_markets(
             if state.next().is_some() {
                 return None;
             }
-            Some((market, kickoff, game, first_home, yes, no))
+            Some((market, game, first_home, yes, no))
         })
         .collect();
     kalshi
@@ -195,77 +218,77 @@ pub fn pair_college_markets(
                 league,
                 &rules,
             )?;
-            let mut matches =
-                candidates
-                    .iter()
-                    .filter_map(|&(pm, kickoff, game, first_home, yes, no)| {
-                        let match_day = eastern_day(kickoff);
-                        if match_day.0 != claim.date && match_day.1 != claim.date {
-                            return None;
-                        }
-                        let winner = game.side(claim.winner)?;
-                        if game.side(claim.first)? == game.side(claim.second)? {
-                            return None;
-                        }
-                        if games
-                            .iter()
-                            .filter(|other| {
-                                let Some(start) =
-                                    DateTime::from_timestamp_millis(other.state.scheduled_start_ms)
-                                else {
-                                    return false;
-                                };
-                                let other_day = eastern_day(start);
-                                (other_day.0 == claim.date || other_day.1 == claim.date)
-                                    && other
-                                        .side(claim.first)
-                                        .zip(other.side(claim.second))
-                                        .is_some_and(|(a, b)| a != b)
-                            })
-                            .count()
-                            != 1
-                        {
-                            return None;
-                        }
-                        let state = &game.state;
-                        let (yes, no) = if winner == first_home {
-                            (yes, no)
-                        } else {
-                            (no, yes)
-                        };
-                        Some(SportsMarketPair {
-                            sport: league,
-                            event_key: format!("espn-{}", state.provider_id),
-                            away_team: state.away_team.clone(),
-                            home_team: state.home_team.clone(),
-                            kickoff_ms: state.scheduled_start_ms,
-                            kalshi_market_id: market.market_id.clone(),
-                            polymarket_market_id: pm.market_id.clone(),
-                            kalshi_yes_team: if winner {
-                                state.home_team.clone()
-                            } else {
-                                state.away_team.clone()
-                            },
-                            outcome_semantics: OutcomeSemantics::TwoWayMatchWinner,
-                            settlement_semantics: rules.settlement,
-                            polymarket_yes_token_id: yes.into(),
-                            polymarket_no_token_id: no.into(),
-                        })
-                    });
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
+            let mut games = games.iter().filter(|game| {
+                game.state.sport == league
+                    && game
+                        .side(claim.first)
+                        .zip(game.side(claim.second))
+                        .is_some_and(|(a, b)| a != b)
+                    && DateTime::from_timestamp_millis(game.state.scheduled_start_ms)
+                        .is_some_and(|start| matches_local_time(start, &claim))
+            });
+            let game = games.next()?;
+            let winner = game.side(claim.winner)?;
+            if games.next().is_some()
+                || !matches!(
+                    game.state.status,
+                    crate::GameStatus::Scheduled | crate::GameStatus::InProgress
+                )
+            {
+                return None;
+            }
+            let mut matches = candidates
+                .iter()
+                .filter(|candidate| candidate.1.state.provider_id == game.state.provider_id);
+            let polymarket = match (matches.next(), matches.next()) {
+                (Some((pm, _, first_home, yes, no)), None) => {
+                    let (yes, no) = if winner == *first_home {
+                        (yes, no)
+                    } else {
+                        (no, yes)
+                    };
+                    Some(PolymarketGameMarket {
+                        polymarket_market_id: pm.market_id.clone(),
+                        polymarket_yes_token_id: (*yes).into(),
+                        polymarket_no_token_id: (*no).into(),
+                    })
+                }
+                (None, None) if rules.allow_kalshi_only => None,
+                _ => return None,
+            };
+            let state = &game.state;
+            Some(SportsMarketPair {
+                sport: league,
+                event_key: format!("espn-{}", state.provider_id),
+                away_team: state.away_team.clone(),
+                home_team: state.home_team.clone(),
+                kickoff_ms: state.scheduled_start_ms,
+                kalshi_market_id: market.market_id.clone(),
+                kalshi_yes_team: if winner {
+                    state.home_team.clone()
+                } else {
+                    state.away_team.clone()
+                },
+                outcome_semantics: OutcomeSemantics::TwoWayMatchWinner,
+                settlement_semantics: rules.settlement,
+                polymarket,
+            })
         })
         .collect()
 }
 
-fn eastern_day(time: DateTime<Utc>) -> (String, String) {
-    let label = |offset| {
-        (time - TimeDelta::hours(offset))
+fn matches_local_time(time: DateTime<Utc>, claim: &Claim<'_>) -> bool {
+    use chrono::Timelike;
+    [4, 5].into_iter().any(|offset| {
+        let local = time - TimeDelta::hours(offset);
+        local
             .format("%y%b%d")
             .to_string()
-            .to_ascii_uppercase()
-    };
-    (label(4), label(5))
+            .eq_ignore_ascii_case(claim.date)
+            && claim
+                .local_minute
+                .is_none_or(|minutes| (local.hour() * 60 + local.minute()).abs_diff(minutes) <= 15)
+    })
 }
 
 #[cfg(test)]
@@ -313,7 +336,14 @@ mod tests {
         let paired = pair_college_markets(league, &kalshi, &poly, &[game]);
         assert_eq!(paired.len(), 1);
         assert_eq!(paired[0].kalshi_yes_team, home.0);
-        assert_eq!(paired[0].polymarket_yes_token_id, "1002");
+        assert_eq!(
+            paired[0]
+                .polymarket
+                .as_ref()
+                .unwrap()
+                .polymarket_yes_token_id,
+            "1002"
+        );
     }
 
     #[test]
@@ -324,6 +354,47 @@ mod tests {
             "If Howard wins the Omaha vs Howard men's college basketball game originally scheduled for Dec 21, 2026, then the market resolves to Yes.",
             "2026-12-21T20:00:00Z", [("NEOM","Omaha"), ("HOW","Howard")], Some(1170),
             "Overtime is included if played.",
+        );
+    }
+
+    #[test]
+    fn baseball_matches_the_right_game_of_a_doubleheader_without_a_poly_book() {
+        let event = |id, start| {
+            json!({
+                "id":id, "date":start, "competitions":[{
+                    "status":{"type":{"name":"STATUS_SCHEDULED"}},
+                    "competitors":[
+                        {"homeAway":"away","team":{"abbreviation":"UNC","location":"North Carolina"}},
+                        {"homeAway":"home","team":{"abbreviation":"OU","location":"Oklahoma"}}
+                    ]
+                }]
+            })
+        };
+        let games: Vec<_> = [
+            event("early", "2026-06-21T15:30:00Z"),
+            event("late", "2026-06-21T18:30:00Z"),
+        ]
+        .iter()
+        .filter_map(|event| parse_college_game(event, 1, Sport::NcaaBaseball))
+        .collect();
+        let markets = parse_markets_response(&json!({"markets":[{
+            "ticker":"KXNCAABBGAME-26JUN211430NCTOKL-OKL", "status":"active",
+            "rules_primary":"If Oklahoma wins the North Carolina vs Oklahoma College Baseball game originally scheduled for Jun 21, 2026 at 2:30 PM EDT, then the market resolves to Yes."
+        }]}).to_string()).unwrap();
+        let result = pair_college_markets(Sport::NcaaBaseball, &markets, &[], &games);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].event_key, "espn-late");
+        assert_eq!(result[0].kalshi_yes_team, "OU");
+        assert_eq!(
+            result[0].settlement_semantics,
+            SettlementSemantics::GameWinnerIncludingExtraInnings
+        );
+        assert!(result[0].polymarket.is_none());
+        let encoded = serde_json::to_value(&result[0]).unwrap();
+        assert!(encoded.get("polymarket_market_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<SportsMarketPair>(encoded).unwrap(),
+            result[0]
         );
     }
 
@@ -371,9 +442,22 @@ mod tests {
             std::slice::from_ref(&game),
         );
         assert_eq!(paired.len(), 1);
+        let legacy = serde_json::to_value(&paired[0]).unwrap();
+        assert_eq!(legacy["polymarket_market_id"], "100");
+        assert_eq!(
+            serde_json::from_value::<SportsMarketPair>(legacy).unwrap(),
+            paired[0]
+        );
         assert_eq!(paired[0].event_key, "espn-game-1");
         assert_eq!(paired[0].kalshi_yes_team, "MIA");
-        assert_eq!(paired[0].polymarket_yes_token_id, "1002");
+        assert_eq!(
+            paired[0]
+                .polymarket
+                .as_ref()
+                .unwrap()
+                .polymarket_yes_token_id,
+            "1002"
+        );
         assert!(
             pair_college_markets(Sport::NcaaFootball, &kalshi, &poly, &[game, another]).is_empty()
         );

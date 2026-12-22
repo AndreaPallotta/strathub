@@ -87,10 +87,7 @@ impl NflFair {
             .iter()
             .filter(|game| game.pair.sport == Sport::Nfl)
         {
-            for (venue, market) in [
-                (Venue::Kalshi, &game.pair.kalshi_market_id),
-                (Venue::Polymarket, &game.pair.polymarket_market_id),
-            ] {
+            for (venue, market) in game.pair.venue_markets() {
                 for outcome in [Outcome::Yes, Outcome::No] {
                     rows.push(evaluate(input, game, venue, market, outcome));
                 }
@@ -269,11 +266,7 @@ pub(crate) struct Inputs<'a> {
 }
 
 fn matches_game_market(game: &TrackedGame, venue: Venue, market: &str) -> bool {
-    market
-        == match venue {
-            Venue::Kalshi => &game.pair.kalshi_market_id,
-            Venue::Polymarket => &game.pair.polymarket_market_id,
-        }
+    game.pair.market_id(venue) == Some(market)
 }
 
 fn in_game_signal(
@@ -409,9 +402,7 @@ fn evaluate(
         .positions_for_strategy(STRATEGY_ID)
         .iter()
         .any(|p| {
-            p.quantity > 0.0
-                && (p.key.market_id == game.pair.kalshi_market_id
-                    || p.key.market_id == game.pair.polymarket_market_id)
+            p.quantity > 0.0 && game.pair.market_id(p.key.venue) == Some(p.key.market_id.as_str())
         })
     {
         "paper position already open for this game"

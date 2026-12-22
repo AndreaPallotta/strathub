@@ -15,6 +15,7 @@ pub enum Sport {
     Mls,
     NcaaFootball,
     NcaaBasketball,
+    NcaaBaseball,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,19 +28,21 @@ pub enum SportFamily {
 }
 
 impl Sport {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Nfl,
         Self::Nba,
         Self::Nhl,
         Self::Mls,
         Self::NcaaFootball,
         Self::NcaaBasketball,
+        Self::NcaaBaseball,
     ];
 
     pub const fn family(self) -> SportFamily {
         match self {
             Self::Nfl | Self::NcaaFootball => SportFamily::Football,
             Self::Nba | Self::NcaaBasketball => SportFamily::Basketball,
+            Self::NcaaBaseball => SportFamily::Baseball,
             Self::Nhl => SportFamily::Hockey,
             Self::Mls => SportFamily::Soccer,
         }
@@ -53,6 +56,7 @@ impl Sport {
             Self::Mls => "mls",
             Self::NcaaFootball => "ncaa_football",
             Self::NcaaBasketball => "ncaa_basketball",
+            Self::NcaaBaseball => "ncaa_baseball",
         }
     }
 
@@ -64,6 +68,7 @@ impl Sport {
             Self::Mls => "KXMLSGAME",
             Self::NcaaFootball => "KXNCAAFGAME",
             Self::NcaaBasketball => "KXNCAAMBGAME",
+            Self::NcaaBaseball => "KXNCAABBGAME",
         }
     }
 
@@ -75,6 +80,7 @@ impl Sport {
             Self::Mls => "soccer/usa.1",
             Self::NcaaFootball => "football/college-football",
             Self::NcaaBasketball => "basketball/mens-college-basketball",
+            Self::NcaaBaseball => "baseball/college-baseball",
         }
     }
 }
@@ -283,7 +289,8 @@ pub(crate) fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Op
         } else {
             15
         };
-        (minutes <= max_minutes && seconds < 60).then_some(minutes * 60 + seconds)
+        (sport != Sport::NcaaBaseball && minutes <= max_minutes && seconds < 60)
+            .then_some(minutes * 60 + seconds)
     });
     let away_team = team(away)?;
     let home_team = team(home)?;

@@ -51,18 +51,15 @@ impl Benchmark {
         outcome: Outcome,
         now: i64,
     ) -> Option<OrderBook> {
-        let market = match venue {
-            Venue::Kalshi => &pair.kalshi_market_id,
-            Venue::Polymarket => &pair.polymarket_market_id,
-        };
+        let market = pair.market_id(venue)?;
         let mut book = self
             .books
-            .get(&(venue, market.clone(), outcome))
+            .get(&(venue, market.to_owned(), outcome))
             .cloned()
             .or_else(|| {
                 if venue == Venue::Kalshi {
                     self.books
-                        .get(&(venue, market.clone(), outcome.complement()))
+                        .get(&(venue, market.to_owned(), outcome.complement()))
                         .map(OrderBook::complement_book)
                 } else {
                     None
@@ -124,10 +121,8 @@ impl Benchmark {
         }
         let Some(pair) = pairs.iter().find(|pair| {
             pair.outcome_semantics == OutcomeSemantics::TwoWayMatchWinner
-                && match book.venue {
-                    Venue::Kalshi => pair.kalshi_market_id == book.market_id,
-                    Venue::Polymarket => pair.polymarket_market_id == book.market_id,
-                }
+                && pair.polymarket.is_some()
+                && pair.market_id(book.venue) == Some(book.market_id.as_str())
         }) else {
             return;
         };

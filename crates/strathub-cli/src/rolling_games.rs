@@ -1,7 +1,7 @@
 use crate::{scan_sports_in_window, select_shadow_games};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
-use strathub_core::{Position, Venue};
+use strathub_core::Position;
 use strathub_feeds::{game_state::Sport, SportsMarketPair};
 use tokio::sync::mpsc;
 
@@ -77,10 +77,7 @@ pub(crate) fn select(
         .filter(|pair| {
             positions.iter().any(|position| {
                 position.quantity > 0.0
-                    && match position.key.venue {
-                        Venue::Kalshi => position.key.market_id == pair.kalshi_market_id,
-                        Venue::Polymarket => position.key.market_id == pair.polymarket_market_id,
-                    }
+                    && pair.market_id(position.key.venue) == Some(position.key.market_id.as_str())
             })
         })
         .cloned()
@@ -102,14 +99,14 @@ pub(crate) fn select(
             a.sport,
             &a.event_key,
             &a.kalshi_market_id,
-            &a.polymarket_market_id,
+            a.market_id(strathub_core::Venue::Polymarket),
         )
             .cmp(&(
                 b.kickoff_ms,
                 b.sport,
                 &b.event_key,
                 &b.kalshi_market_id,
-                &b.polymarket_market_id,
+                b.market_id(strathub_core::Venue::Polymarket),
             ))
     });
     candidates.retain(|pair| {
@@ -129,7 +126,7 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strathub_core::{Outcome, PositionKey};
+    use strathub_core::{Outcome, PositionKey, Venue};
 
     fn pair(id: &str, kickoff_ms: i64) -> SportsMarketPair {
         serde_json::from_value(serde_json::json!({
