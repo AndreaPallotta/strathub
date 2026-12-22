@@ -153,7 +153,7 @@ function App() {
                     </ThemeIcon>
                   </Group>
                   <Text size="xl" fw={700} mt={2}>
-                    {totalOpenPositions} <Text component="span" size="xs" c="dimmed">contracts</Text>
+                    {totalOpenPositions.toLocaleString(undefined, { maximumFractionDigits: 2 })} <Text component="span" size="xs" c="dimmed">contracts</Text>
                   </Text>
                 </Paper>
               </Grid.Col>
