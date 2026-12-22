@@ -3,6 +3,7 @@ use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod cross_venue_benchmark;
 mod exit_compare;
+mod nfl_model_benchmark;
 mod rolling_games;
 mod run_activity;
 mod run_audit;
@@ -420,6 +421,8 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         top: usize,
     },
+    /// Fit and benchmark NFL play context on a chronological holdout.
+    BenchmarkNflModel { path: PathBuf },
     /// Evaluate a strategy and baseline on the same held-out games.
     StrategyScorecard {
         /// Versioned JSON evaluation with one row per game.
@@ -1864,6 +1867,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             train_ratio,
             top,
         ),
+        Some(Command::BenchmarkNflModel { path }) => {
+            nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
+        }
         Some(Command::StrategyScorecard { path, bundle }) => {
             scorecard::run(&path, &bundle).map_err(|e| e.to_string())
         }

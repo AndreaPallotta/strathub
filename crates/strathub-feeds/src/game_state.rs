@@ -47,6 +47,17 @@ pub enum GameStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NflPlaySituation {
+    pub play_id: Option<String>,
+    pub possession_team: String,
+    pub down: Option<u8>,
+    pub yards_to_go: Option<u8>,
+    pub yards_to_end_zone: Option<u8>,
+    pub home_timeouts: Option<u8>,
+    pub away_timeouts: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
     #[serde(default = "default_sport")]
     pub sport: Sport,
@@ -60,6 +71,8 @@ pub struct GameState {
     pub clock_seconds: Option<u32>,
     pub away_score: Option<u16>,
     pub home_score: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfl_situation: Option<NflPlaySituation>,
 }
 
 #[async_trait]
@@ -185,24 +198,101 @@ fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Option<GameSt
         let seconds: u32 = seconds.parse().ok()?;
         (minutes <= 15 && seconds < 60).then_some(minutes * 60 + seconds)
     });
+    let away_team = team(away)?;
+    let home_team = team(home)?;
+    let nfl_situation = (sport == Sport::Nfl && matches!(game_status, GameStatus::InProgress))
+        .then(|| nfl_situation(competition, home, away, &home_team, &away_team))
+        .flatten();
     Some(GameState {
         sport,
         provider_id: event["id"].as_str()?.into(),
         scheduled_start_ms,
         observed_at_ms,
-        away_team: team(away)?,
-        home_team: team(home)?,
+        away_team,
+        home_team,
         status: game_status,
         period: status["period"].as_u64().and_then(|n| u8::try_from(n).ok()),
         clock_seconds,
         away_score: away["score"].as_str().and_then(|score| score.parse().ok()),
         home_score: home["score"].as_str().and_then(|score| score.parse().ok()),
+        nfl_situation,
+    })
+}
+
+fn nfl_situation(
+    competition: &Value,
+    home: &Value,
+    away: &Value,
+    home_team: &str,
+    away_team: &str,
+) -> Option<NflPlaySituation> {
+    let current = &competition["situation"];
+    let possession = current["possession"].as_str()?;
+    let possession_team = if home["id"].as_str() == Some(possession) {
+        home_team
+    } else if away["id"].as_str() == Some(possession) {
+        away_team
+    } else {
+        return None;
+    };
+    let possession_text = current["possessionText"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let yards_to_end_zone = if possession_text == "50" {
+        Some(50)
+    } else {
+        possession_text
+            .rsplit_once(' ')
+            .and_then(|(field_side, yards)| {
+                let side =
+                    crate::nfl_discovery::label_team(field_side, Sport::Nfl).unwrap_or(field_side);
+                let yards: u8 = yards.parse().ok()?;
+                if yards > 50 || (side != home_team && side != away_team) {
+                    return None;
+                }
+                Some(if side == possession_team {
+                    100 - yards
+                } else {
+                    yards
+                })
+            })
+    };
+    let small_int = |name: &str, max: u8| {
+        let value = u8::try_from(current[name].as_u64()?).ok()?;
+        (value <= max).then_some(value)
+    };
+    Some(NflPlaySituation {
+        play_id: current["lastPlay"]["id"].as_str().map(str::to_owned),
+        possession_team: possession_team.into(),
+        down: small_int("down", 4).filter(|&value| value > 0),
+        yards_to_go: small_int("distance", 100),
+        yards_to_end_zone,
+        home_timeouts: small_int("homeTimeouts", 3),
+        away_timeouts: small_int("awayTimeouts", 3),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nfl_situation_uses_possession_relative_field_position() {
+        let updated = serde_json::json!({"situation": {
+            "possession": "17", "possessionText": "NE 32", "down": 2,
+            "distance": 6, "homeTimeouts": 2, "awayTimeouts": 1, "lastPlay": {"id":"p1"}
+        }});
+        let home = serde_json::json!({"id": "12"});
+        let away = serde_json::json!({"id": "17"});
+        let snapshot = nfl_situation(&updated, &home, &away, "KC", "NE").unwrap();
+        assert_eq!(snapshot.yards_to_end_zone, Some(68));
+        assert_eq!(snapshot.possession_team, "NE");
+        assert_eq!(snapshot.down, Some(2));
+        assert_eq!(snapshot.home_timeouts, Some(2));
+        assert_eq!(snapshot.play_id.as_deref(), Some("p1"));
+        assert!(nfl_situation(&Value::Null, &home, &away, "KC", "NE").is_none());
+    }
 
     #[test]
     fn scoreboard_paths_and_game_states_cover_all_supported_sports() {
