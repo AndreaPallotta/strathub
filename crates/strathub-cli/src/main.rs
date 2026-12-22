@@ -3,6 +3,7 @@ use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod cross_venue_benchmark;
 mod demo_checkpoint;
+mod demo_smoke;
 mod exit_compare;
 mod nfl_holdout;
 mod nfl_model_benchmark;
@@ -187,6 +188,22 @@ enum Command {
         /// Create a checkpoint at a new path.
         #[arg(long, requires = "checkpoint")]
         initialize_checkpoint: bool,
+    },
+    /// Place and cancel one explicitly armed post-only Kalshi demo bid.
+    KalshiDemoSmoke {
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        bid_cents: u8,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long, required = true)]
+        confirm_demo: bool,
+    },
+    /// Read the venue outcome of a previously journaled Kalshi demo smoke test.
+    KalshiDemoInspect {
+        #[arg(long)]
+        journal: PathBuf,
     },
     /// Start the engine and the dashboard together.
     Up {
@@ -1557,14 +1574,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             checkpoint,
             initialize_checkpoint,
         }) => {
-            let key_id = std::env::var("KALSHI_DEMO_KEY_ID")
-                .map_err(|_| "set KALSHI_DEMO_KEY_ID to the demo key ID")?;
-            let path = std::env::var_os("KALSHI_DEMO_PRIVATE_KEY_FILE")
-                .map(PathBuf::from)
-                .ok_or("set KALSHI_DEMO_PRIVATE_KEY_FILE to the local demo PEM file")?;
-            let client =
-                strathub_feeds::kalshi_demo::KalshiDemoClient::from_key_file(&key_id, &path)
-                    .map_err(|error| error.to_string())?;
+            let client = demo_smoke::client_from_env()?;
             if let Some(path) = checkpoint {
                 let current = client
                     .reconciliation_checkpoint()
@@ -1580,6 +1590,13 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             serde_json::to_string_pretty(&account).map_err(|error| error.to_string())
         }
 
+        Some(Command::KalshiDemoSmoke {
+            ticker,
+            bid_cents,
+            journal,
+            confirm_demo: _,
+        }) => demo_smoke::run(&ticker, bid_cents, &journal).await,
+        Some(Command::KalshiDemoInspect { journal }) => demo_smoke::inspect(&journal).await,
         None | Some(Command::Version) => Ok(format_version()),
         Some(Command::Doctor) => Ok(doctor()),
         Some(Command::Dev {
