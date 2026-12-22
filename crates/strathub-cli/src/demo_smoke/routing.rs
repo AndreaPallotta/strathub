@@ -4,9 +4,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
-use strathub_feeds::kalshi_demo::{DemoCheckpoint, KalshiDemoClient};
+use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoSubmission, KalshiDemoClient};
 
 mod risk;
 
@@ -81,7 +82,11 @@ pub(crate) async fn route(
     ticker: &str,
     bid_cents: u8,
     observed_at: DateTime<Utc>,
+    recovery_test: bool,
 ) -> Result<String, String> {
+    if recovery_test && bid_cents != 1 {
+        return Err("Demo recovery testing requires a 1-cent bid.".into());
+    }
     if !valid_token(signal_id) || !valid_token(ticker) || !(1..=99).contains(&bid_cents) {
         return Err(
             "Use a valid signal ID, demo ticker, and YES bid between 1 and 99 cents".into(),
@@ -143,6 +148,7 @@ pub(crate) async fn route(
         &intent,
         observed_at,
         quote_started,
+        recovery_test,
     )
     .await;
     result.or_else(|error| halt_error(&safety, error))
@@ -155,6 +161,7 @@ async fn submit_and_reconcile(
     intent: &Intent,
     observed_at: DateTime<Utc>,
     quote_started: std::time::Instant,
+    recovery_test: bool,
 ) -> Result<String, String> {
     if safety.halted().map_err(safety_error)?.is_some() {
         return Err("Demo was halted before send".into());
@@ -172,6 +179,11 @@ async fn submit_and_reconcile(
         )
         .await
         .map_err(safety_error)?;
+    if recovery_test && recovery_receipt(&receipt, intent, std::io::stdout().lock()) {
+        // Exit before cancellation, leaving the synced intent and venue order
+        // for an independent process to recover.
+        std::process::exit(75);
+    }
     let cancellation = client
         .cancel_smoke_bid(&intent.ticker, &intent.client_order_id, &receipt.order_id)
         .await;
@@ -196,6 +208,25 @@ async fn submit_and_reconcile(
         }
     }
     unreachable!("final iteration returns")
+}
+
+fn recovery_receipt(receipt: &DemoSubmission, intent: &Intent, mut output: impl Write) -> bool {
+    if super::hundredths(&receipt.fill_count) != Some(0)
+        || super::hundredths(&receipt.remaining_count) != Some(100)
+    {
+        return false;
+    }
+
+    let evidence = serde_json::json!({
+        "environment": "kalshi_demo",
+        "interrupted_after_submit": true,
+        "client_order_id": intent.client_order_id,
+        "order_id": receipt.order_id,
+        "expires_at": intent.expires_at,
+    });
+    writeln!(output, "{evidence}")
+        .and_then(|()| output.flush())
+        .is_ok()
 }
 
 pub(super) async fn recover(

@@ -2,6 +2,54 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn restart_test_only_interrupts_after_an_unfilled_acknowledgement() {
+    let baseline = serde_json::from_value(json!({
+        "schema_version":1, "key_fingerprint":vec![0;32], "balance_cents":10000,
+        "resting_orders":{}, "positions":[]
+    }))
+    .unwrap();
+    let intent = Intent {
+        version: 1,
+        route: None,
+        ticker: "DEMO".into(),
+        client_order_id: "strathub-route-restart".into(),
+        bid_cents: 1,
+        submitted_after: 100,
+        expires_at: 190,
+        baseline,
+    };
+    let submission = |filled, remaining| {
+        serde_json::from_value::<DemoSubmission>(json!({
+            "order_id":"order-1", "client_order_id":intent.client_order_id,
+            "fill_count":filled, "remaining_count":remaining,
+        }))
+        .unwrap()
+    };
+
+    let mut output = Vec::new();
+    assert!(!recovery_receipt(
+        &submission("0.25", "0.75"),
+        &intent,
+        &mut output
+    ));
+    assert!(!recovery_receipt(
+        &submission("0.00", "0.00"),
+        &intent,
+        &mut output
+    ));
+    assert!(output.is_empty());
+    assert!(recovery_receipt(
+        &submission("0.00", "1.00"),
+        &intent,
+        &mut output
+    ));
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["interrupted_after_submit"], true);
+    assert_eq!(value["order_id"], "order-1");
+    assert_eq!(value["client_order_id"], intent.client_order_id);
+}
+
+#[test]
 fn journal_can_resume_after_result_is_persisted() {
     let path = std::env::temp_dir().join(format!(
         "strathub-route-{}-{}",

@@ -151,6 +151,18 @@ A manual smoke attempt blocks strategy routing for the rest of that UTC day.
 After creating a strategy journal, use the guarded route command for demo orders.
 The shadow runner continues to simulate orders locally.
 
+To test restart recovery against a flat, authenticated Kalshi demo account, use
+an open demo ticker:
+
+```sh
+./scripts/kalshi-demo-restart-test.sh YOUR_DEMO_TICKER
+```
+
+The test deliberately exits after the venue acknowledges a resting 1¢ YES bid.
+Fresh CLI processes verify the active journal blocks submissions, cancel the
+recorded order, reconcile the account, and reject a retry of the same signal ID.
+If a step fails, the script engages the demo kill switch.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.
