@@ -2,8 +2,10 @@ use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
+mod rolling_games;
 mod run_audit;
 mod shadow_bundle;
+mod shadow_inputs;
 
 use shadow_bundle::{
     BundleWriter, Event as BundleEvent, Manifest, Markets, Summary as BundleSummary,
@@ -21,9 +23,8 @@ use strathub_engine::{EngineConfig, EngineHandle};
 use strathub_feeds::{
     fetch_kalshi_history, fetch_paired_history, fetch_polymarket_history_range,
     load_recorded_events, record_feed, DatasetWriter, FeedEvent, KalshiClient, KalshiPollingFeed,
-    MarketFeed, PairedMarketFeed, PolymarketClient, PolymarketWsFeed, RetryPolicy,
-    KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL, POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL,
-    POLYMARKET_WS_URL,
+    PolymarketClient, PolymarketWsFeed, RetryPolicy, KALSHI_DEFAULT_BASE_URL, POLYMARKET_CLOB_URL,
+    POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 
 mod scorecard;
@@ -647,32 +648,12 @@ async fn run_shadow(
         } else {
             sports.clone()
         };
-        let mut seen = BTreeSet::new();
-        let mut games = Vec::new();
-        let multiple_sports = selected_sports.len() > 1;
-        for sport in selected_sports {
-            let rows = match scan_sports(sport, 50, 1.0).await {
-                Ok(rows) => rows,
-                Err(error) if multiple_sports => {
-                    eprintln!("Skipping {sport:?} discovery for this session: {error}");
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            games.extend(
-                rows.into_iter()
-                    .filter(|row| {
-                        row.usable && seen.insert((row.pair.sport, row.pair.event_key.clone()))
-                    })
-                    .map(|row| row.pair),
-            );
-        }
-        let games = select_shadow_games(games, usize::from(max_games));
-        if games.is_empty() {
-            return Err("No selected sports games with usable books. Run nfl-scan for NFL quote diagnostics.".into());
-        }
         Markets::Sports {
-            pairs: games,
+            pairs: Vec::new(),
+            rolling: Some(rolling_games::RollingDiscovery {
+                sports: selected_sports,
+                max_games,
+            }),
             fair_value: nfl_fair_value,
             paper_fills: nfl_paper_fills,
             mean_reversion,
@@ -787,70 +768,40 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
 
     let mut background_tasks = tokio::task::JoinSet::new();
-    let (scores_tx, mut scores_rx) = tokio::sync::mpsc::channel(16);
-    let (tickers, tokens, market_summary) = match &manifest.markets {
-        Markets::Manual {
-            kalshi,
-            polymarket,
-            yes_token,
-            no_token,
-        } => (
-            vec![kalshi.clone()],
-            HashMap::from([
-                (yes_token.clone(), (polymarket.clone(), Outcome::Yes)),
-                (no_token.clone(), (polymarket.clone(), Outcome::No)),
-            ]),
-            format!("Kalshi {kalshi} / Polymarket {polymarket}"),
-        ),
-        Markets::Nfl { pairs, .. } | Markets::Sports { pairs, .. } => {
-            let tickers = pairs.iter().map(|p| p.kalshi_market_id.clone()).collect();
-            let tokens = pairs
-                .iter()
-                .flat_map(|p| {
-                    [
-                        (
-                            p.polymarket_yes_token_id.clone(),
-                            (p.polymarket_market_id.clone(), Outcome::Yes),
-                        ),
-                        (
-                            p.polymarket_no_token_id.clone(),
-                            (p.polymarket_market_id.clone(), Outcome::No),
-                        ),
-                    ]
-                })
-                .collect();
-            let summary = pairs
-                .iter()
-                .map(|p| p.event_key.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if manifest.sportsbook_prior {
-                let key = std::env::var("ODDS_API_KEY")
-                    .map_err(|_| "this run needs the ODDS_API_KEY environment variable")?;
-                let client = SportsbookClient::new(key).map_err(|e| e.to_string())?;
-                let games = pairs
-                    .iter()
-                    .filter(|p| p.sport == Sport::Nfl)
-                    .cloned()
-                    .collect();
-                background_tasks.spawn(poll_sportsbook(client, games, scores_tx.clone()));
-            }
-            background_tasks.spawn(poll_sports_scores(scores_tx.clone(), pairs.clone()));
-            (tickers, tokens, summary)
-        }
+    let (discovery_tx, mut discovery_rx) = tokio::sync::mpsc::channel(1);
+    let rolling = match &manifest.markets {
+        Markets::Sports { rolling, .. } => rolling.as_ref(),
+        _ => None,
     };
-    drop(scores_tx);
-    let kalshi = KalshiPollingFeed::new(
-        KalshiClient::new().map_err(|e| e.to_string())?,
-        tickers,
-        Duration::from_millis(manifest.kalshi_poll_interval_ms),
-        None,
-    );
-    let settlement_tokens = tokens.clone();
-    let polymarket = PolymarketWsFeed::connect(POLYMARKET_WS_URL, tokens)
-        .await
-        .map_err(|_| "could not connect to the public Polymarket market feed".to_string())?;
-    let mut feed = PairedMarketFeed::new(kalshi, polymarket);
+    if let Some(config) = rolling {
+        background_tasks.spawn(rolling_games::poll(config.clone(), discovery_tx));
+    }
+    let sportsbook = if manifest.sportsbook_prior {
+        let key = std::env::var("ODDS_API_KEY")
+            .map_err(|_| "this run needs the ODDS_API_KEY environment variable")?;
+        Some(SportsbookClient::new(key).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let mut active = engine.active_shadow_games();
+    let mut inputs = shadow_inputs::ShadowInputs::start(
+        &manifest.markets,
+        active.clone(),
+        engine.clone(),
+        manifest.kalshi_poll_interval_ms,
+        sportsbook.as_ref(),
+    )?;
+    let market_summary = match &manifest.markets {
+        Markets::Manual {
+            kalshi, polymarket, ..
+        } => format!("Kalshi {kalshi} / Polymarket {polymarket}"),
+        _ if rolling.is_some() => "rolling sports discovery".into(),
+        _ => active
+            .iter()
+            .map(|p| p.event_key.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
     if !headless && ui_build_is_stale() {
         build_ui()?;
     }
@@ -893,27 +844,6 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     let interval = Duration::from_secs(5);
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (feed_tx, mut feed_rx) = tokio::sync::mpsc::channel(1);
-    background_tasks.spawn(live_settlement::poll(
-        engine.clone(),
-        settlement_tokens,
-        feed_tx.clone(),
-    ));
-    background_tasks.spawn(async move {
-        loop {
-            // Keep the pending feed read alive when a scoreboard or exit sample arrives.
-            let result = feed.next_event().await;
-            let ended = !matches!(&result, Ok(Some(_)));
-            if feed_tx
-                .send((chrono::Utc::now().timestamp_millis(), result))
-                .await
-                .is_err()
-                || ended
-            {
-                break;
-            }
-        }
-    });
     bundle
         .append(now_ms, BundleEvent::FeedHealth)
         .map_err(|e| e.to_string())?;
@@ -946,7 +876,31 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     bundle.flush().map_err(|e| e.to_string())?;
                 }
             }
-            Some(scoreboard) = scores_rx.recv() => {
+            Some(update) = discovery_rx.recv(), if rolling.is_some() => {
+                let now = chrono::Utc::now().timestamp_millis();
+                for sport in &update.unavailable {
+                    bundle.append(now, BundleEvent::Gap { source: format!("discovery_{sport:?}").to_ascii_lowercase() })
+                        .map_err(|error| error.to_string())?;
+                }
+                let next = rolling_games::select(
+                    update, &active, &engine.snapshot().positions, &engine.finished_sports_games(), now,
+                    usize::from(rolling.expect("discovery is enabled").max_games),
+                );
+                if next != active {
+                    let updated = shadow_inputs::ShadowInputs::start(
+                        &manifest.markets, next.clone(), engine.clone(),
+                        manifest.kalshi_poll_interval_ms, sportsbook.as_ref(),
+                    )?;
+                    bundle.append(now, BundleEvent::MarketsUpdated { pairs: next.clone() })
+                        .map_err(|error| error.to_string())?;
+                    bundle.flush().map_err(|error| error.to_string())?;
+                    engine.replace_shadow_games(next.clone());
+                    active = next;
+                    inputs = updated;
+                    println!("Tracking {} eligible or held games", active.len());
+                }
+            }
+            Some(scoreboard) = inputs.context.recv() => {
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
                 match &scoreboard {
                     BundleEvent::GameStates { keys, states } => engine.update_game_states(keys, states),
@@ -955,41 +909,22 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 }
                 bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
             }
-            next = feed_rx.recv() => {
-                let Some((received_at_ms, event)) = next else {
-                    stop_reason = "feed_ended";
+            Some((received_at_ms, Ok(Some(event)))) = inputs.feed.recv() => {
+                let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
+                writer.write_event(event.clone()).map_err(|e| e.to_string())?;
+                let result = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
+                simulated_fills = simulated_fills.saturating_add(result.fills.len() as u64);
+                let failed = result.error.is_some();
+                bundle.append(received_at_ms, BundleEvent::Market {
+                    event, source_at_ms,
+                    fills: result.fills,
+                    execution_reports: Some(result.execution_reports),
+                    processing_error: result.error,
+                    pnl_usd: engine.total_pnl_usd(),
+                }).map_err(|e| e.to_string())?;
+                if failed {
+                    stop_reason = "processing_error";
                     break;
-                };
-                match event {
-                    Ok(Some(event)) => {
-                        let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
-                        writer.write_event(event.clone()).map_err(|e| e.to_string())?;
-                        let result = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
-                        simulated_fills = simulated_fills.saturating_add(result.fills.len() as u64);
-                        let failed = result.error.is_some();
-                        bundle.append(received_at_ms, BundleEvent::Market {
-                            event, source_at_ms,
-                            fills: result.fills,
-                            execution_reports: Some(result.execution_reports),
-                            processing_error: result.error,
-                            pnl_usd: engine.total_pnl_usd(),
-                        }).map_err(|e| e.to_string())?;
-                        if failed {
-                            stop_reason = "processing_error";
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        stop_reason = "feed_ended";
-                        break;
-                    }
-                    Err(_) => {
-                        stop_reason = "feed_error";
-                        bundle.append(chrono::Utc::now().timestamp_millis(), BundleEvent::Gap {
-                            source: "paired_market_feed".into(),
-                        }).map_err(|e| e.to_string())?;
-                        break;
-                    }
                 }
             }
         }
@@ -999,6 +934,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     engine.finish_shadow_session_at(stop_reason, finished_at_ms);
     drop(controls);
     engine.set_running(false);
+    drop(inputs);
     background_tasks.shutdown().await;
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
@@ -1216,6 +1152,15 @@ async fn scan_sports(
     limit: usize,
     min_top_depth: f64,
 ) -> Result<Vec<NflScanRow>, String> {
+    scan_sports_in_window(sport, limit, min_top_depth, None).await
+}
+
+async fn scan_sports_in_window(
+    sport: Sport,
+    limit: usize,
+    min_top_depth: f64,
+    window: Option<std::ops::RangeInclusive<i64>>,
+) -> Result<Vec<NflScanRow>, String> {
     if !(1..=50).contains(&limit) {
         return Err("--limit must be between 1 and 50".into());
     }
@@ -1230,6 +1175,11 @@ async fn scan_sports(
     )
     .map_err(|e| e.to_string())?;
     let mut pairs = strathub_feeds::pair_sports_markets(sport, &ks, &ps);
+    pairs.retain(|pair| {
+        window
+            .as_ref()
+            .is_none_or(|range| range.contains(&pair.kickoff_ms))
+    });
     pairs.sort_by_key(|pair| pair.kickoff_ms);
     let mut rows = Vec::new();
     for pair in pairs {

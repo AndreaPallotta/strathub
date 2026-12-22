@@ -8,7 +8,7 @@ use crate::types::{
     RoutingHold, ShadowSessionStatus, StrategySummary, TradingMode,
 };
 use crate::webhooks::{WebhookConfig, WebhookNotifier, WebhookPlatform};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,6 +56,7 @@ struct EngineInner {
     shadow_restart_at_ms: Option<i64>,
     shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
+    finished_sports_games: BTreeSet<(strathub_feeds::Sport, String)>,
     nfl_strategies: BTreeMap<&'static str, NflFair>,
     shadow_execution_delay_ms: u64,
     shadow_max_quote_age_ms: u64,
@@ -293,6 +294,7 @@ impl EngineHandle {
                 shadow_restart_at_ms: None,
                 shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
+                finished_sports_games: BTreeSet::new(),
                 nfl_strategies: BTreeMap::new(),
                 shadow_execution_delay_ms: 250,
                 shadow_max_quote_age_ms: 5_000,
@@ -413,6 +415,40 @@ impl EngineHandle {
         inner.tracked_games = games.into_iter().map(TrackedGame::new).collect();
     }
 
+    /// Applies a recorded subscription change without dropping the state of retained games.
+    pub fn replace_shadow_games(&self, pairs: Vec<strathub_feeds::SportsMarketPair>) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let mut old_games = std::mem::take(&mut inner.tracked_games);
+        if old_games.iter().map(|game| &game.pair).eq(pairs.iter()) {
+            inner.tracked_games = old_games;
+            return;
+        }
+        inner.latest_books.clear();
+        inner.execution_books.clear();
+        for strategy in inner.nfl_strategies.values_mut() {
+            strategy.clear_pending();
+        }
+        for registration in inner.strategies.values_mut() {
+            registration.strategy.on_feed_reset();
+        }
+        inner.tracked_games = pairs
+            .into_iter()
+            .map(|pair| {
+                inner
+                    .market_sports
+                    .insert((Venue::Kalshi, pair.kalshi_market_id.clone()), pair.sport);
+                inner.market_sports.insert(
+                    (Venue::Polymarket, pair.polymarket_market_id.clone()),
+                    pair.sport,
+                );
+                match old_games.iter().position(|game| game.pair == pair) {
+                    Some(index) => old_games.swap_remove(index),
+                    None => TrackedGame::new(pair),
+                }
+            })
+            .collect();
+    }
+
     /// Backward-compatible NFL-specific wrapper for existing callers.
     pub fn track_nfl_games(&self, games: Vec<strathub_feeds::NflMarketPair>) {
         self.track_sports_games(games);
@@ -425,6 +461,7 @@ impl EngineHandle {
     ) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
         let restart = inner.shadow_restart_at_ms;
+        let mut finished = Vec::new();
         for game in &mut inner.tracked_games {
             if event_keys.contains(&game.pair.event_key) {
                 game.update(states);
@@ -436,8 +473,14 @@ impl EngineHandle {
                     game.state = None;
                     game.mapping = "waiting for scoreboard after restart";
                 }
+                if game.state.as_ref().is_some_and(|state| {
+                    matches!(state.status, strathub_feeds::game_state::GameStatus::Final)
+                }) {
+                    finished.push((game.pair.sport, game.pair.event_key.clone()));
+                }
             }
         }
+        inner.finished_sports_games.extend(finished);
     }
 
     pub fn update_sportsbook_quotes(&self, quotes: &[strathub_feeds::sportsbook::SportsbookQuote]) {
@@ -453,6 +496,21 @@ impl EngineHandle {
                 game.sportsbook_quote = None;
             }
         }
+    }
+
+    pub fn active_shadow_games(&self) -> Vec<strathub_feeds::SportsMarketPair> {
+        self.tracked_games()
+            .into_iter()
+            .map(|game| game.pair)
+            .collect()
+    }
+
+    pub fn finished_sports_games(&self) -> BTreeSet<(strathub_feeds::Sport, String)> {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .finished_sports_games
+            .clone()
     }
 
     pub(crate) fn tracked_games(&self) -> Vec<TrackedGame> {

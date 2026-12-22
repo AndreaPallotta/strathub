@@ -138,6 +138,7 @@ pub(crate) fn compare(
             } => {
                 running = new_state;
             }
+            Event::MarketsUpdated { .. } => execution_books.clear(),
             Event::Restart => {
                 execution_books.clear();
                 restart_at_ms = Some(received_at_ms);
