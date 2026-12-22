@@ -105,6 +105,7 @@ pub enum OutcomeSemantics {
 pub enum SettlementSemantics {
     GameWinnerIncludingOvertime,
     GameWinnerIncludingExtraInnings,
+    OfficialGameWinner,
     GameWinnerIncludingOvertimeAndShootout,
     RegulationFirstNinetyMinutes,
 }
@@ -150,7 +151,9 @@ fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, 
 
 pub(crate) fn team_aliases(sport: Sport) -> &'static [(&'static str, &'static [&'static str])] {
     match sport {
-        Sport::NcaaFootball | Sport::NcaaBasketball | Sport::NcaaBaseball => &[],
+        Sport::NcaaFootball | Sport::NcaaBasketball | Sport::NcaaBaseball | Sport::NcaaHockey => {
+            &[]
+        }
         Sport::Nfl => NFL_TEAMS,
         Sport::Nba => &[
             ("ATL", &["hawks", "atlanta"]),
@@ -404,6 +407,7 @@ pub fn pair_sports_markets(
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
                 Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
+                Sport::NcaaHockey => SettlementSemantics::OfficialGameWinner,
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
                 Sport::Mls => SettlementSemantics::RegulationFirstNinetyMinutes,
             },
@@ -535,6 +539,7 @@ mod tests {
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
                 Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
+                Sport::NcaaHockey => SettlementSemantics::OfficialGameWinner,
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
                 Sport::Mls => unreachable!(),
             };

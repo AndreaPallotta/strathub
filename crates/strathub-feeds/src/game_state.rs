@@ -16,6 +16,7 @@ pub enum Sport {
     NcaaFootball,
     NcaaBasketball,
     NcaaBaseball,
+    NcaaHockey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +29,7 @@ pub enum SportFamily {
 }
 
 impl Sport {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Nfl,
         Self::Nba,
         Self::Nhl,
@@ -36,6 +37,7 @@ impl Sport {
         Self::NcaaFootball,
         Self::NcaaBasketball,
         Self::NcaaBaseball,
+        Self::NcaaHockey,
     ];
 
     pub const fn family(self) -> SportFamily {
@@ -43,7 +45,7 @@ impl Sport {
             Self::Nfl | Self::NcaaFootball => SportFamily::Football,
             Self::Nba | Self::NcaaBasketball => SportFamily::Basketball,
             Self::NcaaBaseball => SportFamily::Baseball,
-            Self::Nhl => SportFamily::Hockey,
+            Self::Nhl | Self::NcaaHockey => SportFamily::Hockey,
             Self::Mls => SportFamily::Soccer,
         }
     }
@@ -57,6 +59,7 @@ impl Sport {
             Self::NcaaFootball => "ncaa_football",
             Self::NcaaBasketball => "ncaa_basketball",
             Self::NcaaBaseball => "ncaa_baseball",
+            Self::NcaaHockey => "ncaa_hockey",
         }
     }
 
@@ -69,6 +72,7 @@ impl Sport {
             Self::NcaaFootball => "KXNCAAFGAME",
             Self::NcaaBasketball => "KXNCAAMBGAME",
             Self::NcaaBaseball => "KXNCAABBGAME",
+            Self::NcaaHockey => "KXNCAAHGAME",
         }
     }
 
@@ -81,6 +85,7 @@ impl Sport {
             Self::NcaaFootball => "football/college-football",
             Self::NcaaBasketball => "basketball/mens-college-basketball",
             Self::NcaaBaseball => "baseball/college-baseball",
+            Self::NcaaHockey => "hockey/mens-college-hockey",
         }
     }
 }
@@ -278,13 +283,14 @@ pub(crate) fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Op
         "STATUS_SCHEDULED" => GameStatus::Scheduled,
         "STATUS_IN_PROGRESS" | "STATUS_HALFTIME" | "STATUS_END_PERIOD" => GameStatus::InProgress,
         "STATUS_FINAL" | "STATUS_FINAL_OVERTIME" => GameStatus::Final,
+        "STATUS_FINAL_SHOOTOUT" if sport == Sport::NcaaHockey => GameStatus::Final,
         _ => GameStatus::Unavailable,
     };
     let clock_seconds = status["displayClock"].as_str().and_then(|clock| {
         let (minutes, seconds) = clock.split_once(':')?;
         let minutes: u32 = minutes.parse().ok()?;
         let seconds: u32 = seconds.parse().ok()?;
-        let max_minutes = if sport == Sport::NcaaBasketball {
+        let max_minutes = if matches!(sport, Sport::NcaaBasketball | Sport::NcaaHockey) {
             20
         } else {
             15

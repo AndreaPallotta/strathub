@@ -272,6 +272,11 @@ Timed Kalshi game identifiers distinguish same-day games between the same
 schools. Eligible Kalshi winner markets can run the generic paper strategy
 when a comparable Polymarket book is unavailable.
 
+The hockey selector includes NCAA men's hockey (`--leagues ncaa-hockey`).
+Its sports paper path uses official game-winner contracts. A two-venue match
+requires a comparable Polymarket winner rule that includes overtime and
+shootouts. A verified Kalshi game can run on its own.
+
 Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,
