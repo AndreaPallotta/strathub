@@ -151,6 +151,7 @@ fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, 
 
 pub(crate) fn team_aliases(sport: Sport) -> &'static [(&'static str, &'static [&'static str])] {
     match sport {
+        Sport::NcaaSoccer => &[],
         Sport::NcaaFootball | Sport::NcaaBasketball | Sport::NcaaBaseball | Sport::NcaaHockey => {
             &[]
         }
@@ -409,7 +410,7 @@ pub fn pair_sports_markets(
                 Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
                 Sport::NcaaHockey => SettlementSemantics::OfficialGameWinner,
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
-                Sport::Mls => SettlementSemantics::RegulationFirstNinetyMinutes,
+                Sport::Mls | Sport::NcaaSoccer => SettlementSemantics::RegulationFirstNinetyMinutes,
             },
             polymarket: Some(PolymarketGameMarket {
                 polymarket_market_id: pm.market_id.clone(),
@@ -541,7 +542,7 @@ mod tests {
                 Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
                 Sport::NcaaHockey => SettlementSemantics::OfficialGameWinner,
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
-                Sport::Mls => unreachable!(),
+                Sport::Mls | Sport::NcaaSoccer => unreachable!(),
             };
             assert_eq!(pairs[0].settlement_semantics, expected_settlement);
         }

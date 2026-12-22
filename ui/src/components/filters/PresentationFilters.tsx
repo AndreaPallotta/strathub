@@ -8,7 +8,7 @@ const LEAGUES = [
   { group: 'Basketball', items: [{ value: 'nba', label: 'NBA' }, { value: 'ncaa_basketball', label: 'NCAA men’s basketball' }] },
   { group: 'Baseball', items: [{ value: 'ncaa_baseball', label: 'NCAA baseball' }] },
   { group: 'Hockey', items: [{ value: 'nhl', label: 'NHL' }, { value: 'ncaa_hockey', label: 'NCAA men’s hockey' }] },
-  { group: 'Soccer', items: [{ value: 'mls', label: 'MLS' }] },
+  { group: 'Soccer', items: [{ value: 'mls', label: 'MLS' }, { value: 'ncaa_soccer', label: 'NCAA men’s soccer' }] },
   { value: 'unclassified', label: 'Unclassified' },
 ];
 

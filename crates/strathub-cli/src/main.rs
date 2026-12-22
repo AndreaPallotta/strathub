@@ -1244,9 +1244,13 @@ async fn poll_sports_scores(
     let providers: Vec<_> = sports
         .into_iter()
         .filter_map(|sport| {
-            EspnScoreboard::new(sport)
-                .ok()
-                .map(|provider| (sport, provider))
+            let provider: Box<dyn GameStateProvider> = match sport {
+                Sport::NcaaSoccer => {
+                    Box::new(strathub_feeds::ncaa_soccer::NcaaSoccerScoreboard::new().ok()?)
+                }
+                _ => Box::new(EspnScoreboard::new(sport).ok()?),
+            };
+            Some((sport, provider))
         })
         .collect();
     let mut days = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -1284,10 +1288,19 @@ async fn poll_sports_scores(
                     }
                 }
                 Err(_) if unavailable.insert(key) => {
-                    eprintln!("ESPN scoreboard unavailable for {date}. The next poll will retry.");
+                    let provider = if *sport == Sport::NcaaSoccer {
+                        "NCAA"
+                    } else {
+                        "ESPN"
+                    };
+                    eprintln!("{provider} {} scoreboard unavailable for {date}. The next poll will retry.", sport.league_key());
                     if sender
                         .send(BundleEvent::Gap {
-                            source: format!("espn_{sport:?}:{date}").to_ascii_lowercase(),
+                            source: format!(
+                                "{}_{}:{date}",
+                                provider.to_ascii_lowercase(),
+                                sport.league_key()
+                            ),
                         })
                         .await
                         .is_err()
@@ -1372,15 +1385,34 @@ async fn scan_sports_in_window(
                     }),
             );
         }
-        let scoreboard = EspnScoreboard::new(sport).map_err(|error| error.to_string())?;
         let mut games = Vec::new();
-        for date in dates {
-            games.extend(
-                scoreboard
-                    .college_games(date)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
+        if !dates.is_empty() {
+            match sport {
+                Sport::NcaaSoccer => {
+                    let scoreboard = strathub_feeds::ncaa_soccer::NcaaSoccerScoreboard::new()
+                        .map_err(|error| error.to_string())?;
+                    for date in dates {
+                        games.extend(
+                            scoreboard
+                                .games(date)
+                                .await
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                }
+                _ => {
+                    let scoreboard =
+                        EspnScoreboard::new(sport).map_err(|error| error.to_string())?;
+                    for date in dates {
+                        games.extend(
+                            scoreboard
+                                .college_games(date)
+                                .await
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                }
+            }
         }
         strathub_feeds::college::pair_college_markets(sport, &ks, &ps, &games)
     } else {
@@ -2237,6 +2269,35 @@ mod tests {
         assert!(run(vec![CliSport::Football], &[Sport::Nhl]).is_err());
         assert!(Cli::try_parse_from(["strathub", "shadow", "--leagues", "nfl"]).is_ok());
         assert!(Cli::try_parse_from(["strathub", "shadow", "--leagues", "football"]).is_err());
+    }
+
+    #[test]
+    fn college_leagues_use_sport_groups_without_enabling_nfl_models() {
+        let leagues = [
+            (CliSport::Football, Sport::NcaaFootball),
+            (CliSport::Basketball, Sport::NcaaBasketball),
+            (CliSport::Baseball, Sport::NcaaBaseball),
+            (CliSport::Hockey, Sport::NcaaHockey),
+            (CliSport::Soccer, Sport::NcaaSoccer),
+        ];
+        for (sport, league) in leagues {
+            assert!(sport.leagues().contains(&league));
+            let cli_name = league.league_key().replace('_', "-");
+            assert_eq!(parse_league(&cli_name), Ok(league));
+            let selection = ShadowSelection::resolve(
+                Some(ShadowMode::AllPaper),
+                false,
+                vec![sport],
+                &[league],
+                &[],
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(selection.sports, [league]);
+            assert_eq!(selection.mean_reversion, Some(true));
+            assert!(!selection.nfl_fair_value && !selection.nfl_in_game);
+        }
     }
 
     #[test]

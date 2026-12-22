@@ -277,6 +277,12 @@ Its sports paper path uses official game-winner contracts. A two-venue match
 requires a comparable Polymarket winner rule that includes overtime and
 shootouts. A verified Kalshi game can run on its own.
 
+The soccer selector includes NCAA Division I men's soccer
+(`--leagues ncaa-soccer`). It uses the official NCAA scoreboard and verified
+Kalshi win or draw contracts for 90 minutes plus stoppage time. NCAA soccer
+currently runs as Kalshi-only paper and skips schools and rules it cannot match
+unambiguously.
+
 Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,
