@@ -30,12 +30,20 @@ impl Strategy for Buyer {
     }
 
     fn on_tick(&mut self, _ctx: &StrategyContext<'_>, book: &OrderBook) -> Vec<OrderIntent> {
+        let side = if book
+            .best_bid()
+            .is_some_and(|bid| bid.price.value() >= self.1.get("sell_at", f64::INFINITY))
+        {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
         vec![OrderIntent::new(
             self.id(),
             Venue::Kalshi,
             "game",
             Outcome::Yes,
-            OrderSide::Buy,
+            side,
             6.0,
             None,
             format!("test tick {}", book.market_id),
@@ -202,4 +210,57 @@ fn filtered_pnl_includes_fees_and_settlement_with_sport_attribution() {
     );
     assert!(snapshot.pnl_breakdown[0].pnl_usd > 0.0);
     assert!((snapshot.pnl_breakdown[0].pnl_usd - snapshot.total_pnl_usd).abs() < 1e-8);
+}
+
+#[test]
+fn trade_pnl_exposes_the_buy_fee_and_the_net_close_in_snapshot_and_stream() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    engine.register_strategy(
+        Box::new(Buyer(
+            "round_trip",
+            StrategyParams::new().with_param("sell_at", 0.60),
+        )),
+        true,
+    );
+    let mut events = engine.subscribe();
+    let buy = engine
+        .process_feed_event_at(book("game", 1_000), 1_001)
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let sell_book = OrderBook::new(
+        Venue::Kalshi,
+        "game",
+        Outcome::Yes,
+        2_000,
+        vec![PriceLevel::new(Price::new(0.60).unwrap(), 10.0).unwrap()],
+        vec![],
+    )
+    .unwrap();
+    let sell = engine
+        .process_feed_event_at(FeedEvent::OrderBookSnapshot(sell_book), 2_001)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(sell.side, OrderSide::Sell);
+    let expected_close = sell.notional_usd() - buy.notional_usd() - sell.fee_usd;
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.recent_fills[0].realized_pnl_usd,
+        Some(-buy.fee_usd)
+    );
+    assert!((snapshot.recent_fills[1].realized_pnl_usd.unwrap() - expected_close).abs() < 1e-9);
+    let serialized = serde_json::to_value(&snapshot.recent_fills[0]).unwrap();
+    assert_eq!(serialized["strategy_id"], "round_trip");
+    assert_eq!(serialized["realized_pnl_usd"], -buy.fee_usd);
+
+    let stream_records: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            strathub_engine::EngineEvent::Fill { fill } => fill.realized_pnl_usd,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stream_records.len(), 2);
+    assert!((stream_records.iter().sum::<f64>() - snapshot.realized_pnl_usd).abs() < 1e-9);
 }

@@ -151,7 +151,7 @@ export function TradesPanel() {
                 <Table.Th>Side</Table.Th>
                 <Table.Th>Size</Table.Th>
                 <Table.Th>Price</Table.Th>
-                <Table.Th>PnL</Table.Th>
+                <Table.Th>Realized PnL</Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
