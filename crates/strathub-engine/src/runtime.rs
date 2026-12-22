@@ -653,6 +653,7 @@ impl EngineHandle {
                 status: "running".to_string(),
                 feed_events: 0,
                 restart_warmup: false,
+                activity: None,
                 execution_delay_ms: inner.shadow_execution_delay_ms,
                 max_quote_age_ms: inner.shadow_max_quote_age_ms,
                 slippage_bps: inner.shadow_slippage_bps,
@@ -671,6 +672,19 @@ impl EngineHandle {
             session
         };
         let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
+    }
+
+    pub fn publish_shadow_activity(&self, activity: &str) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let Some(session) = inner.shadow_session.as_mut() else {
+            return;
+        };
+        if session.activity.as_deref() != Some(activity) {
+            session.activity = Some(activity.into());
+            let _ = self.events_tx.send(EngineEvent::ShadowSession {
+                session: session.clone(),
+            });
+        }
     }
 
     /// Reassesses automatic feed holds using the recorded receipt clock.

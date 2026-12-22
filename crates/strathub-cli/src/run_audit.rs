@@ -1,3 +1,4 @@
+use crate::run_activity::{Activity, ActivitySample};
 use crate::shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Event};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
@@ -25,6 +26,10 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut routes = BTreeMap::<String, RoutingActivity>::new();
     let mut gaps = BTreeMap::<String, u64>::new();
     let mut settlement_events = 0;
+    let mut activity_windows = BTreeMap::<Activity, u64>::new();
+    let mut strategy_windows = BTreeMap::<String, BTreeMap<Activity, u64>>::new();
+    let mut last_activity = None::<ActivitySample>;
+    let mut subscription_changes = 0;
     let mut events_without_routing_reports = 0;
     let mut attempted_orders = 0;
     for entry in timeline(path)? {
@@ -32,6 +37,18 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         match entry.event {
             Event::Gap { source } => *gaps.entry(source).or_default() += 1,
             Event::Restart => *gaps.entry("process_restart".into()).or_default() += 1,
+            Event::MarketsUpdated { .. } => subscription_changes += 1,
+            Event::Activity { sample } => {
+                *activity_windows.entry(sample.status).or_default() += 1;
+                for (id, activity) in &sample.strategies {
+                    *strategy_windows
+                        .entry(id.clone())
+                        .or_default()
+                        .entry(activity.status)
+                        .or_default() += 1;
+                }
+                last_activity = Some(sample);
+            }
             Event::Market {
                 event,
                 execution_reports,
@@ -89,6 +106,11 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     } else {
         "quotes_received_no_order_attempts"
     };
+    let elapsed_ms = summary
+        .finished_at_ms
+        .saturating_sub(manifest.started_at_ms)
+        .max(0);
+    let restart_count = gaps.get("process_restart").copied().unwrap_or_default();
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
@@ -99,6 +121,15 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         "routing_by_strategy": routes,
         "events_without_routing_reports": events_without_routing_reports,
         "settlement_events": settlement_events,
+        "subscription_changes": subscription_changes,
+        "activity_windows": activity_windows,
+        "activity_windows_by_strategy": strategy_windows,
+        "last_activity": last_activity,
+        "elapsed_ms": elapsed_ms,
+        "restart_count": restart_count,
+        "completed_48h_with_restart": summary.status == "completed"
+            && elapsed_ms >= 48 * 60 * 60 * 1_000
+            && restart_count > 0,
         "reconstructed_account": accounting,
     }))?)
 }
