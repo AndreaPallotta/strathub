@@ -137,6 +137,62 @@ fn shadow_routes_against_remaining_depth_and_reports_stale_quotes() {
 }
 
 #[test]
+fn stale_feed_holds_routing_until_both_venues_recover_and_preserves_manual_hold() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    for id in ["automatic", "manual"] {
+        engine.register_strategy(Box::new(Buyer(id, StrategyParams::new())), true);
+    }
+    engine.configure_shadow_execution(0, 1_000, 0.0);
+    engine.start_shadow_session_at(60_000, 1_000);
+    engine.set_strategy_observe_only("manual", true).unwrap();
+
+    let update = |venue, timestamp_ms| {
+        let book = OrderBook::new(
+            venue,
+            "game",
+            Outcome::Yes,
+            timestamp_ms,
+            vec![PriceLevel::new(Price::new(0.39).unwrap(), 20.0).unwrap()],
+            vec![PriceLevel::new(Price::new(0.40).unwrap(), 20.0).unwrap()],
+        )
+        .unwrap();
+        engine
+            .process_feed_event_with_reports_at(FeedEvent::OrderBookSnapshot(book), timestamp_ms)
+            .unwrap()
+    };
+    engine.check_shadow_feed_health_at(1_000);
+    let (fills, reports) = update(Venue::Kalshi, 1_001);
+    assert!(fills.is_empty());
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|report| report.status == "observe_only"));
+    assert!(
+        !engine.strategies()[0]
+            .routing_hold
+            .as_ref()
+            .unwrap()
+            .requires_review
+    );
+
+    let (fills, _) = update(Venue::Polymarket, 1_002);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].strategy_id, "automatic");
+    assert!(
+        engine.strategies()[1]
+            .routing_hold
+            .as_ref()
+            .unwrap()
+            .requires_review
+    );
+
+    engine.check_shadow_feed_health_at(2_010);
+    let (fills, _) = update(Venue::Kalshi, 2_011);
+    assert!(fills.is_empty());
+    let (fills, _) = update(Venue::Polymarket, 2_012);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].strategy_id, "automatic");
+}
+
+#[test]
 fn observe_only_evaluates_and_reports_without_filling_other_strategies_orders() {
     let engine = EngineHandle::new(EngineConfig::default()).unwrap();
     engine.register_strategy(Box::new(Buyer("held", StrategyParams::new())), true);

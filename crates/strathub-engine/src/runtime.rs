@@ -17,7 +17,7 @@ use strathub_core::{
     FeeSchedule, Fill, MeanReversionMmStrategy, OrderBook, OrderSide, Outcome, PositionKey,
     Strategy, StrategyContext, StrategyParams, Venue,
 };
-use strathub_feeds::{FeedError, FeedEvent, MarketFeed};
+use strathub_feeds::{FeedError, FeedEvent, MarketFeed, Sport};
 use tokio::sync::broadcast;
 
 const MAX_RECENT_FILLS: usize = 200;
@@ -42,6 +42,9 @@ struct EngineInner {
     strategies: BTreeMap<String, RegisteredStrategy>,
     routing_holds: BTreeMap<String, RoutingHold>,
     accounting_hold: Option<RoutingHold>,
+    feed_watchdog_enabled: bool,
+    market_feed_hold: Option<RoutingHold>,
+    nfl_feed_hold: Option<RoutingHold>,
     latest_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     execution_books: BTreeMap<(Venue, String, Outcome), OrderBook>,
     shared_execution_depth: bool,
@@ -77,6 +80,18 @@ pub fn consume_executed_depth(book: &mut OrderBook, fill: &Fill, complementary: 
         }
     }
     levels.retain(|level| level.size > 1e-9);
+}
+
+fn set_feed_hold(hold: &mut Option<RoutingHold>, reason: Option<&str>, now_ms: i64) -> bool {
+    if hold.as_ref().map(|hold| hold.reason.as_str()) == reason {
+        return false;
+    }
+    *hold = reason.map(|reason| RoutingHold {
+        since_ms: now_ms,
+        reason: reason.into(),
+        requires_review: false,
+    });
+    true
 }
 
 impl EngineInner {
@@ -156,6 +171,61 @@ impl EngineInner {
         self.accounting_hold
             .as_ref()
             .or_else(|| self.routing_holds.get(id))
+            .or(self.market_feed_hold.as_ref())
+            .or(self
+                .nfl_feed_hold
+                .as_ref()
+                .filter(|_| self.nfl_strategies.contains_key(id)))
+    }
+
+    fn update_feed_holds(&mut self, now_ms: i64) -> bool {
+        let fresh_book = |book: &OrderBook| {
+            let age = now_ms.saturating_sub(book.timestamp_ms);
+            age >= 0
+                && (age as u64).saturating_add(self.shadow_execution_delay_ms)
+                    <= self.shadow_max_quote_age_ms
+                && book.best_bid().is_some()
+                && book.best_ask().is_some()
+        };
+        let market_reason = [Venue::Kalshi, Venue::Polymarket]
+            .into_iter()
+            .find(|venue| {
+                !self
+                    .latest_books
+                    .values()
+                    .any(|book| book.venue == *venue && fresh_book(book))
+            })
+            .map(|venue| match venue {
+                Venue::Kalshi => "Waiting for fresh two-sided Kalshi quotes",
+                Venue::Polymarket => "Waiting for fresh two-sided Polymarket quotes",
+            });
+        let nfl_ready = self.tracked_games.iter().any(|game| {
+            game.pair.sport == Sport::Nfl
+                && game.state.as_ref().is_some_and(|state| {
+                    (0..=crate::nfl_fair::MAX_SCORE_AGE_MS)
+                        .contains(&now_ms.saturating_sub(state.observed_at_ms))
+                })
+                && [
+                    (Venue::Kalshi, &game.pair.kalshi_market_id),
+                    (Venue::Polymarket, &game.pair.polymarket_market_id),
+                ]
+                .into_iter()
+                .all(|(venue, market)| {
+                    self.latest_books.values().any(|book| {
+                        book.venue == venue && &book.market_id == market && fresh_book(book)
+                    })
+                })
+        });
+        let nfl_reason = (!self.nfl_strategies.is_empty() && !nfl_ready)
+            .then_some("Waiting for an NFL game with a fresh scoreboard and quotes on both venues");
+        let market_changed = set_feed_hold(&mut self.market_feed_hold, market_reason, now_ms);
+        let nfl_changed = set_feed_hold(&mut self.nfl_feed_hold, nfl_reason, now_ms);
+        if market_changed || nfl_changed {
+            for strategy in self.nfl_strategies.values_mut() {
+                strategy.clear_pending();
+            }
+        }
+        market_changed || nfl_changed
     }
 
     fn with_routing_hold(&self, mut summary: StrategySummary) -> StrategySummary {
@@ -209,6 +279,9 @@ impl EngineHandle {
                 strategies: BTreeMap::new(),
                 routing_holds: BTreeMap::new(),
                 accounting_hold: None,
+                feed_watchdog_enabled: false,
+                market_feed_hold: None,
+                nfl_feed_hold: None,
                 latest_books: BTreeMap::new(),
                 execution_books: BTreeMap::new(),
                 shared_execution_depth: true,
@@ -540,6 +613,23 @@ impl EngineHandle {
             session
         };
         let _ = self.events_tx.send(EngineEvent::ShadowSession { session });
+    }
+
+    /// Reassesses automatic feed holds using the recorded receipt clock.
+    pub fn check_shadow_feed_health_at(&self, timestamp_ms: i64) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        inner.feed_watchdog_enabled = true;
+        if inner.update_feed_holds(timestamp_ms) {
+            self.emit_strategy_statuses(&inner);
+        }
+    }
+
+    fn emit_strategy_statuses(&self, inner: &EngineInner) {
+        for strategy in inner.strategy_summaries() {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::StrategyStatus { strategy });
+        }
     }
 
     /// Retains paper accounting and controls but requires fresh venue quotes before routing.
@@ -891,6 +981,9 @@ impl EngineHandle {
                     let key = (book.venue, book.market_id.clone(), book.outcome);
                     inner.latest_books.insert(key.clone(), book.clone());
                     inner.execution_books.insert(key, book.clone());
+                    if inner.feed_watchdog_enabled && inner.update_feed_holds(received_at_ms) {
+                        self.emit_strategy_statuses(&inner);
+                    }
                     let warming_up = inner
                         .shadow_session
                         .as_ref()

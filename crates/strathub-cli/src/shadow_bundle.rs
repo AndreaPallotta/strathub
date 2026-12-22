@@ -155,6 +155,7 @@ pub(crate) enum Event {
         control: ShadowControl,
     },
     Restart,
+    FeedHealth,
 
     Exit {
         sample: ShadowExitSample,
@@ -588,6 +589,7 @@ fn replay_timeline(
                 let _ = engine.apply_shadow_control(control, received_at_ms);
             }
             Event::Restart => engine.prepare_shadow_restart(received_at_ms),
+            Event::FeedHealth => engine.check_shadow_feed_health_at(received_at_ms),
             Event::Exit { sample } => {
                 let actual = engine.sample_shadow_exit_at(received_at_ms);
                 if verify_recorded && actual.as_ref() != Some(&sample) {
