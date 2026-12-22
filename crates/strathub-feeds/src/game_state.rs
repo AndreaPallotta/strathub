@@ -13,6 +13,7 @@ pub enum Sport {
     Nba,
     Nhl,
     Mls,
+    NcaaFootball,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,11 +26,17 @@ pub enum SportFamily {
 }
 
 impl Sport {
-    pub const ALL: [Self; 4] = [Self::Nfl, Self::Nba, Self::Nhl, Self::Mls];
+    pub const ALL: [Self; 5] = [
+        Self::Nfl,
+        Self::Nba,
+        Self::Nhl,
+        Self::Mls,
+        Self::NcaaFootball,
+    ];
 
     pub const fn family(self) -> SportFamily {
         match self {
-            Self::Nfl => SportFamily::Football,
+            Self::Nfl | Self::NcaaFootball => SportFamily::Football,
             Self::Nba => SportFamily::Basketball,
             Self::Nhl => SportFamily::Hockey,
             Self::Mls => SportFamily::Soccer,
@@ -42,6 +49,7 @@ impl Sport {
             Self::Nba => "nba",
             Self::Nhl => "nhl",
             Self::Mls => "mls",
+            Self::NcaaFootball => "ncaa_football",
         }
     }
 
@@ -51,6 +59,7 @@ impl Sport {
             Self::Nba => "KXNBAGAME",
             Self::Nhl => "KXNHLGAME",
             Self::Mls => "KXMLSGAME",
+            Self::NcaaFootball => "KXNCAAFGAME",
         }
     }
 
@@ -60,6 +69,7 @@ impl Sport {
             Self::Nba => "basketball/nba",
             Self::Nhl => "hockey/nhl",
             Self::Mls => "soccer/usa.1",
+            Self::NcaaFootball => "football/college-football",
         }
     }
 }
@@ -154,18 +164,30 @@ impl GameStateProvider for EspnNflScoreboard {
     }
 }
 
-#[async_trait]
-impl GameStateProvider for EspnScoreboard {
-    async fn scoreboard(&self, date: NaiveDate) -> Result<Vec<GameState>, FeedError> {
+impl EspnScoreboard {
+    async fn scoreboard_events(&self, date: NaiveDate) -> Result<Vec<Value>, FeedError> {
         let dates = date.format("%Y%m%d").to_string();
         let url = format!(
             "https://site.api.espn.com/apis/site/v2/sports/{}/scoreboard",
             self.sport.espn_path()
         );
-        let response = self
-            .client
-            .get(url)
-            .query(&[("dates", dates.as_str()), ("limit", "100")])
+        let mut request = self.client.get(url).query(&[
+            ("dates", dates.as_str()),
+            (
+                "limit",
+                if crate::college::market_rules(self.sport).is_some() {
+                    "300"
+                } else {
+                    "100"
+                },
+            ),
+        ]);
+        if let Some(group) =
+            crate::college::market_rules(self.sport).and_then(|rules| rules.espn_group)
+        {
+            request = request.query(&[("groups", group)]);
+        }
+        let response = request
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -174,10 +196,38 @@ impl GameStateProvider for EspnScoreboard {
             .json()
             .await
             .map_err(|error| FeedError::Json(error.to_string()))?;
-        let events = body
-            .get("events")
-            .and_then(Value::as_array)
-            .ok_or_else(|| FeedError::SchemaDrift("ESPN scoreboard missing events".into()))?;
+        match body {
+            Value::Object(mut root) => match root.remove("events") {
+                Some(Value::Array(events)) => Ok(events),
+                _ => Err(FeedError::SchemaDrift(
+                    "ESPN scoreboard missing events".into(),
+                )),
+            },
+            _ => Err(FeedError::SchemaDrift(
+                "ESPN scoreboard missing events".into(),
+            )),
+        }
+    }
+
+    pub async fn college_games(
+        &self,
+        date: NaiveDate,
+    ) -> Result<Vec<crate::college::CollegeGame>, FeedError> {
+        let events = self.scoreboard_events(date).await?;
+        let observed_at_ms = Utc::now().timestamp_millis();
+        Ok(events
+            .iter()
+            .filter_map(|event| {
+                crate::college::parse_college_game(event, observed_at_ms, self.sport)
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl GameStateProvider for EspnScoreboard {
+    async fn scoreboard(&self, date: NaiveDate) -> Result<Vec<GameState>, FeedError> {
+        let events = self.scoreboard_events(date).await?;
         let observed_at_ms = Utc::now().timestamp_millis();
         Ok(events
             .iter()
@@ -186,7 +236,7 @@ impl GameStateProvider for EspnScoreboard {
     }
 }
 
-fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Option<GameState> {
+pub(crate) fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Option<GameState> {
     let date = event["date"].as_str()?;
     let scheduled_start_ms = DateTime::parse_from_rfc3339(date)
         .map(|date| date.timestamp_millis())

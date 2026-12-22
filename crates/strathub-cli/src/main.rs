@@ -1348,7 +1348,30 @@ async fn scan_sports_in_window(
         poly.list_sports_game_markets(sport, limit),
     )
     .map_err(|e| e.to_string())?;
-    let mut pairs = strathub_feeds::pair_sports_markets(sport, &ks, &ps);
+    let mut pairs = if strathub_feeds::college::market_rules(sport).is_some() {
+        let dates: BTreeSet<_> = ps
+            .iter()
+            .filter_map(|market| market.game_start_ms)
+            .filter(|kickoff| window.as_ref().is_none_or(|range| range.contains(kickoff)))
+            .filter_map(chrono::DateTime::from_timestamp_millis)
+            .flat_map(|start| {
+                [4, 5].map(|hours| (start - chrono::TimeDelta::hours(hours)).date_naive())
+            })
+            .collect();
+        let scoreboard = EspnScoreboard::new(sport).map_err(|error| error.to_string())?;
+        let mut games = Vec::new();
+        for date in dates {
+            games.extend(
+                scoreboard
+                    .college_games(date)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        strathub_feeds::college::pair_college_markets(sport, &ks, &ps, &games)
+    } else {
+        strathub_feeds::pair_sports_markets(sport, &ks, &ps)
+    };
     pairs.retain(|pair| {
         window
             .as_ref()

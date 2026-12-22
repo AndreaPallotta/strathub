@@ -258,6 +258,12 @@ cargo run -p strathub-cli -- shadow --mode all-paper --sports football,basketbal
 cargo run -p strathub-cli -- shadow --mode all-paper --sports football --leagues nfl
 ```
 
+The football selector includes NCAA FBS football. To select only that league,
+use `--leagues ncaa-football`. Pair discovery requires a common ESPN fixture,
+an unambiguous Kalshi winner contract, and an equivalent Polymarket moneyline.
+Use `--mode all-paper` for the generic paper strategy across selected leagues.
+NFL Fair Value and NFL In-Game keep their NFL eligibility filters.
+
 Use `--mode all-paper` to select NFL, NBA, NHL, and MLS.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,
