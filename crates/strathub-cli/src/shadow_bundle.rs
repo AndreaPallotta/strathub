@@ -1,3 +1,4 @@
+use crate::rolling_games::RollingDiscovery;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -35,6 +36,8 @@ pub(crate) enum Markets {
         mean_reversion: Option<bool>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_game: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rolling: Option<RollingDiscovery>,
     },
 }
 
@@ -155,6 +158,9 @@ pub(crate) enum Event {
         control: ShadowControl,
     },
     Restart,
+    MarketsUpdated {
+        pairs: Vec<SportsMarketPair>,
+    },
 
     Exit {
         sample: ShadowExitSample,
@@ -588,6 +594,7 @@ fn replay_timeline(
                 let _ = engine.apply_shadow_control(control, received_at_ms);
             }
             Event::Restart => engine.prepare_shadow_restart(received_at_ms),
+            Event::MarketsUpdated { pairs } => engine.replace_shadow_games(pairs),
             Event::Exit { sample } => {
                 let actual = engine.sample_shadow_exit_at(received_at_ms);
                 if verify_recorded && actual.as_ref() != Some(&sample) {

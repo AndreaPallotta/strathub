@@ -1,0 +1,188 @@
+use crate::{scan_sports_in_window, select_shadow_games};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, time::Duration};
+use strathub_core::{Position, Venue};
+use strathub_feeds::{game_state::Sport, SportsMarketPair};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RollingDiscovery {
+    pub sports: Vec<Sport>,
+    pub max_games: u8,
+}
+
+pub(crate) struct DiscoveryUpdate {
+    pub eligible: Vec<SportsMarketPair>,
+    pub unavailable: BTreeSet<Sport>,
+}
+
+const MINUTE_MS: i64 = 60_000;
+
+pub(crate) fn subscription_window(now_ms: i64) -> std::ops::RangeInclusive<i64> {
+    now_ms.saturating_sub(240 * MINUTE_MS)..=now_ms.saturating_add(45 * MINUTE_MS)
+}
+
+pub(crate) async fn poll(config: RollingDiscovery, sender: mpsc::Sender<DiscoveryUpdate>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let mut update = DiscoveryUpdate {
+            eligible: Vec::new(),
+            unavailable: BTreeSet::new(),
+        };
+        let mut discovery = tokio::task::JoinSet::new();
+        for &sport in &config.sports {
+            discovery.spawn(async move {
+                let window = subscription_window(chrono::Utc::now().timestamp_millis());
+                let result = tokio::time::timeout(
+                    Duration::from_secs(45),
+                    scan_sports_in_window(sport, 50, 1.0, Some(window)),
+                )
+                .await;
+                (sport, result)
+            });
+        }
+        while let Some(result) = discovery.join_next().await {
+            let Ok((sport, result)) = result else {
+                continue;
+            };
+            match result {
+                Ok(Ok(rows)) => update.eligible.extend(
+                    rows.into_iter()
+                        .filter(|row| row.usable)
+                        .map(|row| row.pair),
+                ),
+                _ => {
+                    update.unavailable.insert(sport);
+                }
+            }
+        }
+        if sender.send(update).await.is_err() {
+            return;
+        }
+    }
+}
+
+pub(crate) fn select(
+    update: DiscoveryUpdate,
+    current: &[SportsMarketPair],
+    positions: &[Position],
+    finished: &BTreeSet<(Sport, String)>,
+    now_ms: i64,
+    limit: usize,
+) -> Vec<SportsMarketPair> {
+    let mut pairs: Vec<_> = current
+        .iter()
+        .filter(|pair| {
+            positions.iter().any(|position| {
+                position.quantity > 0.0
+                    && match position.key.venue {
+                        Venue::Kalshi => position.key.market_id == pair.kalshi_market_id,
+                        Venue::Polymarket => position.key.market_id == pair.polymarket_market_id,
+                    }
+            })
+        })
+        .cloned()
+        .collect();
+    let mut keys: BTreeSet<_> = pairs
+        .iter()
+        .map(|pair| (pair.sport, pair.event_key.clone()))
+        .collect();
+    let window = subscription_window(now_ms);
+    let mut candidates: Vec<_> = current
+        .iter()
+        .filter(|pair| update.unavailable.contains(&pair.sport))
+        .cloned()
+        .chain(update.eligible)
+        .collect();
+    candidates.sort_by(|a, b| {
+        (
+            a.kickoff_ms,
+            a.sport,
+            &a.event_key,
+            &a.kalshi_market_id,
+            &a.polymarket_market_id,
+        )
+            .cmp(&(
+                b.kickoff_ms,
+                b.sport,
+                &b.event_key,
+                &b.kalshi_market_id,
+                &b.polymarket_market_id,
+            ))
+    });
+    candidates.retain(|pair| {
+        let key = (pair.sport, pair.event_key.clone());
+        window.contains(&pair.kickoff_ms) && !finished.contains(&key) && keys.insert(key)
+    });
+    pairs.extend(select_shadow_games(
+        candidates,
+        limit.saturating_sub(pairs.len()),
+    ));
+    pairs.sort_by(|a, b| {
+        (a.kickoff_ms, a.sport, &a.event_key).cmp(&(b.kickoff_ms, b.sport, &b.event_key))
+    });
+    pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strathub_core::{Outcome, PositionKey};
+
+    fn pair(id: &str, kickoff_ms: i64) -> SportsMarketPair {
+        serde_json::from_value(serde_json::json!({
+            "sport": "nfl", "event_key": id, "kickoff_ms": kickoff_ms,
+            "away_team": "NE", "home_team": "KC", "kalshi_yes_team": "KC",
+            "kalshi_market_id": id, "polymarket_market_id": id,
+            "polymarket_yes_token_id": "1", "polymarket_no_token_id": "2"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rotates_slates_and_keeps_open_positions_and_unavailable_leagues() {
+        let first = pair("first", 0);
+        let later = 24 * 60 * MINUTE_MS;
+        let next = pair("next", later);
+        let too_early = pair("future", later + 60 * MINUTE_MS);
+        let held = Position {
+            key: PositionKey::new("nfl_in_game", Venue::Polymarket, "first", Outcome::No),
+            quantity: 5.0,
+            avg_entry_price: 0.4,
+            cost_basis_usd: 2.0,
+            realized_pnl_usd: 0.0,
+            fees_paid_usd: 0.0,
+            mark_price: None,
+        };
+        let discovery = || DiscoveryUpdate {
+            eligible: vec![too_early.clone(), next.clone()],
+            unavailable: BTreeSet::new(),
+        };
+        let mut finished = BTreeSet::from([(Sport::Nfl, first.event_key.clone())]);
+        let active = select(
+            discovery(),
+            std::slice::from_ref(&first),
+            &[held],
+            &finished,
+            later,
+            2,
+        );
+        assert_eq!(active, vec![first, next.clone()]);
+        assert_eq!(
+            select(discovery(), &active, &[], &finished, later, 2),
+            vec![next.clone()]
+        );
+        let unavailable = DiscoveryUpdate {
+            eligible: vec![],
+            unavailable: BTreeSet::from([Sport::Nfl]),
+        };
+        assert_eq!(
+            select(unavailable, &active, &[], &finished, later, 2),
+            vec![next.clone()]
+        );
+        finished.insert((Sport::Nfl, next.event_key.clone()));
+        assert!(select(discovery(), &active, &[], &finished, later, 2).is_empty());
+    }
+}
