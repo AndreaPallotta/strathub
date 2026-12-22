@@ -961,7 +961,7 @@ mod tests {
     fn compares_sportsbook_and_scoreboard_on_the_same_inputs() -> BundleResult<()> {
         let now = 1_000_000;
         let kickoff = now + 60_000;
-        let pair = serde_json::from_value(serde_json::json!({
+        let pair = serde_json::from_value::<SportsMarketPair>(serde_json::json!({
             "event_key": "fixture",
             "away_team": "NYJ",
             "home_team": "BUF",
@@ -989,15 +989,13 @@ mod tests {
             slippage_bps: 0.0,
             kalshi_poll_interval_ms: 1_000,
             sportsbook_prior: true,
-            markets: Markets::Sports {
-                pairs: vec![pair],
-                fair_value: true,
-                paper_fills: true,
-                mean_reversion: None,
-                nfl_require_pregame_prior: true,
-                rolling: None,
-                in_game: false,
-            },
+            markets: serde_json::from_value(serde_json::json!({
+                "type": "sports",
+                "pairs": [pair],
+                "fair_value": true,
+                "paper_fills": true,
+                "nfl_require_pregame_prior": true
+            }))?,
         };
         let temp = std::env::temp_dir().join(format!(
             "strathub-sportsbook-{}-{}",
