@@ -120,6 +120,18 @@ pub struct DemoCheckpoint {
     positions: Vec<DemoPosition>,
 }
 
+impl DemoCheckpoint {
+    pub fn same_account_as(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version && self.key_fingerprint == other.key_fingerprint
+    }
+
+    pub fn is_flat_with_available_cash(&self, minimum_cents: i64) -> bool {
+        self.resting_orders.is_empty()
+            && self.positions.is_empty()
+            && self.balance_cents >= minimum_cents
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct DemoAccountCheck {
     pub environment: &'static str,

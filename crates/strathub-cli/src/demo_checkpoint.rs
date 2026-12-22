@@ -7,18 +7,7 @@ pub(crate) fn compare_or_create(
     initialize: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     if initialize {
-        let mut bytes = serde_json::to_vec_pretty(current)?;
-        bytes.push(b'\n');
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        write_new_json(path, current)?;
         return Ok("Kalshi demo checkpoint initialized".into());
     }
     let saved: DemoCheckpoint = serde_json::from_reader(std::fs::File::open(path)?)?;
@@ -26,6 +15,33 @@ pub(crate) fn compare_or_create(
         return Err("Kalshi demo account differs from the saved checkpoint. Review balances, positions, and resting orders.".into());
     }
     Ok("Kalshi demo account matches the saved checkpoint".into())
+}
+
+pub(crate) fn write_new_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

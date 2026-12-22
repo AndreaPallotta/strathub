@@ -64,6 +64,36 @@ observations and checks available cash, resting order state, and open positions.
 It ties the checkpoint to the configured demo key and omits mark-to-market
 portfolio value from the comparison.
 
+### Controlled demo order test
+
+Use a currently open ticker from **Kalshi demo** and a primary demo account
+with no open positions or resting orders. Run one smoke test at a time. Choose
+a new journal path in an existing local directory. The command writes the
+intent and account baseline before sending a single post-only YES bid of one
+contract, capped at 5¢. It asks Kalshi to expire the order after at most 60
+seconds, then attempts to cancel it immediately and checks the venue order,
+fills, and account state. A resting post-only order can still fill before the
+cancel reaches Kalshi.
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-smoke \
+  --ticker YOUR_DEMO_TICKER --bid-cents 1 \
+  --journal data/shadow/kalshi-demo-smoke.json --confirm-demo
+```
+
+After an interruption, timeout, or nonzero exit, use the original journal to
+look up the order and fills. The inspection command only makes read requests.
+An empty order result means the venue did not return a matching recent order.
+Check the demo account and let the recorded expiration pass before deciding
+whether to try a new journal. An unexpected fill requires reviewing the demo
+position. The smoke test succeeds only after cancel acknowledgment, a
+canceled order with zero fills, and a return to the saved account baseline.
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-inspect \
+  --journal data/shadow/kalshi-demo-smoke.json
+```
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.
