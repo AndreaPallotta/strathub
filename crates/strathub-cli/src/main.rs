@@ -1,6 +1,7 @@
 use strathub_feeds::game_state::{EspnScoreboard, GameStateProvider, Sport};
 use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
+mod cross_venue_benchmark;
 mod exit_compare;
 mod rolling_games;
 mod run_activity;
@@ -335,13 +336,19 @@ enum Command {
     },
     /// Verify a completed bundle and summarize market, routing, and accounting evidence.
     AuditRun { path: PathBuf },
+    /// Benchmark executable cross-venue opportunities against recorded mean reversion.
+    BenchmarkCrossVenue {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0.10)]
+        minimum_edge_usd: f64,
+    },
     /// Print the manifest and summary of a shadow run bundle.
     InspectRun { path: PathBuf },
     /// Reproduce paper fills and PnL from a completed shadow run bundle.
     ReplayRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals { path: PathBuf },
-    /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
+    /// Compare recorded portfolio liquidation policies.
     CompareRun {
         path: PathBuf,
         /// Trigger the edge exit on a sampled executable full-close PnL above this amount.
@@ -1556,6 +1563,11 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
         Some(Command::AuditRun { path }) => run_audit::audit(&path).map_err(|e| e.to_string()),
+        Some(Command::BenchmarkCrossVenue {
+            path,
+            minimum_edge_usd,
+        }) => cross_venue_benchmark::benchmark(&path, minimum_edge_usd)
+            .map_err(|error| error.to_string()),
         Some(Command::InspectRun { path }) => {
             shadow_bundle::inspect(&path).map_err(|e| e.to_string())
         }
