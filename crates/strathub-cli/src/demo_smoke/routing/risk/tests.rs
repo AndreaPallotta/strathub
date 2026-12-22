@@ -1,0 +1,132 @@
+use super::*;
+use crate::demo_smoke::reconcile_order;
+use serde_json::json;
+use strathub_feeds::kalshi_demo::{DemoFill, DemoOrderState};
+
+fn account(cash: i64, values: &[(&str, &str)]) -> DemoCheckpoint {
+    let positions: Vec<_> = values.iter().map(|(ticker, quantity)| json!({
+        "ticker":ticker, "position_fp":quantity, "market_exposure_dollars":"0.0200", "exchange_index":0
+    })).collect();
+    serde_json::from_value(json!({
+        "schema_version":1, "key_fingerprint":vec![0;32], "balance_cents":cash,
+        "positions":positions, "resting_orders":{}
+    }))
+    .unwrap()
+}
+
+fn now() -> DateTime<Utc> {
+    "2026-12-22T12:00:00Z".parse().unwrap()
+}
+
+#[test]
+fn enforce_exposure_daily_budget_and_freshness() {
+    let flat = account(10_000, &[]);
+    let date = now();
+    let route = authorize(&[], &flat, "A", 99, date).unwrap();
+    assert_eq!(route.reserve_cents, 104);
+    assert!(
+        authorize(&[], &account(500, &[("A", "1.01")]), "A", 1, date)
+            .unwrap_err()
+            .contains("per-market")
+    );
+    assert!(authorize(
+        &[],
+        &account(500, &[("B", "2.00"), ("C", "2.01")]),
+        "A",
+        1,
+        date
+    )
+    .unwrap_err()
+    .contains("total exposure"));
+    let completed = |seq| Terminal {
+        client_order_id: format!("intent-{seq}"),
+        route: RouteMeta {
+            sequence: seq,
+            ..route
+        },
+        state: flat.clone(),
+        evidence: json!(null),
+    };
+    let prior = [completed(0), completed(1)];
+    assert!(authorize(&prior, &flat, "A", 99, date)
+        .unwrap_err()
+        .contains("budget"));
+    assert!(authorize(&prior, &flat, "A", 99, date + TimeDelta::days(1)).is_ok());
+    let opening = account(500, &[("B", "1.00"), ("C", "1.00")]);
+    assert!(authorize(&[], &opening, "A", 99, date)
+        .unwrap_err()
+        .contains("budget"));
+    assert!(fresh(date - TimeDelta::seconds(16), date).is_err());
+    assert!(fresh(date + TimeDelta::seconds(1), date).is_err());
+    assert!(non_crossing(&[("0.7500".into(), "1.00".into())], 24).is_ok());
+    assert!(non_crossing(&[("0.7500".into(), "1.00".into())], 25).is_err());
+    assert!(non_crossing(&[], 5).is_err());
+}
+
+#[test]
+fn reconcile_partial_fills_and_unacknowledged_orders() {
+    let before = account(10_000, &[]);
+    let intent = Intent {
+        version: 1,
+        ticker: "GAME".into(),
+        client_order_id: "test".into(),
+        bid_cents: 8,
+        submitted_after: now().timestamp() - 30,
+        expires_at: now().timestamp() + 60,
+        route: Some(authorize(&[], &before, "GAME", 8, now()).unwrap()),
+        baseline: before.clone(),
+    };
+    let order: DemoOrderState = serde_json::from_value(json!({
+        "order_id":"demo-1", "client_order_id":"test", "status":"canceled", "ticker":"GAME",
+        "remaining_count_fp":"0.00", "fill_count_fp":"0.25"
+    }))
+    .unwrap();
+    let fill: DemoFill = serde_json::from_value(json!({
+        "fill_id":"fill-1", "order_id":"demo-1", "ticker":"GAME", "book_side":"bid",
+        "is_taker":false, "count_fp":"0.25", "yes_price_dollars":"0.0800", "fee_cost":"0.0100"
+    }))
+    .unwrap();
+    let fills = vec![fill];
+    let (fills_match_order, _) = reconcile_order(Some(&order), &fills, false);
+    let mut evidence = Evidence {
+        environment: "kalshi_demo",
+        client_order_id: "test".into(),
+        expires_at: intent.expires_at,
+        order: Some(order),
+        fills,
+        fills_match_order,
+        account_matches_baseline: false,
+        canceled_without_fill: false,
+    };
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_997, &[("GAME", "0.25")]),
+        now()
+    )
+    .is_ok());
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_998, &[("GAME", "0.25")]),
+        now()
+    )
+    .unwrap_err()
+    .contains("cash"));
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_997, &[("GAME", "0.50")]),
+        now()
+    )
+    .unwrap_err()
+    .contains("positions"));
+    evidence.order = None;
+    evidence.fills.clear();
+    let recovered_at = now() + TimeDelta::seconds(90);
+    assert!(verify_fill_transition(&intent, &evidence, &before, now()).is_err());
+    assert!(verify_fill_transition(&intent, &evidence, &before, recovered_at).is_ok());
+    assert!(
+        verify_fill_transition(&intent, &evidence, &account(9_999, &[]), recovered_at).is_err()
+    );
+}

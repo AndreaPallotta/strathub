@@ -205,6 +205,21 @@ enum Command {
         #[arg(long)]
         journal: PathBuf,
     },
+    /// Route one fresh strategy-supplied YES bid through the guarded demo account.
+    KalshiDemoRoute {
+        /// Stable signal ID. Reuse it when retrying the same signal.
+        #[arg(long)]
+        signal_id: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=99))]
+        bid_cents: u8,
+        /// UTC observation timestamp in RFC 3339 format.
+        #[arg(long)]
+        observed_at: chrono::DateTime<chrono::Utc>,
+        #[arg(long, required = true)]
+        confirm_demo: bool,
+    },
     /// Persistently stop demo submissions and cancel the recorded smoke order.
     KalshiDemoHalt,
     /// Clear the demo halt after checking the account and any recorded order.
@@ -1604,6 +1619,13 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             confirm_demo: _,
         }) => demo_smoke::run(&ticker, bid_cents, &journal).await,
         Some(Command::KalshiDemoInspect { journal }) => demo_smoke::inspect(&journal).await,
+        Some(Command::KalshiDemoRoute {
+            signal_id,
+            ticker,
+            bid_cents,
+            observed_at,
+            confirm_demo: _,
+        }) => demo_smoke::route(&signal_id, &ticker, bid_cents, observed_at).await,
         Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
         None | Some(Command::Version) => Ok(format_version()),

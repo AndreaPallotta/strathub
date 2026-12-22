@@ -120,6 +120,37 @@ cargo run -p strathub-cli -- kalshi-demo-inspect \
   --journal data/shadow/kalshi-demo-smoke.json
 ```
 
+### Guarded strategy signals in Kalshi demo
+
+A strategy runner can invoke `kalshi-demo-route` with one fresh signal. Give
+each signal a stable ID and an RFC 3339 UTC timestamp from the strategy.
+The command accepts post-only YES buys of one contract at 1–99¢ on the
+primary demo account. It checks the current demo ask, submits an expiring
+order and attempts immediate cancellation of the remaining quantity.
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-route \
+  --signal-id "$SIGNAL_ID" --ticker "$DEMO_TICKER" --bid-cents "$BID_CENTS" \
+  --observed-at "$SIGNAL_OBSERVED_AT" --confirm-demo
+```
+
+Use a dedicated primary demo account on one machine. The first routed signal
+requires a flat account. The local journal binds subsequent orders to the
+last reconciled cash, positions, and resting orders. A signal older than 15
+seconds or a crossing quote is rejected. Limits are two contracts per
+market, five total, and $3 per UTC day in conservative loss reservations.
+Overnight positions count at $1 per contract, and each attempt reserves its
+limit price plus 5¢ for fees even when it does not fill.
+
+A terminal signal ID is never submitted again. If the process stops after an
+intent was written, use `kalshi-demo-halt` and `kalshi-demo-resume
+--confirm-demo` to recover the order and verify fills, cash and positions.
+Unexpected account changes, including external trades or settlement, require
+review and keep routing blocked. The daily reservations survive recovery.
+A manual smoke attempt blocks strategy routing for the rest of that UTC day.
+After creating a strategy journal, use the guarded route command for demo orders.
+The shadow runner continues to simulate orders locally.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.

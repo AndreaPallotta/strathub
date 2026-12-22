@@ -1,0 +1,214 @@
+use super::{Evidence, Intent, RouteMeta, Terminal};
+use chrono::{DateTime, TimeDelta, Utc};
+use std::collections::BTreeMap;
+use strathub_feeds::kalshi_demo::DemoCheckpoint;
+
+const ORDER_QUANTITY: i64 = 100; // hundredths of a contract
+const MARKET_LIMIT: i64 = 200;
+const TOTAL_LIMIT: i64 = 500;
+const MAX_DAILY_RISK_CENTS: i64 = 300;
+const FEE_RESERVE_CENTS: i64 = 5;
+
+pub(super) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
+    let age = now - observed;
+    if age < TimeDelta::zero() || age > TimeDelta::seconds(15) {
+        return Err("Demo strategy signal is stale or future-dated".into());
+    }
+    Ok(())
+}
+
+pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), String> {
+    let mut best_no = None;
+    for (price, quantity) in no_bids {
+        let price = fixed(price, 4)
+            .filter(|p| (1..10_000).contains(p))
+            .ok_or("Invalid price in demo book")?;
+        let quantity = fixed(quantity, 2).ok_or("Invalid size in demo book")?;
+        if quantity > 0 {
+            best_no = Some(best_no.map_or(price, |prior: i64| prior.max(price)));
+        }
+    }
+    let ask = 10_000 - best_no.ok_or("No executable YES ask in the demo book")?;
+    if i64::from(bid) * 100 >= ask {
+        return Err("Strategy bid would cross the fresh demo book".into());
+    }
+    Ok(())
+}
+
+pub(super) fn authorize(
+    journal: &[Terminal],
+    account: &DemoCheckpoint,
+    ticker: &str,
+    cents: u8,
+    now: DateTime<Utc>,
+) -> Result<RouteMeta, String> {
+    if !(1..=99).contains(&cents) {
+        return Err(
+            "Demo per-order limit requires one YES contract priced from 1 to 99 cents".into(),
+        );
+    }
+    if now.date_naive() != (now + TimeDelta::seconds(60)).date_naive() {
+        return Err(
+            "Wait until the next UTC day so the order expires within its daily budget".into(),
+        );
+    }
+    if account.has_resting_orders() {
+        return Err("Demo account has unrelated resting orders".into());
+    }
+    let positions = positions(account)?;
+    let mut total = 0_i64;
+    for amount in positions.values() {
+        total = total.checked_add(*amount).ok_or("Demo position overflow")?;
+    }
+    if positions.get(ticker).copied().unwrap_or(0) > MARKET_LIMIT - ORDER_QUANTITY {
+        return Err("Demo per-market exposure limit reached".into());
+    }
+    if total > TOTAL_LIMIT - ORDER_QUANTITY {
+        return Err("Demo total exposure limit reached".into());
+    }
+    let date = now.date_naive();
+    if journal.last().is_some_and(|entry| entry.route.day > date) {
+        return Err("Demo UTC clock moved behind the routing journal".into());
+    }
+    let mut today = journal
+        .iter()
+        .filter(|row| row.route.day == date)
+        .peekable();
+    // Overnight contracts can each lose their full $1 payout value today.
+    let opening_risk = today
+        .peek()
+        .map_or(total, |row| row.route.opening_risk_cents);
+    let spent = today
+        .try_fold(opening_risk, |sum, row| {
+            sum.checked_add(row.route.reserve_cents)
+        })
+        .ok_or("Demo daily risk overflow")?;
+    let reserve = i64::from(cents) + FEE_RESERVE_CENTS;
+    if spent
+        .checked_add(reserve)
+        .is_none_or(|risk| risk > MAX_DAILY_RISK_CENTS)
+    {
+        return Err("Demo daily worst-case loss budget exhausted".into());
+    }
+    if account.available_cents() < reserve {
+        return Err("Insufficient demo cash for the order and fee reserve".into());
+    }
+    Ok(RouteMeta {
+        sequence: journal.len(),
+        day: date,
+        reserve_cents: reserve,
+        opening_risk_cents: opening_risk,
+    })
+}
+
+pub(super) fn verify_fill_transition(
+    intent: &Intent,
+    evidence: &Evidence,
+    after: &DemoCheckpoint,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let before = &intent.baseline;
+    if !before.same_account_as(after) || after.has_resting_orders() {
+        return Err("Demo account or resting orders changed unexpectedly".into());
+    }
+    let Some(order) = &evidence.order else {
+        if before == after && now.timestamp() >= intent.expires_at.saturating_add(30) {
+            return Ok(());
+        }
+        return Err("Demo order is still unresolved".into());
+    };
+    if !matches!(order.status.as_str(), "executed" | "canceled")
+        || fixed(&order.remaining_count_fp, 2) != Some(0)
+        || !evidence.fills_match_order
+    {
+        return Err("Demo order is not terminal or fills disagree with the venue order".into());
+    }
+    let mut quantity = 0_i64;
+    let mut micros = 0_i64;
+    for fill in &evidence.fills {
+        let count = fixed(&fill.count_fp, 2)
+            .filter(|count| (1..=100).contains(count))
+            .ok_or("Invalid demo fill quantity")?;
+        let price = fixed(&fill.yes_price_dollars, 4)
+            .filter(|price| (1..=i64::from(intent.bid_cents) * 100).contains(price))
+            .ok_or("Demo fill exceeds its price bound")?;
+        let fee = fixed(&fill.fee_cost, 4)
+            .filter(|fee| *fee <= FEE_RESERVE_CENTS * 100)
+            .ok_or("Demo fill exceeds its fee reserve")?;
+        if fill.is_taker || fill.book_side != "bid" || fill.ticker != intent.ticker {
+            return Err("Demo reported fill does not match the post-only YES intent".into());
+        }
+        quantity += count;
+        micros += price * count + fee * 100;
+    }
+    if quantity > ORDER_QUANTITY || (order.status == "executed" && quantity != ORDER_QUANTITY) {
+        return Err("Demo terminal fill quantity disagrees with the submitted contract".into());
+    }
+    let reserve = intent
+        .route
+        .ok_or("Missing demo route allocation")?
+        .reserve_cents;
+    if micros > reserve * 10_000 {
+        return Err("Demo aggregate fill cost exceeds the order reservation".into());
+    }
+    if quantity == 0 && before != after {
+        return Err("An unfilled demo order changed the account checkpoint".into());
+    }
+    let mut expected = positions(before)?;
+    if quantity > 0 {
+        *expected.entry(intent.ticker.clone()).or_default() += quantity;
+    }
+    if expected != positions(after)? {
+        return Err("Demo positions do not match the reconciled fills".into());
+    }
+    // The venue rounds each cash snapshot down to cents. The resulting delta
+    // must be one of the adjacent cent amounts implied by the exact fill debit.
+    let debit_cents = before
+        .available_cents()
+        .checked_sub(after.available_cents());
+    if !debit_cents
+        .is_some_and(|debit| (micros / 10_000..=(micros + 9_999) / 10_000).contains(&debit))
+    {
+        return Err("Demo account cash does not match the reconciled fills".into());
+    }
+    Ok(())
+}
+
+fn positions(account: &DemoCheckpoint) -> Result<BTreeMap<String, i64>, String> {
+    let mut result = BTreeMap::new();
+    for (ticker, quantity) in account.positions() {
+        let amount = fixed(quantity, 2)
+            .filter(|amount| (1..=TOTAL_LIMIT).contains(amount))
+            .ok_or("Unsupported demo position for the long-YES route")?;
+        if result.insert(ticker.to_owned(), amount).is_some() {
+            return Err("Duplicate demo market position".into());
+        }
+    }
+    Ok(result)
+}
+
+fn fixed(value: &str, decimals: u32) -> Option<i64> {
+    let (whole, fractional) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || fractional.len() > decimals as usize
+        || !whole
+            .bytes()
+            .chain(fractional.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let cents = whole
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(10_i64.pow(decimals))?;
+    let fraction = if fractional.is_empty() {
+        0
+    } else {
+        fractional.parse::<i64>().ok()?
+    };
+    cents.checked_add(fraction * 10_i64.pow(decimals - fractional.len() as u32))
+}
+
+#[cfg(test)]
+mod tests;

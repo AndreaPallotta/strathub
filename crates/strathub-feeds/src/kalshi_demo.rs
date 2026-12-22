@@ -111,7 +111,7 @@ struct DemoPosition {
     market_exposure_dollars: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemoCheckpoint {
     schema_version: u32,
     key_fingerprint: [u8; 32],
@@ -121,6 +121,20 @@ pub struct DemoCheckpoint {
 }
 
 impl DemoCheckpoint {
+    pub fn available_cents(&self) -> i64 {
+        self.balance_cents
+    }
+
+    pub fn has_resting_orders(&self) -> bool {
+        !self.resting_orders.is_empty()
+    }
+
+    pub fn positions(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.positions
+            .iter()
+            .map(|p| (p.ticker.as_str(), p.position_fp.as_str()))
+    }
+
     pub fn same_account_as(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version && self.key_fingerprint == other.key_fingerprint
     }
@@ -417,6 +431,18 @@ mod tests {
                     "400 Bad Request",
                     r#"{"internal":"demo-fixture"}"#,
                 ),
+                (
+                    "GET",
+                    "/trade-api/v2/markets/GAME-A/orderbook",
+                    "200 OK",
+                    r#"{"orderbook_fp":{"no_dollars":[["0.6000","2.00"]]}}"#,
+                ),
+                (
+                    "POST",
+                    "/events/orders",
+                    "201 Created",
+                    r#"{"order_id":"order-2","client_order_id":"route-1","fill_count":"0.00","remaining_count":"1.00"}"#,
+                ),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -439,7 +465,12 @@ mod tests {
                     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(body["side"], "bid");
                     assert_eq!(body["count"], "1.00");
-                    assert_eq!(body["price"], "0.0500");
+                    let price = if body["client_order_id"] == "route-1" {
+                        "0.2500"
+                    } else {
+                        "0.0500"
+                    };
+                    assert_eq!(body["price"], price);
                     assert_eq!(body["post_only"], true);
                     assert_eq!(body["cancel_order_on_pause"], true);
                     assert_eq!(body["subaccount"], 0);
@@ -455,16 +486,21 @@ mod tests {
                     .nth(1)
                     .unwrap();
                 let path = target.split('?').next().unwrap();
-                assert_eq!(path, format!("{BASE_PATH}{expected}"));
-                assert_eq!(headers["kalshi-access-key"], "demo-fixture");
-                if method == "DELETE" {
-                    assert!(target.contains("market_ticker=GAME-A"));
+                if expected.starts_with("/trade-api/") {
+                    assert_eq!(path, expected);
+                    assert!(!headers.contains_key("kalshi-access-key"));
+                } else {
+                    assert_eq!(path, format!("{BASE_PATH}{expected}"));
+                    assert_eq!(headers["kalshi-access-key"], "demo-fixture");
+                    if method == "DELETE" {
+                        assert!(target.contains("market_ticker=GAME-A"));
+                    }
+                    let message = format!("{}{method}{path}", headers["kalshi-access-timestamp"]);
+                    let signature = STANDARD.decode(headers["kalshi-access-signature"]).unwrap();
+                    signature::UnparsedPublicKey::new(&signature::ED25519, &public)
+                        .verify(message.as_bytes(), &signature)
+                        .unwrap();
                 }
-                let message = format!("{}{method}{path}", headers["kalshi-access-timestamp"]);
-                let signature = STANDARD.decode(headers["kalshi-access-signature"]).unwrap();
-                signature::UnparsedPublicKey::new(&signature::ED25519, &public)
-                    .verify(message.as_bytes(), &signature)
-                    .unwrap();
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
@@ -502,6 +538,18 @@ mod tests {
             .to_string();
         assert!(rejection.contains("400"));
         assert!(!rejection.contains("demo-fixture"));
+        assert_eq!(
+            client.demo_no_bids("GAME-A").await.unwrap(),
+            vec![("0.6000".into(), "2.00".into())]
+        );
+        assert_eq!(
+            client
+                .submit_routed_bid("GAME-A", "route-1", 25, expiration)
+                .await
+                .unwrap()
+                .order_id,
+            "order-2"
+        );
         task.await.unwrap();
         assert_eq!(account.balance_cents, 12345);
         assert_eq!(account.resting_orders, 2);

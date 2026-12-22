@@ -24,7 +24,7 @@ impl Safety {
         Self::open(root.join("strathub/kalshi-demo"))
     }
 
-    fn open(root: PathBuf) -> io::Result<Self> {
+    pub(super) fn open(root: PathBuf) -> io::Result<Self> {
         let mut builder = DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -35,6 +35,28 @@ impl Safety {
         builder.create(&root)?;
         sync_parent(&root)?;
         Ok(Self { root })
+    }
+
+    pub(super) fn routing_dir(&self) -> PathBuf {
+        self.root.join("routes")
+    }
+
+    pub(super) fn ensure_route_available(&self) -> io::Result<()> {
+        if self.halted()?.is_some() {
+            return Err(io::Error::other(
+                "demo submissions are halted; reconcile and resume first",
+            ));
+        }
+        if self.active_path().try_exists()? {
+            return Err(io::Error::other(
+                "a prior demo intent is unresolved; halt and reconcile before resuming",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_active(&self, intent: &Intent) -> Result<(), Box<dyn std::error::Error>> {
+        write_new_json(&self.active_path(), intent)
     }
 
     fn open_lock(&self, name: &str) -> io::Result<File> {
@@ -59,14 +81,10 @@ impl Safety {
     }
 
     pub(super) fn check_submission(&self, now: DateTime<Utc>) -> io::Result<()> {
-        if self.halted()?.is_some() {
+        self.ensure_route_available()?;
+        if self.routing_dir().try_exists()? {
             return Err(io::Error::other(
-                "demo submissions are halted; reconcile and resume first",
-            ));
-        }
-        if self.active_path().try_exists()? {
-            return Err(io::Error::other(
-                "a prior demo intent is unresolved; halt and reconcile before resuming",
+                "this account has a strategy route journal; use the guarded route command",
             ));
         }
         if self.reservation_path(now).try_exists()? {
@@ -80,6 +98,10 @@ impl Safety {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn smoke_reserved(&self, now: DateTime<Utc>) -> io::Result<bool> {
+        self.reservation_path(now).try_exists()
     }
 
     fn reservation_path(&self, now: DateTime<Utc>) -> PathBuf {
@@ -97,7 +119,7 @@ impl Safety {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.check_submission(now)?;
         write_new_json(&self.reservation_path(now), intent)?;
-        write_new_json(&self.active_path(), intent)
+        self.record_active(intent)
     }
 
     pub(super) fn active(&self) -> io::Result<Option<Intent>> {
@@ -175,6 +197,7 @@ mod tests {
         .unwrap();
         let intent = Intent {
             version: 1,
+            route: None,
             ticker: "DEMO-GAME".into(),
             client_order_id: "smoke-test".into(),
             bid_cents: 5,
