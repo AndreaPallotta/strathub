@@ -161,7 +161,9 @@ an open demo ticker:
 The test deliberately exits after the venue acknowledges a resting 1¢ YES bid.
 Fresh CLI processes verify the active journal blocks submissions, cancel the
 recorded order, reconcile the account, and reject a retry of the same signal ID.
-If a step fails, the script engages the demo kill switch.
+If a step fails, the script engages the demo kill switch. Rerun with
+`--recover-active YOUR_DEMO_TICKER` to inspect and reconcile the saved test
+order without submitting another bid.
 
 ## Workspace
 

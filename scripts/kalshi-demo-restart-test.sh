@@ -2,13 +2,19 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s KALSHI_DEMO_TICKER\n' "${0##*/}"
+    printf 'Usage: %s [--recover-active] KALSHI_DEMO_TICKER\n' "${0##*/}"
     printf 'Tests recovery after the router exits with one live 1-cent demo bid.\n'
+    printf 'Use --recover-active to finish a prior test without sending a new order.\n'
 }
 
 if [[ "${1:-}" == "--help" && $# -eq 1 ]]; then
     usage
     exit 0
+fi
+recover_only=false
+if [[ "${1:-}" == "--recover-active" ]]; then
+    recover_only=true
+    shift
 fi
 if [[ $# -ne 1 || ! "${1:-}" =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
     usage >&2
@@ -34,12 +40,25 @@ route() {
         --confirm-demo "$@"
 }
 
-before=$("$strathub" kalshi-demo-check)
-printf '%s\n' "$before"
-if ! jq -e '.environment == "kalshi_demo" and .resting_orders == 0 and .occupied_markets == 0' \
-    <<<"$before" >/dev/null; then
-    printf 'Start with a flat Kalshi demo account and no resting orders.\n' >&2
-    exit 1
+if [[ "$recover_only" == true ]]; then
+    active=$("$strathub" kalshi-demo-inspect --active)
+    printf '%s\n' "$active"
+    order_id=$(jq -er --arg ticker "$ticker" '
+        select(.environment == "kalshi_demo" and .order.ticker == $ticker and
+             (.client_order_id | startswith("strathub-route-demo-restart-"))) |
+        .order.order_id | select(type == "string" and length > 0)
+    ' <<<"$active") || {
+        printf 'No journaled restart-test order matches this ticker.\n' >&2
+        exit 1
+    }
+else
+    before=$("$strathub" kalshi-demo-check)
+    printf '%s\n' "$before"
+    if ! jq -e '.environment == "kalshi_demo" and .resting_orders == 0 and .occupied_markets == 0' \
+        <<<"$before" >/dev/null; then
+        printf 'Start with a flat Kalshi demo account and no resting orders.\n' >&2
+        exit 1
+    fi
 fi
 
 halt_on_failure() {
@@ -53,23 +72,25 @@ trap halt_on_failure EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-exit_code=0
-receipt=$(route --recovery-test) || exit_code=$?
-printf '%s\n' "$receipt"
-if [[ $exit_code -ne 75 ]] || ! jq -e --arg client "strathub-route-$signal_id" \
-    '.environment == "kalshi_demo" and .interrupted_after_submit == true and
-     .client_order_id == $client and (.order_id | type == "string" and length > 0)' \
-    <<<"$receipt" >/dev/null; then
-    printf 'Expected an interrupted router with an acknowledged resting order.\n' >&2
-    exit 1
-fi
-order_id=$(jq -r '.order_id' <<<"$receipt")
+if [[ "$recover_only" == false ]]; then
+    exit_code=0
+    receipt=$(route --recovery-test) || exit_code=$?
+    printf '%s\n' "$receipt"
+    if [[ $exit_code -ne 75 ]] || ! jq -e --arg client "strathub-route-$signal_id" \
+        '.environment == "kalshi_demo" and .interrupted_after_submit == true and
+         .client_order_id == $client and (.order_id | type == "string" and length > 0)' \
+        <<<"$receipt" >/dev/null; then
+        printf 'Expected an interrupted router with an acknowledged resting order.\n' >&2
+        exit 1
+    fi
+    order_id=$(jq -r '.order_id' <<<"$receipt")
 
-if blocked=$(route 2>&1) || [[ "$blocked" != *'prior demo intent is unresolved'* ]]; then
-    printf 'Expected the active journal to block a fresh router. Received:\n%s\n' "$blocked" >&2
-    exit 1
+    if blocked=$(route 2>&1) || [[ "$blocked" != *'prior demo intent is unresolved'* ]]; then
+        printf 'Expected the active journal to block a fresh router. Received:\n%s\n' "$blocked" >&2
+        exit 1
+    fi
+    printf '%s\n' "$blocked"
 fi
-printf '%s\n' "$blocked"
 
 wait_for_order() {
     local expected=$1 evidence='' attempt
@@ -88,12 +109,15 @@ wait_for_order() {
     return 1
 }
 
-active=$(wait_for_order resting)
-printf '%s\n' "$active"
+if [[ "$recover_only" == false ]]; then
+    active=$(wait_for_order resting)
+    printf '%s\n' "$active"
+fi
 
 halt=$("$strathub" kalshi-demo-halt)
 printf '%s\n' "$halt"
-if [[ "$halt" != *'Kalshi acknowledged cancellation.'* ]]; then
+if [[ "$halt" != *'Kalshi acknowledged cancellation.'* &&
+    ( "$recover_only" == false || "$halt" != *'recorded order is no longer resting'* ) ]]; then
     printf 'Expected Kalshi to acknowledge cancellation of the journaled order.\n' >&2
     exit 1
 fi
@@ -108,6 +132,10 @@ if ! jq -e --arg id "$order_id" '.order.order_id == $id and .order.status == "ca
 fi
 
 "$strathub" kalshi-demo-resume --confirm-demo
+if [[ "$recover_only" == true ]]; then
+    printf 'PASS: Reconciled the previously interrupted demo order. No new order was submitted.\n'
+    exit 0
+fi
 if duplicate=$(route 2>&1) || [[ "$duplicate" != *'signal ID already has a terminal journal entry'* ]]; then
     printf 'Expected the recovered signal ID to be rejected. Received:\n%s\n' "$duplicate" >&2
     exit 1
