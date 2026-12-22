@@ -348,7 +348,7 @@ enum Command {
     ReplayRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals { path: PathBuf },
-    /// Compare recorded portfolio liquidation policies.
+    /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
     CompareRun {
         path: PathBuf,
         /// Trigger the edge exit on a sampled executable full-close PnL above this amount.
