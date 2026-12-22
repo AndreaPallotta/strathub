@@ -1,6 +1,6 @@
 use crate::FeedError;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::{header::HeaderValue, Method};
+use reqwest::{header::HeaderValue, Method, Response, StatusCode};
 use ring::{digest, rand::SystemRandom, signature};
 use rustls_pki_types::{pem::PemObject, PrivateKeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -9,6 +9,7 @@ use std::{
     path::Path,
     time::Duration,
 };
+use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
 
 mod orders;
@@ -16,6 +17,8 @@ pub use orders::{DemoFill, DemoOrderState, DemoSubmission};
 
 const DEMO_ORIGIN: &str = "https://external-api.demo.kalshi.co";
 const BASE_PATH: &str = "/trade-api/v2/portfolio";
+// The balance endpoint has a separate one-request-per-second bucket on Basic.
+const BALANCE_INTERVAL: Duration = Duration::from_millis(1050);
 
 enum Signer {
     Ed25519(signature::Ed25519KeyPair),
@@ -74,6 +77,7 @@ pub struct KalshiDemoClient {
     http: reqwest::Client,
     key_id: HeaderValue,
     signer: Signer,
+    next_balance_read: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -183,6 +187,7 @@ impl KalshiDemoClient {
             http,
             key_id,
             signer,
+            next_balance_read: Mutex::new(None),
         })
     }
 
@@ -191,7 +196,25 @@ impl KalshiDemoClient {
         endpoint: &'static str,
         query: &[(&str, &str)],
     ) -> Result<T, FeedError> {
-        self.request(Method::GET, endpoint, query, None).await
+        let mut backoff = [1, 2, 4].into_iter();
+        loop {
+            if endpoint == "balance" {
+                let mut next_read = self.next_balance_read.lock().await;
+                if let Some(next) = *next_read {
+                    tokio::time::sleep_until(next).await;
+                }
+                *next_read = Some(Instant::now() + BALANCE_INTERVAL);
+            }
+            let response = self.send(Method::GET, endpoint, query, None).await?;
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                if let Some(seconds) = backoff.next() {
+                    drop(response);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    continue;
+                }
+            }
+            return Self::decode(endpoint, response).await;
+        }
     }
 
     async fn request<T: DeserializeOwned>(
@@ -201,6 +224,17 @@ impl KalshiDemoClient {
         query: &[(&str, &str)],
         body: Option<serde_json::Value>,
     ) -> Result<T, FeedError> {
+        let response = self.send(method, endpoint, query, body).await?;
+        Self::decode(endpoint, response).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        endpoint: &str,
+        query: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> Result<Response, FeedError> {
         let path = format!("{BASE_PATH}/{endpoint}");
         let timestamp = chrono::Utc::now().timestamp_millis().to_string();
         let header = self
@@ -216,10 +250,16 @@ impl KalshiDemoClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request
+        request
             .send()
             .await
-            .map_err(|_| FeedError::Http(format!("Kalshi demo {endpoint} request failed")))?;
+            .map_err(|_| FeedError::Http(format!("Kalshi demo {endpoint} request failed")))
+    }
+
+    async fn decode<T: DeserializeOwned>(
+        endpoint: &str,
+        response: Response,
+    ) -> Result<T, FeedError> {
         let status = response.status();
         if !status.is_success() {
             return Err(FeedError::Http(format!(
@@ -381,7 +421,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         client.origin = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
+            let mut last_balance = None;
             for (method, expected, status, body) in [
+                ("GET", "/balance", "429 Too Many Requests", "{}"),
                 (
                     "GET",
                     "/balance",
@@ -407,6 +449,19 @@ mod tests {
                     r#"{"market_positions":[{"ticker":"GAME-A","exchange_index":0,"position_fp":"-1.25","market_exposure_dollars":"0.4000"},{"ticker":"GAME-B","exchange_index":0,"position_fp":"0.00","market_exposure_dollars":"0.0000"}],"cursor":""}"#,
                 ),
                 (
+                    "GET",
+                    "/balance",
+                    "200 OK",
+                    r#"{"balance":12345,"portfolio_value":200}"#,
+                ),
+                ("GET", "/orders", "200 OK", r#"{"orders":[],"cursor":""}"#),
+                (
+                    "GET",
+                    "/positions",
+                    "200 OK",
+                    r#"{"market_positions":[],"cursor":""}"#,
+                ),
+                (
                     "POST",
                     "/events/orders",
                     "201 Created",
@@ -428,7 +483,7 @@ mod tests {
                 (
                     "POST",
                     "/events/orders",
-                    "400 Bad Request",
+                    "429 Too Many Requests",
                     r#"{"internal":"demo-fixture"}"#,
                 ),
                 (
@@ -486,6 +541,13 @@ mod tests {
                     .nth(1)
                     .unwrap();
                 let path = target.split('?').next().unwrap();
+                if expected == "/balance" {
+                    let signed_at = headers["kalshi-access-timestamp"].parse::<i64>().unwrap();
+                    if let Some(last) = last_balance {
+                        assert!(signed_at - last >= 1_000);
+                    }
+                    last_balance = Some(signed_at);
+                }
                 if expected.starts_with("/trade-api/") {
                     assert_eq!(path, expected);
                     assert!(!headers.contains_key("kalshi-access-key"));
@@ -506,6 +568,8 @@ mod tests {
             }
         });
         let account = client.check_account().await.unwrap();
+        let second = client.check_account().await.unwrap();
+        assert_eq!(second.balance_cents, account.balance_cents);
         let expiration = chrono::Utc::now().timestamp() + 55;
         assert!(client
             .submit_smoke_bid("GAME-A", "test-1", 6, expiration)
@@ -536,7 +600,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(rejection.contains("400"));
+        assert!(rejection.contains("429"));
         assert!(!rejection.contains("demo-fixture"));
         assert_eq!(
             client.demo_no_bids("GAME-A").await.unwrap(),
