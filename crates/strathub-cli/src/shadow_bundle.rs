@@ -1,4 +1,4 @@
-use crate::rolling_games::RollingDiscovery;
+use crate::{rolling_games::RollingDiscovery, run_activity::ActivitySample};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -162,6 +162,9 @@ pub(crate) enum Event {
         pairs: Vec<SportsMarketPair>,
     },
     FeedHealth,
+    Activity {
+        sample: ActivitySample,
+    },
 
     Exit {
         sample: ShadowExitSample,
@@ -597,6 +600,7 @@ fn replay_timeline(
             Event::Restart => engine.prepare_shadow_restart(received_at_ms),
             Event::MarketsUpdated { pairs } => engine.replace_shadow_games(pairs),
             Event::FeedHealth => engine.check_shadow_feed_health_at(received_at_ms),
+            Event::Activity { .. } => {}
             Event::Exit { sample } => {
                 let actual = engine.sample_shadow_exit_at(received_at_ms);
                 if verify_recorded && actual.as_ref() != Some(&sample) {
@@ -1031,3 +1035,7 @@ mod tests {
 #[cfg(test)]
 #[path = "shadow_restart_tests.rs"]
 mod restart_tests;
+
+#[cfg(test)]
+#[path = "shadow_48h_tests.rs"]
+mod unattended_tests;

@@ -180,6 +180,8 @@ pub struct ShadowSessionStatus {
     pub status: String,
     #[serde(default)]
     pub restart_warmup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
     pub feed_events: u64,
     pub execution_delay_ms: u64,
     pub max_quote_age_ms: u64,

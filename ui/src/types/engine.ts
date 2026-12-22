@@ -161,6 +161,7 @@ export interface ShadowSessionStatus {
   duration_ms: number;
   status: 'running' | 'completed' | 'interrupted' | 'feed_ended' | 'feed_error' | string;
   restart_warmup?: boolean;
+  activity?: string;
   feed_events: number;
   execution_delay_ms: number;
   max_quote_age_ms: number;

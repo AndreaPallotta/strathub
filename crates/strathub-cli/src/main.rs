@@ -3,6 +3,7 @@ use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod exit_compare;
 mod rolling_games;
+mod run_activity;
 mod run_audit;
 mod shadow_bundle;
 mod shadow_inputs;
@@ -848,6 +849,11 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         .append(now_ms, BundleEvent::FeedHealth)
         .map_err(|e| e.to_string())?;
     engine.check_shadow_feed_health_at(now_ms);
+    let manual_pair = matches!(manifest.markets, Markets::Manual { .. });
+    let mut activity = run_activity::RunActivity::default();
+    if rolling.is_none() {
+        activity.observe_discovery(true);
+    }
     let mut stop_reason = "completed";
     let mut simulated_fills = fills;
     loop {
@@ -871,6 +877,10 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
                 bundle.append(received_at_ms, BundleEvent::FeedHealth).map_err(|e| e.to_string())?;
                 engine.check_shadow_feed_health_at(received_at_ms);
+                let sample = activity.sample(&engine.snapshot(), &active, manual_pair, received_at_ms);
+                let label = sample.status.dashboard_label();
+                bundle.append(received_at_ms, BundleEvent::Activity { sample }).map_err(|e| e.to_string())?;
+                engine.publish_shadow_activity(label);
                 if let Some(sample) = engine.sample_shadow_exit_at(received_at_ms) {
                     bundle.append(received_at_ms, BundleEvent::Exit { sample }).map_err(|e| e.to_string())?;
                     bundle.flush().map_err(|e| e.to_string())?;
@@ -878,6 +888,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
             }
             Some(update) = discovery_rx.recv(), if rolling.is_some() => {
                 let now = chrono::Utc::now().timestamp_millis();
+                activity.observe_discovery(update.unavailable.is_empty());
                 for sport in &update.unavailable {
                     bundle.append(now, BundleEvent::Gap { source: format!("discovery_{sport:?}").to_ascii_lowercase() })
                         .map_err(|error| error.to_string())?;
@@ -895,6 +906,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                         .map_err(|error| error.to_string())?;
                     bundle.flush().map_err(|error| error.to_string())?;
                     engine.replace_shadow_games(next.clone());
+                    activity.reset_quotes();
                     active = next;
                     inputs = updated;
                     println!("Tracking {} eligible or held games", active.len());
@@ -913,6 +925,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
                 writer.write_event(event.clone()).map_err(|e| e.to_string())?;
                 let result = shadow_bundle::apply_market(&engine, event.clone(), received_at_ms);
+                activity.observe_market(&event, &result.execution_reports);
                 simulated_fills = simulated_fills.saturating_add(result.fills.len() as u64);
                 let failed = result.error.is_some();
                 bundle.append(received_at_ms, BundleEvent::Market {

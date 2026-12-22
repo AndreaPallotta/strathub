@@ -183,9 +183,26 @@ slippage, and the run's venue fee schedules. After the exit, the counterfactual
 stops applying new strategy fills and continues to mark or settle residual
 positions. The report includes net exit proceeds and the value of unsold contracts.
 
-Use `strathub audit-run <bundle>` for a machine-readable summary of a
-completed session. It verifies the accounting and shows quote coverage, gaps,
-strategy routing outcomes, and whether the session recorded any order attempts.
+Use `strathub audit-run <bundle>` for the machine-readable audit of a completed
+session. It verifies cash, fees, exposure, and positions against replay. It
+reports settlements, subscription changes, feed gaps, and sampled per-strategy
+activity, including discovery with no eligible games, feed holds, risk blocks,
+and fresh data with no order attempts. Individual order attempts and outcomes
+are recorded in the bundle timeline.
+
+For a live 48-hour paper trial, start with a dedicated local recording:
+
+```sh
+cargo run -p strathub-cli -- shadow --mode all-paper --headless --duration-minutes 2880 \
+  --record-to data/shadow/unattended-trial.ndjson.gz
+```
+
+Resume the unfinished bundle after a process interruption using `resume-shadow`
+and its original bundle path. Let the session reach its original deadline, then
+run `audit-run` and `replay-run` on the bundle. The audit reports elapsed time and
+restart count. Inspect feed gaps and quote coverage before drawing conclusions
+about the trial.
+
 
 Use `--sportsbook-prior` with `--mode nfl-paper` to opt in to an NFL
 pregame prior from DraftKings via [The Odds API](https://the-odds-api.com/liveapi/guides/v4/).
