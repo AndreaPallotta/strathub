@@ -103,7 +103,7 @@ pub(crate) fn compare(
         } | Markets::Sports {
             fair_value: true,
             ..
-        }
+        } | Markets::Sports { in_game: true, .. }
     );
     let mut policies = vec![
         PolicyRun::new(ComparePolicy::Hold, simulator.clone()),

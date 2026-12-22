@@ -33,6 +33,8 @@ pub(crate) enum Markets {
         paper_fills: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mean_reversion: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_game: bool,
     },
 }
 
@@ -62,6 +64,9 @@ impl Markets {
                 let engine = EngineHandle::new(config)?;
                 if *fair_value {
                     engine.enable_nfl_fair_value(*paper_fills);
+                }
+                if matches!(self, Self::Sports { in_game: true, .. }) {
+                    engine.enable_nfl_in_game();
                 }
                 if mean_reversion_override.unwrap_or(!fair_value) {
                     let strategy =
@@ -648,6 +653,116 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn replays_in_game_entry_exit_and_reentry() -> BundleResult<()> {
+        use serde_json::json;
+        use strathub_core::OrderSide;
+
+        let kickoff = 1_000_000;
+        let mut manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            run_id: String::new(),
+            engine_version: strathub_core::VERSION.to_string(),
+            git_revision: None,
+            started_at_ms: kickoff - 1_000,
+            duration_ms: 60_000,
+            initial_cash_usd: 1_000.0,
+            max_exposure_usd: 500.0,
+            max_drawdown_pct: 0.25,
+            risk_limits: Some(RiskLimits::default()),
+            delay_ms: 250,
+            shared_execution_depth: true,
+            max_quote_age_ms: 5_000,
+            slippage_bps: 50.0,
+            kalshi_poll_interval_ms: 1_000,
+            sportsbook_prior: true,
+            markets: serde_json::from_value(json!({
+                "type": "sports",
+                "pairs": [{
+                    "event_key": "fixture", "away_team": "NYJ", "home_team": "BUF",
+                    "kickoff_ms": kickoff, "kalshi_market_id": "kalshi",
+                    "kalshi_yes_team": "BUF", "polymarket_market_id": "poly",
+                    "polymarket_yes_token_id": "yes", "polymarket_no_token_id": "no"
+                }],
+                "fair_value": false, "paper_fills": false,
+                "mean_reversion": false, "in_game": true
+            }))?,
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "strathub-in-game-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let engine = manifest.engine()?;
+        let mut writer = BundleWriter::create(&temp.join("in-game.ndjson.gz"), &mut manifest)?;
+        let quotes = vec![SportsbookQuote {
+            bookmaker: "draftkings".into(),
+            event_id: "fixture".into(),
+            kickoff_ms: kickoff,
+            away_team: "NYJ".into(),
+            home_team: "BUF".into(),
+            source_at_ms: kickoff - 1_000,
+            received_at_ms: kickoff - 1_000,
+            home_probability: 0.72,
+        }];
+        engine.update_sportsbook_quotes(&quotes);
+        writer.append(kickoff - 1_000, Event::Sportsbook { quotes })?;
+
+        let mut sides = Vec::new();
+        for (offset, status, score, bid, ask) in [
+            (-900, "scheduled", 0, 0.55, 0.58),
+            (0, "in_progress", 0, 0.55, 0.58),
+            (1_000, "in_progress", 0, 0.65, 0.67),
+            (2_000, "in_progress", 7, 0.62, 0.65),
+            (3_000, "in_progress", 7, 0.35, 0.38),
+        ] {
+            let now = kickoff + offset;
+            let keys = vec!["fixture".into()];
+            let states = vec![serde_json::from_value(json!({
+                "provider_id": "fixture", "scheduled_start_ms": kickoff,
+                "observed_at_ms": now, "away_team": "NYJ", "home_team": "BUF",
+                "status": status, "period": 1, "clock_seconds": 900,
+                "away_score": score, "home_score": 0
+            }))?];
+            engine.update_game_states(&keys, &states);
+            writer.append(now, Event::GameStates { keys, states })?;
+            for received_at_ms in [now, now + 249, now + 250] {
+                let event = FeedEvent::OrderBookSnapshot(OrderBook::new(
+                    Venue::Kalshi,
+                    "kalshi",
+                    Outcome::Yes,
+                    received_at_ms,
+                    vec![PriceLevel::new(Price::new(bid)?, 20.0)?],
+                    vec![PriceLevel::new(Price::new(ask)?, 20.0)?],
+                )?);
+                let result = apply_market(&engine, event.clone(), received_at_ms);
+                assert!(result.error.is_none());
+                for fill in &result.fills {
+                    assert_eq!(fill.strategy_id, "nfl_in_game");
+                    assert_eq!(received_at_ms, now + 250);
+                    assert_eq!(fill.outcome, Outcome::Yes);
+                    sides.push(fill.side);
+                }
+                writer.append(
+                    received_at_ms,
+                    Event::Market {
+                        event,
+                        source_at_ms: received_at_ms,
+                        fills: result.fills,
+                        execution_reports: Some(result.execution_reports),
+                        pnl_usd: engine.total_pnl_usd(),
+                        processing_error: result.error,
+                    },
+                )?;
+            }
+        }
+        assert_eq!(sides, [OrderSide::Buy, OrderSide::Sell, OrderSide::Buy]);
+        engine.finish_shadow_session_at("completed", kickoff + 4_000);
+        let path = writer.finish(Summary::from_engine(&engine, false, 0, sides.len() as u64)?)?;
+        replay(&path)?;
+        fs::remove_dir_all(temp)?;
+        Ok(())
+    }
     #[test]
     fn replays_fills_and_rejects_a_truncated_timeline() -> BundleResult<()> {
         let now = 1_000_000;

@@ -2,11 +2,12 @@ use crate::sports::TrackedGame;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use strathub_core::{
-    ExecutionSimulator, LiquidityRole, OrderBook, OrderIntent, OrderSide, Outcome, Venue,
+    ExecutionSimulator, LiquidityRole, OrderBook, OrderIntent, OrderSide, Outcome, Price, Venue,
 };
 use strathub_feeds::game_state::{GameStatus, Sport};
 
 pub(crate) const STRATEGY_ID: &str = "nfl_fair_value";
+pub(crate) const IN_GAME_ID: &str = "nfl_in_game";
 const CONTRACTS: f64 = 5.0;
 const MIN_EDGE: f64 = 0.02;
 const MAX_SCORE_AGE_MS: i64 = 30_000;
@@ -30,14 +31,16 @@ pub(crate) struct Candidate {
 }
 
 pub(crate) struct NflFair {
+    pub id: &'static str,
     pub paper_fills: bool,
     pub enabled: bool,
-    pending: BTreeMap<Instrument, (i64, f64)>,
+    pending: BTreeMap<Instrument, (i64, Price, OrderSide)>,
 }
 
 impl NflFair {
-    pub fn new(paper_fills: bool) -> Self {
+    pub fn new(id: &'static str, paper_fills: bool) -> Self {
         Self {
+            id,
             paper_fills,
             enabled: true,
             pending: BTreeMap::new(),
@@ -46,8 +49,13 @@ impl NflFair {
 
     pub(crate) fn summary(&self) -> crate::StrategySummary {
         crate::StrategySummary {
-            id: STRATEGY_ID.to_string(),
-            name: "NFL Fair Value".to_string(),
+            id: self.id.to_string(),
+            name: if self.id == IN_GAME_ID {
+                "NFL In-Game"
+            } else {
+                "NFL Fair Value"
+            }
+            .to_string(),
             enabled: self.enabled,
             shadow_only: true,
             routing_hold: None,
@@ -98,7 +106,10 @@ impl NflFair {
     pub fn order(&mut self, input: &Inputs<'_>, tick: &OrderBook) -> Vec<OrderIntent> {
         let now = input.now_ms;
         self.pending
-            .retain(|_, (due, _)| now.saturating_sub(*due).max(0) as u64 <= input.max_age_ms);
+            .retain(|_, (due, _, _)| now.saturating_sub(*due).max(0) as u64 <= input.max_age_ms);
+        if self.id == IN_GAME_ID {
+            return self.in_game_order(input, tick).into_iter().collect();
+        }
         let mut orders = Vec::new();
         for row in Self::rank(input).into_iter().filter(|row| {
             row.venue == tick.venue
@@ -110,8 +121,10 @@ impl NflFair {
                 self.pending.remove(&key);
                 continue;
             }
-            let Some(ask) = row.ask else { continue };
-            if let Some(&(due, limit)) = self.pending.get(&key) {
+            let Some(ask) = row.ask.and_then(|ask| Price::new(ask).ok()) else {
+                continue;
+            };
+            if let Some(&(due, limit, _)) = self.pending.get(&key) {
                 if now < due {
                     continue;
                 }
@@ -124,7 +137,7 @@ impl NflFair {
                         row.outcome,
                         OrderSide::Buy,
                         CONTRACTS,
-                        strathub_core::Price::new(ask).ok(),
+                        Some(ask),
                         if row.fair_source == Some("draftkings") {
                             "NFL fair value (DraftKings pregame prior)"
                         } else {
@@ -139,10 +152,102 @@ impl NflFair {
                 .ok()
                 .and_then(|delay| now.checked_add(delay))
             {
-                self.pending.insert(key, (due, ask));
+                self.pending.insert(key, (due, ask, OrderSide::Buy));
             }
         }
         orders
+    }
+
+    fn in_game_order(&mut self, input: &Inputs<'_>, tick: &OrderBook) -> Option<OrderIntent> {
+        let game = input.games.iter().find(|game| {
+            game.pair.sport == Sport::Nfl && matches_game_market(game, tick.venue, &tick.market_id)
+        })?;
+        let held = input
+            .simulator
+            .ledger()
+            .positions_for_strategy(IN_GAME_ID)
+            .into_iter()
+            .find(|position| {
+                position.quantity > 0.0
+                    && matches_game_market(game, position.key.venue, &position.key.market_id)
+            });
+
+        let outcomes: &[Outcome] = if tick.venue == Venue::Kalshi && tick.outcome == Outcome::Yes {
+            &[Outcome::Yes, Outcome::No]
+        } else {
+            std::slice::from_ref(&tick.outcome)
+        };
+        let mut ready = Vec::new();
+        for &outcome in outcomes {
+            let key = (tick.venue, tick.market_id.clone(), outcome);
+            let proposal = if let Some(position) = held {
+                (position.key.venue == tick.venue && position.key.outcome == outcome)
+                    .then_some((OrderSide::Sell, position.quantity))
+            } else {
+                Some((OrderSide::Buy, CONTRACTS))
+            };
+            let Some((side, quantity, price, advantage, has_prior)) =
+                proposal.and_then(|(side, quantity)| {
+                    in_game_signal(input, game, &key, side, quantity).map(
+                        |(price, advantage, has_prior)| {
+                            (side, quantity, price, advantage, has_prior)
+                        },
+                    )
+                })
+            else {
+                self.pending.remove(&key);
+                continue;
+            };
+            let now = input.now_ms;
+            let Some(&(due, limit, _)) = self.pending.get(&key).filter(|pending| pending.2 == side)
+            else {
+                let delay = i64::try_from(input.delay_ms).ok()?;
+                self.pending
+                    .insert(key, (now.checked_add(delay)?, price, side));
+                continue;
+            };
+            if now >= due {
+                self.pending.remove(&key);
+                if (side == OrderSide::Buy && price <= limit)
+                    || (side == OrderSide::Sell && price >= limit)
+                {
+                    let reason = match (side, has_prior) {
+                        (OrderSide::Buy, true) => "NFL in-game entry: scoreboard + pregame prior",
+                        (OrderSide::Buy, false) => "NFL in-game entry: scoreboard only",
+                        (OrderSide::Sell, true) => {
+                            "NFL in-game exit: net bid above fair (scoreboard + pregame prior)"
+                        }
+                        (OrderSide::Sell, false) => {
+                            "NFL in-game exit: net bid above fair (scoreboard only)"
+                        }
+                    };
+                    ready.push((
+                        advantage,
+                        OrderIntent::new(
+                            IN_GAME_ID,
+                            key.0,
+                            &key.1,
+                            key.2,
+                            side,
+                            quantity,
+                            Some(price),
+                            reason,
+                        )
+                        .ok()?,
+                    ));
+                }
+            }
+        }
+        let order = ready
+            .into_iter()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, order)| order);
+        if order.is_some() {
+            // A later decision for this game needs its own execution-delay window.
+            self.pending
+                .retain(|(venue, market, _), _| !matches_game_market(game, *venue, market));
+        }
+        order
     }
 }
 
@@ -154,6 +259,76 @@ pub(crate) struct Inputs<'a> {
     pub delay_ms: u64,
     pub max_age_ms: u64,
     pub slippage_bps: f64,
+}
+
+fn matches_game_market(game: &TrackedGame, venue: Venue, market: &str) -> bool {
+    market
+        == match venue {
+            Venue::Kalshi => &game.pair.kalshi_market_id,
+            Venue::Polymarket => &game.pair.polymarket_market_id,
+        }
+}
+
+fn in_game_signal(
+    input: &Inputs<'_>,
+    game: &TrackedGame,
+    key: &Instrument,
+    side: OrderSide,
+    quantity: f64,
+) -> Option<(Price, f64, bool)> {
+    let state = game.state.as_ref()?;
+    let score_age = input.now_ms.saturating_sub(state.observed_at_ms);
+    if !matches!(state.status, GameStatus::InProgress)
+        || !(0..=MAX_SCORE_AGE_MS).contains(&score_age)
+    {
+        return None;
+    }
+    let (score_logit, remaining_fraction) = regulation_score(state)?;
+    let prior = game
+        .nfl_kickoff_prior
+        .as_ref()
+        .filter(|quote| quote.received_at_ms <= input.now_ms);
+    let prior_logit = prior.map_or(0.0, |quote| {
+        let p = quote.home_probability.clamp(0.01, 0.99);
+        (p / (1.0 - p)).ln()
+    });
+    let home = probability_from_logit(score_logit + prior_logit * remaining_fraction);
+    let fair = outcome_fair(game, key.2, home);
+    let complementary;
+    let book = if let Some(book) = input.books.get(key) {
+        book
+    } else if key.0 == Venue::Kalshi && key.2 == Outcome::No {
+        complementary = input
+            .books
+            .get(&(key.0, key.1.clone(), Outcome::Yes))?
+            .complement_book();
+        &complementary
+    } else {
+        return None;
+    };
+    let age = input.now_ms.saturating_sub(book.timestamp_ms);
+    if age < 0 || (age as u64).saturating_add(input.delay_ms) > input.max_age_ms {
+        return None;
+    }
+    let level = match side {
+        OrderSide::Buy => book.best_ask(),
+        OrderSide::Sell => book.best_bid(),
+    }?;
+    if level.size < quantity {
+        return None;
+    }
+    let fee = input.simulator.fee_schedule(key.0).calculate_fee(
+        LiquidityRole::Taker,
+        level.price,
+        quantity,
+    ) / quantity;
+    let slippage = level.price.value() * input.slippage_bps / 10_000.0;
+    let advantage = match side {
+        OrderSide::Buy => fair - level.price.value(),
+        OrderSide::Sell => level.price.value() - fair,
+    } - fee
+        - slippage;
+    (advantage >= MIN_EDGE).then_some((level.price, advantage, prior.is_some()))
 }
 
 fn evaluate(
@@ -258,26 +433,42 @@ fn fair_value(
             None => (0.5, "equal_teams", state.observed_at_ms),
         },
         GameStatus::InProgress => {
-            let period = state.period?;
-            let clock = state.clock_seconds?;
-            if !(1..=4).contains(&period) || (period == 4 && clock == 0) {
-                return None;
-            }
-            let remaining = f64::from(u32::from(4 - period) * 900 + clock);
-            let score_diff = f64::from(state.home_score?) - f64::from(state.away_score?);
-            let scale = 3.0 + 6.0 * (remaining / 3600.0).sqrt();
-            let probability = (1.0 / (1.0 + (-score_diff / scale).exp())).clamp(0.01, 0.99);
-            (probability, "scoreboard", state.observed_at_ms)
+            let (logit, _) = regulation_score(state)?;
+            (
+                probability_from_logit(logit),
+                "scoreboard",
+                state.observed_at_ms,
+            )
         }
         _ => return None,
     };
+    Some((outcome_fair(game, outcome, home_fair), source, source_at_ms))
+}
+
+fn regulation_score(state: &strathub_feeds::game_state::GameState) -> Option<(f64, f64)> {
+    let period = state.period?;
+    let clock = state.clock_seconds?;
+    if !(1..=4).contains(&period) || (period == 4 && clock == 0) {
+        return None;
+    }
+    let remaining = f64::from(u32::from(4 - period) * 900 + clock);
+    let score_diff = f64::from(state.home_score?) - f64::from(state.away_score?);
+    let remaining_fraction = (remaining / 3600.0).sqrt();
+    let scale = 3.0 + 6.0 * remaining_fraction;
+    Some((score_diff / scale, remaining_fraction))
+}
+
+fn probability_from_logit(logit: f64) -> f64 {
+    (1.0 / (1.0 + (-logit).exp())).clamp(0.01, 0.99)
+}
+
+fn outcome_fair(game: &TrackedGame, outcome: Outcome, home_fair: f64) -> f64 {
     let is_home = game.pair.kalshi_yes_team == game.pair.home_team;
-    let probability = if is_home == (outcome == Outcome::Yes) {
+    if is_home == (outcome == Outcome::Yes) {
         home_fair
     } else {
         1.0 - home_fair
-    };
-    Some((probability, source, source_at_ms))
+    }
 }
 
 #[cfg(test)]
@@ -332,7 +523,7 @@ mod tests {
             max_age_ms: 1_000,
             slippage_bps: 0.0,
         };
-        let mut strategy = NflFair::new(true);
+        let mut strategy = NflFair::new(STRATEGY_ID, true);
         assert!(strategy.order(&input, &book).is_empty());
         input.now_ms += 249;
         assert!(strategy.order(&input, &book).is_empty());

@@ -200,6 +200,32 @@ another usable quote at the same price or better after the execution delay.
 The strategy opens at most one paper position per game. Session PnL uses market
 marks. The scoreboard does not settle positions.
 
+### NFL in-game paper strategy
+
+Start shortly before kickoff and leave time for the full game:
+
+```sh
+cargo run -p strathub-cli -- shadow --sports nfl --strategies nfl-in-game --duration-minutes 240
+```
+
+NFL In-Game is opt-in. It uses up to five contracts and one open position
+per game for this strategy. During regulation it buys when fair value exceeds
+the ask by at least 2¢ per contract after estimated fees and slippage. It sells
+when the net executable bid exceeds the fair value of holding by the same
+margin. A close frees the game for another entry. Both sides recheck the signal
+and price after the execution delay, using fresh quotes and scoreboard state.
+
+With `--sportsbook-prior` and `ODDS_API_KEY`, the strategy carries the last
+usable pregame moneyline into regulation and reduces its weight as time runs
+out. Without a usable prior, it uses score and clock. The optional prior
+uses pregame data. Live venue books drive execution. Overtime is outside this
+policy, and positions still held can settle through the existing venue feed.
+
+To evaluate it, capture full games, then run `audit-run` and `replay-run` on the
+bundle. Use `compare-signals` on bundles with matched sportsbook observations to
+measure how that prior changes trades and PnL. Compare the results across
+held-out games and include fees, unresolved positions, and quote gaps.
+
 ### Compare paper exits
 
 During a shadow session, the dashboard estimates what selling all open contracts

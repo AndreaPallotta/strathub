@@ -78,6 +78,7 @@ enum ShadowMode {
 enum ShadowStrategy {
     MeanReversion,
     NflFairValue,
+    NflInGame,
 }
 
 impl From<CliOutcome> for Outcome {
@@ -511,6 +512,7 @@ async fn run_shadow(
     sports: Vec<Sport>,
     max_games: u8,
     nfl_fair_value: bool,
+    nfl_in_game: bool,
     mean_reversion: Option<bool>,
     headless: bool,
     nfl_paper_fills: bool,
@@ -529,17 +531,15 @@ async fn run_shadow(
     if duration_minutes == 0 {
         return Err("--duration-minutes must be greater than zero".into());
     }
-    if nfl_fair_value && !sports.contains(&Sport::Nfl) {
-        return Err(
-            "--nfl-fair-value currently supports NFL only; omit it or select only NFL".into(),
-        );
+    if (nfl_fair_value || nfl_in_game) && !sports.contains(&Sport::Nfl) {
+        return Err("NFL strategies require NFL discovery. Include nfl in --sports.".into());
     }
     if !slippage_bps.is_finite() || slippage_bps < 0.0 || slippage_bps > 10_000.0 {
         return Err("--slippage-bps must be between 0 and 10000".into());
     }
 
-    if sportsbook_prior && !nfl_fair_value {
-        return Err("--sportsbook-prior requires the NFL fair-value strategy".into());
+    if sportsbook_prior && !(nfl_fair_value || nfl_in_game) {
+        return Err("--sportsbook-prior requires an NFL strategy".into());
     }
     let started_at = chrono::Utc::now();
     let output = record_to.unwrap_or_else(|| {
@@ -592,6 +592,7 @@ async fn run_shadow(
             fair_value: nfl_fair_value,
             paper_fills: nfl_paper_fills,
             mean_reversion,
+            in_game: nfl_in_game,
         }
     };
     if output.try_exists().map_err(|error| error.to_string())? {
@@ -1487,6 +1488,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 sports,
                 max_games,
                 selected_nfl || (!explicit && (nfl_fair_value || preset_nfl)),
+                strategies.contains(&ShadowStrategy::NflInGame),
                 selected_mm,
                 headless,
                 selected_nfl || (!explicit && (nfl_paper_fills || preset_nfl)),
@@ -1904,6 +1906,29 @@ mod tests {
                 ..
             }) if sports == vec![CliSport::Nba, CliSport::Nhl, CliSport::Mls]
         ));
+    }
+
+    #[tokio::test]
+    async fn in_game_strategy_requires_nfl_discovery() {
+        let args = |sports| {
+            Cli::try_parse_from([
+                "strathub",
+                "shadow",
+                "--sports",
+                sports,
+                "--strategies",
+                "nfl-in-game",
+                "--sportsbook-prior",
+            ])
+            .unwrap()
+        };
+        assert!(matches!(
+            args("nfl").command,
+            Some(Command::Shadow { strategies, sportsbook_prior: true, .. })
+                if strategies == vec![ShadowStrategy::NflInGame]
+        ));
+        let error = run_cli(args("nba")).await.unwrap_err();
+        assert!(error.contains("NFL strategies require NFL discovery"));
     }
 
     #[test]
