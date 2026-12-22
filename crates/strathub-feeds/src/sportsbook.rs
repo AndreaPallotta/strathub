@@ -1,6 +1,10 @@
 use crate::{game_state::Sport, nfl_discovery::label_team, FeedError};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 pub const SPORTSBOOK_MAX_AGE_MS: i64 = 300_000;
@@ -39,6 +43,7 @@ impl SportsbookQuote {
 pub struct SportsbookClient {
     http: reqwest::Client,
     key: String,
+    quota_exhausted: Arc<AtomicBool>,
 }
 
 impl SportsbookClient {
@@ -53,13 +58,28 @@ impl SportsbookClient {
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| FeedError::Http("cannot initialize sportsbook client".into()))?;
-        Ok(Self { http, key })
+        Ok(Self {
+            http,
+            key,
+            quota_exhausted: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn quota_exhausted(&self) -> bool {
+        self.quota_exhausted.load(Ordering::Relaxed)
     }
 
     pub async fn nfl_moneylines(&self) -> Result<Vec<SportsbookQuote>, FeedError> {
+        self.nfl_moneylines_at(NFL_ODDS_URL).await
+    }
+
+    async fn nfl_moneylines_at(&self, url: &str) -> Result<Vec<SportsbookQuote>, FeedError> {
+        if self.quota_exhausted() {
+            return Err(FeedError::SportsbookQuotaExhausted);
+        }
         let response = self
             .http
-            .get(NFL_ODDS_URL)
+            .get(url)
             .query(&[
                 ("apiKey", self.key.as_str()),
                 ("bookmakers", DRAFTKINGS),
@@ -71,7 +91,25 @@ impl SportsbookClient {
             .await
             .map_err(|_| FeedError::Http("sportsbook request failed".into()))?;
         let status = response.status();
+        let remaining = response
+            .headers()
+            .get("x-requests-remaining")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if remaining == Some(0) {
+            self.quota_exhausted.store(true, Ordering::Relaxed);
+            return Err(FeedError::SportsbookQuotaExhausted);
+        }
         if !status.is_success() {
+            if status.is_client_error()
+                && response
+                    .json::<ApiError>()
+                    .await
+                    .is_ok_and(|error| error.error_code == "OUT_OF_USAGE_CREDITS")
+            {
+                self.quota_exhausted.store(true, Ordering::Relaxed);
+                return Err(FeedError::SportsbookQuotaExhausted);
+            }
             // Never log the request URL, headers, body, or the provider's error message.
             return Err(FeedError::Http(format!("sportsbook returned {status}")));
         }
@@ -85,6 +123,11 @@ impl SportsbookClient {
             .filter_map(|event| event.normalize(received_at))
             .collect())
     }
+}
+
+#[derive(Deserialize)]
+struct ApiError {
+    error_code: String,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +214,64 @@ impl ApiEvent {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn credit_exhaustion_stops_all_clones_and_429_still_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn respond(status: &str, quota_header: &str, body: &str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{quota_header}Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            format!("http://{addr}/odds")
+        }
+
+        for (status, header, body) in [
+            (
+                "401 Unauthorized",
+                "",
+                r#"{"error_code":"OUT_OF_USAGE_CREDITS"}"#,
+            ),
+            ("200 OK", "x-requests-remaining: 0\r\n", "[]"),
+        ] {
+            let client = SportsbookClient::new("fixture".into()).unwrap();
+            let replacement = client.clone();
+            let url = respond(status, header, body).await;
+            assert_eq!(
+                client.nfl_moneylines_at(&url).await,
+                Err(FeedError::SportsbookQuotaExhausted)
+            );
+            assert!(replacement.quota_exhausted());
+            assert_eq!(
+                replacement.nfl_moneylines_at("unused").await,
+                Err(FeedError::SportsbookQuotaExhausted)
+            );
+        }
+
+        let client = SportsbookClient::new("fixture".into()).unwrap();
+        let url = respond(
+            "429 Too Many Requests",
+            "",
+            r#"{"error_code":"EXCEEDED_FREQ_LIMIT"}"#,
+        )
+        .await;
+        assert!(matches!(
+            client.nfl_moneylines_at(&url).await,
+            Err(FeedError::Http(_))
+        ));
+        assert!(!client.quota_exhausted());
+        let url = respond("200 OK", "x-requests-remaining: 10\r\n", "[]").await;
+        assert!(client.nfl_moneylines_at(&url).await.unwrap().is_empty());
+    }
+
     use super::*;
 
     #[test]
