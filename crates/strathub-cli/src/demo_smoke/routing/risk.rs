@@ -209,3 +209,6 @@ fn fixed(value: &str, decimals: u32) -> Option<i64> {
     };
     cents.checked_add(fraction * 10_i64.pow(decimals - fractional.len() as u32))
 }
+
+#[cfg(test)]
+mod tests;

@@ -274,3 +274,6 @@ fn halt_error<T>(safety: &Safety, error: impl std::fmt::Display) -> Result<T, St
         Err(halt) => Err(format!("{error}. Could not persist the demo halt: {halt}.")),
     }
 }
+
+#[cfg(test)]
+mod tests;
