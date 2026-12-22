@@ -35,6 +35,7 @@ impl SportsbookQuote {
 }
 
 /// Public data client with an opt-in key supplied by the caller's environment.
+#[derive(Clone)]
 pub struct SportsbookClient {
     http: reqwest::Client,
     key: String,
