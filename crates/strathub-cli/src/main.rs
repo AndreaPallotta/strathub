@@ -679,6 +679,7 @@ async fn run_shadow(
             paper_fills: nfl_paper_fills,
             mean_reversion,
             in_game: nfl_in_game,
+            nfl_require_pregame_prior: true,
         }
     };
     if output.try_exists().map_err(|error| error.to_string())? {

@@ -208,8 +208,8 @@ Use `--sportsbook-prior` with `--mode nfl-paper` to opt in to an NFL
 pregame prior from DraftKings via [The Odds API](https://the-odds-api.com/liveapi/guides/v4/).
 Set `ODDS_API_KEY` in your local environment before running. The session polls
 once a minute until the tracked NFL kickoffs. It uses complete two-outcome
-moneylines observed in the last five minutes and falls back to the equal-team
-prior when a quote is missing, stale, or ambiguous. In-game fair value continues
+moneylines observed in the last five minutes and waits for a valid prior when a
+quote is missing, stale, or ambiguous. In-game fair value continues
 to use the scoreboard. Capture files include source and receipt timestamps and
 normalized probabilities. If The Odds API reports exhausted credits, the
 session stops polling, clears the sportsbook prior, and skips new pregame NFL
@@ -228,7 +228,9 @@ the replay sees the sportsbook observations. It reports mark-to-market PnL,
 fees and fill counts for both runs. Use held-out game results for evaluation
 across sessions.
 
-The initial fair-value model assumes equally strong teams before kickoff. During
+New sports shadow runs require a usable sportsbook prior for pregame NFL
+Fair Value entries. With no qualifying prior, the strategy waits for
+regulation. Older recorded bundles retain their original pregame policy. During
 regulation it applies a logistic curve to the score margin, scaled by
 `3 + 6 × sqrt(seconds remaining / 3600)`. It treats the outcomes as complements
 and does not model tie probability, possession, or team strength. It skips

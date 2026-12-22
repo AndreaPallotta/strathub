@@ -57,6 +57,7 @@ struct EngineInner {
     shadow_exits: VecDeque<ShadowExitSample>,
     tracked_games: Vec<TrackedGame>,
     sportsbook_quota_exhausted: bool,
+    nfl_require_pregame_prior: bool,
     finished_sports_games: BTreeSet<(strathub_feeds::Sport, String)>,
     nfl_venue_local_exits: bool,
     nfl_strategies: BTreeMap<&'static str, NflFair>,
@@ -316,6 +317,7 @@ impl EngineHandle {
                 shadow_exits: VecDeque::new(),
                 tracked_games: Vec::new(),
                 sportsbook_quota_exhausted: false,
+                nfl_require_pregame_prior: false,
                 finished_sports_games: BTreeSet::new(),
                 nfl_venue_local_exits: false,
                 nfl_strategies: BTreeMap::new(),
@@ -396,6 +398,14 @@ impl EngineHandle {
         );
     }
 
+    /// Requires independently sourced team strength for new pregame entries.
+    pub fn require_nfl_pregame_prior(&self) {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .nfl_require_pregame_prior = true;
+    }
+
     pub(crate) fn nfl_candidates(&self) -> Option<(bool, bool, Vec<Candidate>)> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
         let strategy = inner.nfl_strategies.get(STRATEGY_ID)?;
@@ -408,6 +418,7 @@ impl EngineHandle {
             max_age_ms: inner.shadow_max_quote_age_ms,
             slippage_bps: inner.shadow_slippage_bps,
             sportsbook_quota_exhausted: inner.sportsbook_quota_exhausted,
+            require_pregame_prior: inner.nfl_require_pregame_prior,
         };
         Some((
             strategy.enabled,
@@ -1218,6 +1229,7 @@ impl EngineHandle {
                                 max_age_ms: inner.shadow_max_quote_age_ms,
                                 slippage_bps: inner.shadow_slippage_bps,
                                 sportsbook_quota_exhausted: inner.sportsbook_quota_exhausted,
+                                require_pregame_prior: inner.nfl_require_pregame_prior,
                             };
                             intents.extend(nfl.order(&inputs, &book));
                         }

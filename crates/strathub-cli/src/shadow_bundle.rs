@@ -35,6 +35,8 @@ pub(crate) enum Markets {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mean_reversion: Option<bool>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nfl_require_pregame_prior: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_game: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rolling: Option<RollingDiscovery>,
@@ -69,6 +71,15 @@ impl Markets {
                 let engine = EngineHandle::new(config)?;
                 if *fair_value {
                     engine.enable_nfl_fair_value(*paper_fills);
+                    if matches!(
+                        self,
+                        Self::Sports {
+                            nfl_require_pregame_prior: true,
+                            ..
+                        }
+                    ) {
+                        engine.require_nfl_pregame_prior();
+                    }
                 }
                 if matches!(self, Self::Sports { in_game: true, .. }) {
                     engine.enable_nfl_in_game();
@@ -970,7 +981,7 @@ mod tests {
     fn compares_sportsbook_and_scoreboard_on_the_same_inputs() -> BundleResult<()> {
         let now = 1_000_000;
         let kickoff = now + 60_000;
-        let pair = serde_json::from_value(serde_json::json!({
+        let pair = serde_json::from_value::<SportsMarketPair>(serde_json::json!({
             "event_key": "fixture",
             "away_team": "NYJ",
             "home_team": "BUF",
@@ -998,11 +1009,13 @@ mod tests {
             slippage_bps: 0.0,
             kalshi_poll_interval_ms: 1_000,
             sportsbook_prior: true,
-            markets: Markets::Nfl {
-                pairs: vec![pair],
-                fair_value: true,
-                paper_fills: true,
-            },
+            markets: serde_json::from_value(serde_json::json!({
+                "type": "sports",
+                "pairs": [pair],
+                "fair_value": true,
+                "paper_fills": true,
+                "nfl_require_pregame_prior": true
+            }))?,
         };
         let temp = std::env::temp_dir().join(format!(
             "strathub-sportsbook-{}-{}",
