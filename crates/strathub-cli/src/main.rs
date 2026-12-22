@@ -3,6 +3,7 @@ use strathub_feeds::sportsbook::{SportsbookClient, SPORTSBOOK_POLL_MS};
 mod backtest_cmd;
 mod cross_venue_benchmark;
 mod exit_compare;
+mod nfl_holdout;
 mod nfl_model_benchmark;
 mod rolling_games;
 mod run_activity;
@@ -420,6 +421,12 @@ enum Command {
         train_ratio: f64,
         #[arg(long, default_value_t = 5)]
         top: usize,
+    },
+    /// Check recorded NFL coverage and extract closed paper outcomes for a holdout.
+    NflHoldoutEvidence {
+        path: PathBuf,
+        #[arg(long, default_value = "nfl_in_game")]
+        strategy: String,
     },
     /// Fit and benchmark NFL play context on a chronological holdout.
     BenchmarkNflModel { path: PathBuf },
@@ -1869,6 +1876,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             train_ratio,
             top,
         ),
+        Some(Command::NflHoldoutEvidence { path, strategy }) => {
+            nfl_holdout::report(&path, &strategy).map_err(|error| error.to_string())
+        }
         Some(Command::BenchmarkNflModel { path }) => {
             nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
         }

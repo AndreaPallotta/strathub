@@ -6,6 +6,18 @@ chronological holdout. Keep every eligible game, including games with no signals
 or fills. Record zero net PnL for a verified no-trade outcome, and use null when
 the result is unavailable.
 
+For NFL captures, extract paper outcome and coverage evidence with:
+
+```sh
+cargo run -p strathub-cli -- nfl-holdout-evidence <bundle> --strategy nfl_in_game
+```
+
+The report retains observed no-trade games and reports closed PnL only when
+subscription spans kickoff through a captured final score, both venues supplied
+fresh in-game quotes, and the strategy has no residual position. Quote counts
+measure observed activity. Review gaps and forecast checkpoints independently
+before adding rows to the frozen scorecard.
+
 Run the scorecard on a JSON export with one row per game.
 
 ```sh
