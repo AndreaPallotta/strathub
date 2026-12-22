@@ -26,6 +26,7 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut routes = BTreeMap::<String, RoutingActivity>::new();
     let mut gaps = BTreeMap::<String, u64>::new();
     let mut settlement_events = 0;
+    let mut sportsbook_quota_exhausted = false;
     let mut activity_windows = BTreeMap::<Activity, u64>::new();
     let mut strategy_windows = BTreeMap::<String, BTreeMap<Activity, u64>>::new();
     let mut last_activity = None::<ActivitySample>;
@@ -38,6 +39,7 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
             Event::Gap { source } => *gaps.entry(source).or_default() += 1,
             Event::Restart => *gaps.entry("process_restart".into()).or_default() += 1,
             Event::MarketsUpdated { .. } => subscription_changes += 1,
+            Event::SportsbookQuotaExhausted => sportsbook_quota_exhausted = true,
             Event::Activity { sample } => {
                 *activity_windows.entry(sample.status).or_default() += 1;
                 for (id, activity) in &sample.strategies {
@@ -121,6 +123,7 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         "routing_by_strategy": routes,
         "events_without_routing_reports": events_without_routing_reports,
         "settlement_events": settlement_events,
+        "sportsbook_quota_exhausted": sportsbook_quota_exhausted,
         "subscription_changes": subscription_changes,
         "activity_windows": activity_windows,
         "activity_windows_by_strategy": strategy_windows,
