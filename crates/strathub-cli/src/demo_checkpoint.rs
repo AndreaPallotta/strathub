@@ -33,6 +33,11 @@ pub(crate) fn write_new_json(
     let mut file = options.open(path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
+    sync_parent(path)?;
+    Ok(())
+}
+
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = path
@@ -41,6 +46,8 @@ pub(crate) fn write_new_json(
             .unwrap_or_else(|| Path::new("."));
         std::fs::File::open(parent)?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

@@ -241,16 +241,25 @@ impl KalshiDemoClient {
         Ok(second)
     }
 
+    /// Bind control operations to the same demo key without querying the venue.
+    pub fn owns_checkpoint(&self, checkpoint: &DemoCheckpoint) -> bool {
+        checkpoint.schema_version == 1 && checkpoint.key_fingerprint == self.key_fingerprint()
+    }
+
+    fn key_fingerprint(&self) -> [u8; 32] {
+        let mut fingerprint = [0; 32];
+        fingerprint
+            .copy_from_slice(digest::digest(&digest::SHA256, self.key_id.as_bytes()).as_ref());
+        fingerprint
+    }
+
     async fn account_state(&self) -> Result<(DemoBalance, DemoCheckpoint), FeedError> {
         let balance: DemoBalance = self.get("balance", &[("subaccount", "0")]).await?;
         let resting_orders = self.resting_orders().await?;
         let positions = self.occupied_markets().await?;
-        let mut key_fingerprint = [0; 32];
-        key_fingerprint
-            .copy_from_slice(digest::digest(&digest::SHA256, self.key_id.as_bytes()).as_ref());
         let checkpoint = DemoCheckpoint {
             schema_version: 1,
-            key_fingerprint,
+            key_fingerprint: self.key_fingerprint(),
             balance_cents: balance.balance,
             resting_orders,
             positions,
