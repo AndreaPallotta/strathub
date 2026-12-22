@@ -73,7 +73,6 @@ enum ShadowMode {
     /// Discover NFL games, rank fair value, and simulate qualifying paper entries.
     NflPaper,
     /// Discover all supported leagues and run all sports paper strategies.
-    #[value(alias = "all")]
     AllPaper,
 }
 
@@ -1907,6 +1906,7 @@ mod tests {
 
     #[test]
     fn all_paper_defaults_to_all_sports_and_honors_overrides() {
+        assert!(Cli::try_parse_from(["strathub", "shadow", "--mode", "all"]).is_err());
         let default =
             ShadowSelection::resolve(Some(ShadowMode::AllPaper), false, vec![], &[], false, false)
                 .unwrap();
@@ -1936,7 +1936,7 @@ mod tests {
             "strathub",
             "shadow",
             "--mode",
-            "all",
+            "all-paper",
             "--sports",
             "nba,nfl",
             "--strategies",
