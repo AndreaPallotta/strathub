@@ -151,6 +151,23 @@ A manual smoke attempt blocks strategy routing for the rest of that UTC day.
 After creating a strategy journal, use the guarded route command for demo orders.
 The shadow runner continues to simulate orders locally.
 
+To observe the existing mean-reversion strategy on one Kalshi demo winner book,
+start a separate signal capture. The runner uses one contract and records the
+quote, original strategy intent, stable signal ID, and eligibility decision.
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-strategy \
+  --ticker YOUR_DEMO_TICKER --journal /path/to/new-demo-signals.json
+cargo run -p strathub-cli -- kalshi-demo-strategy-replay \
+  --journal /path/to/new-demo-signals.json
+```
+
+Add `--confirm-demo` to the first command to allow a single eligible passive
+YES bid on a flat demo account. Use a new journal for each run. The guarded
+router checks the live demo book and its existing limits before submitting.
+An armed run can finish without a signal. The replay command reads the saved
+quotes and decisions offline.
+
 To test restart recovery against a flat, authenticated Kalshi demo account, use
 an open demo ticker:
 

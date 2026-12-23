@@ -84,6 +84,34 @@ pub(crate) async fn route(
     observed_at: DateTime<Utc>,
     recovery_test: bool,
 ) -> Result<String, String> {
+    route_once(
+        signal_id,
+        ticker,
+        bid_cents,
+        observed_at,
+        recovery_test,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn route_strategy(
+    signal_id: &str,
+    ticker: &str,
+    bid_cents: u8,
+    observed_at: DateTime<Utc>,
+) -> Result<String, String> {
+    route_once(signal_id, ticker, bid_cents, observed_at, false, true).await
+}
+
+async fn route_once(
+    signal_id: &str,
+    ticker: &str,
+    bid_cents: u8,
+    observed_at: DateTime<Utc>,
+    recovery_test: bool,
+    require_flat: bool,
+) -> Result<String, String> {
     if recovery_test && bid_cents != 1 {
         return Err("Demo recovery testing requires a 1-cent bid.".into());
     }
@@ -118,6 +146,11 @@ pub(crate) async fn route(
         }
         Err(error) => return halt_error(&safety, error),
     };
+    if require_flat && !baseline.is_flat_with_available_cash(0) {
+        return Err(
+            "The demo strategy runner requires a flat account without resting orders".into(),
+        );
+    }
     let quote_started = std::time::Instant::now();
     let book = match client.demo_no_bids(ticker).await {
         Ok(book) => book,

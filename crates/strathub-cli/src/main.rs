@@ -4,6 +4,7 @@ mod backtest_cmd;
 mod cross_venue_benchmark;
 mod demo_checkpoint;
 mod demo_smoke;
+mod demo_strategy;
 mod exit_compare;
 mod nfl_holdout;
 mod nfl_model_benchmark;
@@ -262,6 +263,23 @@ enum Command {
         /// Interrupt the command after a 1-cent demo bid is acknowledged so recovery can be tested.
         #[arg(long)]
         recovery_test: bool,
+    },
+    /// Observe one Kalshi demo game with mean reversion and optionally route one signal.
+    KalshiDemoStrategy {
+        #[arg(long)]
+        ticker: String,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(2..=60))]
+        samples: u8,
+        /// Allow one guarded demo submission if the strategy produces an eligible signal.
+        #[arg(long)]
+        confirm_demo: bool,
+    },
+    /// Replay the signal decisions from a demo strategy journal offline.
+    KalshiDemoStrategyReplay {
+        #[arg(long)]
+        journal: PathBuf,
     },
     /// Persistently stop demo submissions and cancel the recorded smoke order.
     KalshiDemoHalt,
@@ -1755,6 +1773,13 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             confirm_demo: _,
             recovery_test,
         }) => demo_smoke::route(&signal_id, &ticker, bid_cents, observed_at, recovery_test).await,
+        Some(Command::KalshiDemoStrategy {
+            ticker,
+            journal,
+            samples,
+            confirm_demo,
+        }) => demo_strategy::run(&ticker, &journal, samples, confirm_demo).await,
+        Some(Command::KalshiDemoStrategyReplay { journal }) => demo_strategy::replay(&journal),
         Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
         None | Some(Command::Version) => Ok(format_version()),

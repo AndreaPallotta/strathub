@@ -70,7 +70,6 @@ fn validate_token(value: &str) -> Result<(), FeedError> {
 impl KalshiDemoClient {
     /// Return NO bids whose complementary prices form the YES ask side.
     pub async fn demo_no_bids(&self, ticker: &str) -> Result<Vec<(String, String)>, FeedError> {
-        validate_token(ticker)?;
         #[derive(Deserialize)]
         struct BookResponse {
             orderbook_fp: Book,
@@ -79,6 +78,25 @@ impl KalshiDemoClient {
         struct Book {
             no_dollars: Vec<(String, String)>,
         }
+        let body = self.demo_book_body(ticker).await?;
+        let response: BookResponse = serde_json::from_str(&body)
+            .map_err(|_| FeedError::Json("invalid Kalshi demo orderbook".into()))?;
+        Ok(response.orderbook_fp.no_dollars)
+    }
+
+    /// Read the demo YES book using the same normalization as the paper feed.
+    pub async fn demo_orderbook(
+        &self,
+        ticker: &str,
+    ) -> Result<strathub_core::OrderBook, FeedError> {
+        let observed_at_ms = chrono::Utc::now().timestamp_millis();
+        let body = self.demo_book_body(ticker).await?;
+        crate::parse_orderbook_response(ticker, &body, observed_at_ms)
+            .map_err(|_| FeedError::InvalidPayload("invalid Kalshi demo orderbook".into()))
+    }
+
+    async fn demo_book_body(&self, ticker: &str) -> Result<String, FeedError> {
+        validate_token(ticker)?;
         let response = self
             .http
             .get(format!(
@@ -95,11 +113,10 @@ impl KalshiDemoClient {
                 response.status()
             )));
         }
-        let response: BookResponse = response
-            .json()
+        response
+            .text()
             .await
-            .map_err(|_| FeedError::Json("invalid Kalshi demo orderbook".into()))?;
-        Ok(response.orderbook_fp.no_dollars)
+            .map_err(|_| FeedError::Http("could not read Kalshi demo orderbook".into()))
     }
 
     /// Place one post-only YES bid for at most five cents with a short venue expiry.
