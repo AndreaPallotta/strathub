@@ -1,0 +1,314 @@
+use crate::{demo_checkpoint::write_new_json, demo_smoke};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{path::Path, time::Duration};
+use strathub_core::{
+    AccountLedger, FeeSchedule, MeanReversionMmStrategy, OrderBook, OrderIntent, OrderSide,
+    Outcome, Strategy, StrategyContext, StrategyParams, Venue,
+};
+use strathub_feeds::Sport;
+
+const STRATEGY: &str = "mean_reversion_mm";
+const MAX_QUOTE_AGE_MS: i64 = 5_000;
+
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    version: u32,
+    session_id: String,
+    strategy: String,
+    league: Sport,
+    ticker: String,
+    samples: Vec<Sample>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sample {
+    received_at_ms: i64,
+    book: OrderBook,
+    decision: Decision,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Decision {
+    signal_id: String,
+    intent: Option<OrderIntent>,
+    bid_cents: Option<u8>,
+    reason: String,
+}
+
+struct Evaluation {
+    strategy: MeanReversionMmStrategy,
+    ledger: AccountLedger,
+}
+
+impl Evaluation {
+    fn new() -> Result<Self, String> {
+        let params = StrategyParams::new().with_param("order_size", 1.0);
+        Ok(Self {
+            strategy: MeanReversionMmStrategy::new(STRATEGY, params)
+                .map_err(|error| error.to_string())?,
+            // This runner only handles one entry from a flat account. All
+            // actual balance, position and loss checks are in the demo router.
+            ledger: AccountLedger::new(100.0, 1.0).map_err(|error| error.to_string())?,
+        })
+    }
+
+    fn evaluate(
+        &mut self,
+        book: &OrderBook,
+        ticker: &str,
+        now: i64,
+        signal_id: String,
+    ) -> Decision {
+        let reject = |reason: &str| Decision {
+            signal_id: signal_id.clone(),
+            intent: None,
+            bid_cents: None,
+            reason: reason.into(),
+        };
+        if book.venue != Venue::Kalshi || book.outcome != Outcome::Yes || book.market_id != ticker {
+            return reject("demo book identity does not match the selected YES contract");
+        }
+        if !(0..=MAX_QUOTE_AGE_MS).contains(&now.saturating_sub(book.timestamp_ms)) {
+            return reject("demo book is stale or future-dated");
+        }
+        let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) else {
+            return reject("demo book has no two-sided quote");
+        };
+        if bid.price.value() >= ask.price.value() || bid.size < 1.0 || ask.size < 1.0 {
+            return reject("demo quote is crossed or has less than one contract of depth");
+        }
+        let context = StrategyContext {
+            ledger: &self.ledger,
+            now_ms: now,
+            kill_switch_triggered: false,
+            fee_kalshi: FeeSchedule::kalshi_default(),
+            fee_polymarket: FeeSchedule::polymarket_default(),
+        };
+        let Some(intent) = self.strategy.on_tick(&context, book).into_iter().next() else {
+            return reject("strategy produced no signal");
+        };
+        let passive_cents = (bid.price.value() * 100.0 + 1e-8).floor() as u8;
+        let supported = intent.strategy_id == STRATEGY
+            && intent.venue == Venue::Kalshi
+            && intent.market_id == ticker
+            && intent.outcome == Outcome::Yes
+            && intent.side == OrderSide::Buy
+            && intent.quantity == 1.0
+            && (1..=99).contains(&passive_cents)
+            && intent
+                .limit_price
+                .is_some_and(|limit| f64::from(passive_cents) / 100.0 <= limit.value());
+        Decision {
+            signal_id,
+            intent: Some(intent),
+            bid_cents: supported.then_some(passive_cents),
+            reason: if supported {
+                "eligible passive demo bid"
+            } else {
+                "unsupported demo intent"
+            }
+            .into(),
+        }
+    }
+}
+
+fn league_for(ticker: &str) -> Result<Sport, String> {
+    let valid = !ticker.is_empty()
+        && ticker.len() <= 40
+        && ticker
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-');
+    if valid {
+        if let Some((series, _)) = ticker.split_once('-') {
+            if let Some(league) = Sport::ALL
+                .into_iter()
+                .find(|league| league.kalshi_game_series() == series)
+            {
+                return Ok(league);
+            }
+        }
+    }
+    Err("Use an exact Kalshi demo sports game ticker from a supported winner series".into())
+}
+
+pub(crate) async fn run(
+    ticker: &str,
+    path: &Path,
+    count: u8,
+    armed: bool,
+) -> Result<String, String> {
+    let league = league_for(ticker)?;
+    if path.try_exists().map_err(|error| error.to_string())? {
+        return Err("Demo signal journal already exists. Use replay to inspect it.".into());
+    }
+    let client = demo_smoke::client_from_env()?;
+    if armed {
+        let account = client
+            .check_account()
+            .await
+            .map_err(|error| error.to_string())?;
+        if account.resting_orders != 0 || account.occupied_markets != 0 {
+            return Err(
+                "The demo strategy runner requires a flat account without resting orders".into(),
+            );
+        }
+    }
+    let mut evaluator = Evaluation::new()?;
+    let session_id = format!(
+        "mm-{}-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .ok_or("invalid system clock")?,
+        std::process::id()
+    );
+    let mut journal = Journal {
+        version: 1,
+        session_id,
+        strategy: STRATEGY.into(),
+        league,
+        ticker: ticker.into(),
+        samples: Vec::with_capacity(usize::from(count)),
+    };
+    let mut failure = None;
+    for index in 0..count {
+        let book = match client.demo_orderbook(ticker).await {
+            Ok(book) => book,
+            Err(error) => {
+                failure = Some(error.to_string());
+                break;
+            }
+        };
+        let received_at_ms = Utc::now().timestamp_millis();
+        let id = format!("{}-{index}", journal.session_id);
+        let decision = evaluator.evaluate(&book, ticker, received_at_ms, id);
+        let eligible = decision.bid_cents.is_some();
+        journal.samples.push(Sample {
+            received_at_ms,
+            book,
+            decision,
+        });
+        if eligible {
+            break;
+        }
+        if index + 1 < count {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    write_new_json(path, &journal).map_err(|error| error.to_string())?;
+    if let Some(error) = failure {
+        return Err(format!(
+            "{error}. Demo quote collection stopped. Review {}.",
+            path.display()
+        ));
+    }
+    if let Some(sample) = journal.samples.last() {
+        if let Some(bid) = sample.decision.bid_cents.filter(|_| armed) {
+            let observed = DateTime::from_timestamp_millis(sample.book.timestamp_ms)
+                .ok_or("invalid demo quote timestamp")?;
+            return demo_smoke::route_strategy(&sample.decision.signal_id, ticker, bid, observed)
+                .await;
+        }
+    }
+    summary(&journal)
+}
+
+fn summary(journal: &Journal) -> Result<String, String> {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "environment": "kalshi_demo", "strategy": journal.strategy, "league": journal.league,
+        "ticker": journal.ticker, "samples": journal.samples.len(),
+        "last_decision": journal.samples.last().map(|sample| &sample.decision)
+    }))
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn replay(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let journal: Journal = serde_json::from_reader(file).map_err(|error| error.to_string())?;
+    if journal.version != 1
+        || journal.strategy != STRATEGY
+        || league_for(&journal.ticker)? != journal.league
+    {
+        return Err("Unsupported demo strategy journal or market identity".into());
+    }
+    let mut evaluator = Evaluation::new()?;
+    for (index, sample) in journal.samples.iter().enumerate() {
+        let actual = evaluator.evaluate(
+            &sample.book,
+            &journal.ticker,
+            sample.received_at_ms,
+            format!("{}-{index}", journal.session_id),
+        );
+        if actual != sample.decision {
+            return Err(format!(
+                "Demo strategy replay differs at sample {}",
+                index + 1
+            ));
+        }
+    }
+    summary(&journal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strathub_core::{Price, PriceLevel};
+
+    const TICKER: &str = "KXNCAAMBGAME-26DEC22DEMO-HOME";
+
+    fn book(bid: f64, ask: f64, timestamp: i64) -> OrderBook {
+        let level = |price| PriceLevel::new(Price::new(price).unwrap(), 5.0).unwrap();
+        OrderBook::new(
+            Venue::Kalshi,
+            TICKER,
+            Outcome::Yes,
+            timestamp,
+            vec![level(bid)],
+            vec![level(ask)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fresh_mean_reversion_signal_uses_passive_bid_and_replays() {
+        let mut evaluator = Evaluation::new().unwrap();
+        let mut journal = Journal {
+            version: 1,
+            session_id: "fixture".into(),
+            strategy: STRATEGY.into(),
+            league: Sport::NcaaBasketball,
+            ticker: TICKER.into(),
+            samples: Vec::new(),
+        };
+        for (index, (book, receipt)) in [
+            (book(0.65, 0.67, 100), 100),
+            (book(0.10, 0.12, 100), 5_101),
+            (book(0.45, 0.47, 5_102), 5_102),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let decision = evaluator.evaluate(&book, TICKER, receipt, format!("fixture-{index}"));
+            journal.samples.push(Sample {
+                received_at_ms: receipt,
+                book,
+                decision,
+            });
+        }
+        assert_eq!(journal.samples[0].decision.bid_cents, None);
+        assert!(journal.samples[1].decision.reason.contains("stale"));
+        assert_eq!(journal.samples[2].decision.bid_cents, Some(45));
+        let path = std::env::temp_dir().join(format!(
+            "strathub-demo-signal-{}-{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        write_new_json(&path, &journal).unwrap();
+        let replayed = replay(&path).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&replayed).unwrap();
+        assert_eq!(report["last_decision"]["signal_id"], "fixture-2");
+        assert!(write_new_json(&path, &journal).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(league_for("KXNCAAMBTOTAL-example").is_err());
+    }
+}
