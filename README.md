@@ -368,6 +368,43 @@ activity, including discovery with no eligible games, feed holds, risk blocks,
 and fresh data with no order attempts. Individual order attempts and outcomes
 are recorded in the bundle timeline.
 
+### Supervise a paper run on Linux
+
+Build `strathub` first, then use an exclusive local run directory. The
+supervisor starts a headless all-paper session, resumes the same bundle after
+an unexpected child exit, and runs the audit and replay once it finalizes.
+
+```sh
+python3 scripts/supervise-paper.py --binary ./target/debug/strathub \
+  --run-dir data/shadow/runner-20261223 --duration-minutes 2880
+```
+
+For a persistent systemd user service, enable lingering for the runner account
+with `loginctl enable-linger`. Save the following as
+`~/.config/systemd/user/strathub-paper.service` using your absolute paths.
+
+```ini
+[Unit]
+Description=StratHub supervised paper session
+
+[Service]
+ExecStart=/usr/bin/python3 /absolute/repo/scripts/supervise-paper.py --binary /absolute/repo/target/debug/strathub --run-dir /absolute/recordings/paper-trial
+KillMode=mixed
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` and `systemctl --user enable --now strathub-paper`.
+Check progress in the run directory's `status.json` for the heartbeat, feed
+gaps, disk usage, child exit, and final audit and replay. The dashboard listens
+on loopback. `systemctl --user stop strathub-paper` asks the child to finalize.
+To test restart recovery on a dedicated paper trial, terminate the child PID
+shown in a fresh `status.json`. The supervisor resumes its original deadline
+and journaled controls. Use a new directory for a new session. If an interrupted
+bundle cannot resume, preserve it and inspect it with `recover-run`.
+
 For a live 48-hour paper trial, start with a dedicated local recording:
 
 ```sh
