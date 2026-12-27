@@ -37,6 +37,22 @@ only needed when building the dashboard from source. Desktop installers have no
 publisher certificate or notarization configured. Update the Cargo and Tauri app
 versions to match the intended tag before releasing.
 
+Install the desktop package for your platform and open StratHub. The app starts a
+paper engine on `127.0.0.1:8766` and uses its bundled dashboard. It opens with the
+default paper strategies and waits for input. Use the CLI to run live paper
+shadow sessions. Closing StratHub stops its engine. If the port is in use, stop
+the process holding it before opening StratHub again.
+
+The app data directory contains a `datasets` folder for local replay files. On
+Linux the data directory is `~/.local/share/com.strathub.desktop` by default and
+logs live in its `logs` subdirectory. On macOS use
+`~/Library/Application Support/com.strathub.desktop` for datasets and
+`~/Library/Logs/com.strathub.desktop` for logs. On Windows use
+`%APPDATA%\com.strathub.desktop` for datasets and
+`%LOCALAPPDATA%\com.strathub.desktop\logs` for logs. Back up datasets before
+uninstalling. Close the application before installing a newer package or
+reinstalling an earlier version.
+
 ## Kalshi demo account check
 
 Generate a separate key in the [Kalshi demo environment](https://docs.kalshi.com/getting_started/demo_env)

@@ -3,9 +3,10 @@ use crate::shadow_control::ShadowControl;
 use crate::types::{BacktestJobRequest, EngineEvent, OptimizeJobRequest, TradingMode};
 use crate::webhooks::WebhookPlatform;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -344,5 +345,49 @@ pub async fn serve_on_listener_with_static(
     let index = ui_dir.join("index.html");
     let app = build_router(engine)
         .fallback_service(ServeDir::new(ui_dir).not_found_service(ServeFile::new(index)));
+    axum::serve(listener, app).await
+}
+
+/// Serves the installed dashboard and paper API on a dedicated IPv4 loopback origin.
+pub async fn serve_desktop_on_listener(
+    listener: TcpListener,
+    engine: EngineHandle,
+    ui_dir: impl AsRef<FsPath>,
+) -> Result<(), std::io::Error> {
+    let address = listener.local_addr()?;
+    if !address.ip().is_loopback() || !address.is_ipv4() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "desktop engine requires an IPv4 loopback listener",
+        ));
+    }
+    let host = address.to_string();
+    let origin = format!("http://{host}");
+    let ui_dir = ui_dir.as_ref();
+    let index = ui_dir.join("index.html");
+    let app = build_router(engine)
+        .fallback_service(ServeDir::new(ui_dir).not_found_service(ServeFile::new(index)))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let headers = request.headers();
+            let valid_host = headers
+                .get(header::HOST)
+                .is_some_and(|value| value == host.as_str());
+            let valid_origin = headers
+                .get(header::ORIGIN)
+                .is_none_or(|value| value == origin.as_str());
+            let cross_site = headers
+                .get("sec-fetch-site")
+                .is_some_and(|value| value == "cross-site");
+            async move {
+                if !valid_host || !valid_origin || cross_site {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let mut response: Response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+                response
+            }
+        }));
     axum::serve(listener, app).await
 }

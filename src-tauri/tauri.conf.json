@@ -17,7 +17,8 @@
         "height": 800,
         "resizable": true,
         "maximized": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "create": false
       }
     ],
     "security": {
@@ -41,6 +42,9 @@
     },
     "android": {
       "debugApplicationIdSuffix": ".debug"
+    },
+    "resources": {
+      "../ui/dist/": "dashboard/"
     }
   }
 }

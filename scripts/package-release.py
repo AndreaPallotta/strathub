@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Collect platform installers and package the CLI with its prebuilt dashboard."""
 
+import json
 import os
 import shutil
+import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -25,6 +28,13 @@ def main():
     if not (dashboard / "index.html").is_file():
         raise FileNotFoundError(f"Missing production dashboard at {dashboard}")
 
+    bundle_dir = Path("src-tauri/target") / target / "release/bundle"
+    version = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+    subprocess.run(
+        [sys.executable, Path(__file__).with_name("smoke-desktop.py"), bundle_dir, version],
+        check=True,
+    )
+
     assets = Path("release-assets")
     assets.mkdir(exist_ok=True)
     if executable.endswith(".exe"):
@@ -38,7 +48,6 @@ def main():
             archive.add(binary, f"{name}/{executable}")
             archive.add(dashboard, f"{name}/ui/dist")
 
-    bundle_dir = Path("src-tauri/target") / target / "release/bundle"
     for bundle in os.environ["BUNDLES"].split(","):
         suffix = INSTALLER_SUFFIXES[bundle]
         installers = sorted((bundle_dir / bundle).glob(f"*.{suffix}"))
