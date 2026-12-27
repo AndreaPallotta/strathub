@@ -125,8 +125,8 @@ export async function fetchEngineSnapshot(signal?: AbortSignal): Promise<EngineS
   return requestJson<EngineSnapshot>('/snapshot', { signal, cache: 'no-store' });
 }
 
-export async function fetchDatasets(): Promise<string[]> {
-  const res = await requestJson<{ datasets: string[] }>('/datasets');
+export async function fetchDatasets(signal?: AbortSignal): Promise<string[]> {
+  const res = await requestJson<{ datasets: string[] }>('/datasets', { signal });
   return res.datasets ?? [];
 }
 

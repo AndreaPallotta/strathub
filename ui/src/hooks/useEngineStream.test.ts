@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { fetchEngineSnapshot } from '../api/engine';
+import { fetchDatasets, fetchEngineSnapshot } from '../api/engine';
 import { useEngineStore } from '../state/engineStore';
 import type { EngineSnapshot } from '../types/engine';
 import { useEngineStream } from './useEngineStream';
@@ -71,6 +71,7 @@ it('ignores a snapshot that finishes after the socket has been replaced', async 
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('document', { addEventListener: vi.fn(), removeEventListener: vi.fn() });
   let resolveStale!: (value: EngineSnapshot) => void;
+  vi.mocked(fetchDatasets).mockResolvedValueOnce(['new-engine.ndjson']);
   const fetchSnapshot = vi.mocked(fetchEngineSnapshot);
   fetchSnapshot
     .mockReturnValueOnce(new Promise(resolve => { resolveStale = resolve; }))
@@ -90,4 +91,6 @@ it('ignores a snapshot that finishes after the socket has been replaced', async 
 
   expect(useEngineStore.getState().connectionStatus).toBe('connected');
   expect(useEngineStore.getState().eventsProcessed).toBe(80);
+  expect(useEngineStore.getState().datasets).toEqual(['new-engine.ndjson']);
+  expect(fetchDatasets).toHaveBeenCalledTimes(1);
 });

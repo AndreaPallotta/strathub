@@ -75,15 +75,6 @@ export function useEngineStream() {
 
     const store = useEngineStore.getState();
 
-    async function loadDatasets() {
-      try {
-        const datasets = await fetchDatasets();
-        if (!disposed) store.setDatasets(datasets);
-      } catch (err) {
-        if (!disposed) store.addLog(`[ws] Failed to fetch datasets: ${String(err)}`);
-      }
-    }
-
     function handleEvent(evt: DaemonWsEvent) {
       const s = useEngineStore.getState();
       switch (evt.type) {
@@ -191,6 +182,14 @@ export function useEngineStream() {
           reconnectDelay = INITIAL_RECONNECT_MS;
           store.setConnectionStatus('connected');
           store.addLog(`[ws] Connected to ${ENGINE_WS_URL}`);
+          void fetchDatasets(controller.signal).then(
+            (datasets) => {
+              if (isCurrent()) store.setDatasets(datasets);
+            },
+            (err: unknown) => {
+              if (isCurrent()) store.addLog(`[ws] Failed to fetch datasets: ${String(err)}`);
+            },
+          );
         } catch (err) {
           if (!isCurrent()) return;
           store.addLog(`[ws] Failed to fetch snapshot: ${String(err)}`);
@@ -239,7 +238,6 @@ export function useEngineStream() {
     }
 
     connect();
-    void loadDatasets();
     const activityTimer = setInterval(checkStreamActivity, STREAM_IDLE_MS / 2);
     document.addEventListener('visibilitychange', checkStreamActivity);
 
