@@ -229,8 +229,8 @@ fn calibration(games: &[&Game], protocol: &Protocol) -> Calibration {
             bin.2 += outcome;
         }
     }
-    let model_brier = (count != 0).then(|| model_sum / count as f64);
-    let baseline_brier = (count != 0).then(|| baseline_sum / count as f64);
+    let model_brier = (count != 0).then_some(model_sum / count as f64);
+    let baseline_brier = (count != 0).then_some(baseline_sum / count as f64);
     let status = if count < protocol.min_games || count < games.len() {
         Status::InsufficientData
     } else if model_sum <= baseline_sum
