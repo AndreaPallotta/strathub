@@ -33,6 +33,10 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut subscription_changes = 0;
     let mut events_without_routing_reports = 0;
     let mut attempted_orders = 0;
+    let deadline_ms = manifest
+        .started_at_ms
+        .saturating_add(i64::try_from(manifest.duration_ms).unwrap_or(i64::MAX));
+    let mut post_deadline_market_events = 0_u64;
     for entry in timeline(path)? {
         let entry = entry?;
         match entry.event {
@@ -56,6 +60,9 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
                 execution_reports,
                 ..
             } => {
+                if entry.received_at_ms >= deadline_ms {
+                    post_deadline_market_events += 1;
+                }
                 match event {
                     FeedEvent::OrderBookSnapshot(book) => {
                         let (activity, instruments) = quotes.entry(book.venue).or_default();
@@ -130,7 +137,9 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         "last_activity": last_activity,
         "elapsed_ms": elapsed_ms,
         "restart_count": restart_count,
+        "post_deadline_market_events": post_deadline_market_events,
         "completed_48h_with_restart": summary.status == "completed"
+            && post_deadline_market_events == 0
             && elapsed_ms >= 48 * 60 * 60 * 1_000
             && restart_count > 0,
         "reconstructed_account": accounting,
