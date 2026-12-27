@@ -141,6 +141,7 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
     let bundle = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
     let audit: Value = serde_json::from_str(&crate::run_audit::audit(&bundle)?)?;
     assert_eq!(audit["completed_48h_with_restart"], true);
+    assert_eq!(audit["post_deadline_market_events"], 0);
     assert_eq!(audit["restart_count"], 1);
     assert_eq!(audit["sportsbook_quota_exhausted"], true);
     assert_eq!(audit["subscription_changes"], 2);

@@ -887,6 +887,34 @@ async fn resume_shadow(path: PathBuf, view: ShadowView) -> Result<String, String
     .await
 }
 
+struct ShadowDeadline {
+    wall_ms: i64,
+    monotonic: tokio::time::Instant,
+}
+
+impl ShadowDeadline {
+    fn new(wall_ms: i64) -> Self {
+        let remaining = wall_ms
+            .saturating_sub(chrono::Utc::now().timestamp_millis())
+            .max(0);
+        Self {
+            wall_ms,
+            monotonic: tokio::time::Instant::now() + Duration::from_millis(remaining as u64),
+        }
+    }
+
+    fn elapsed_at(&self, wall_now_ms: i64, monotonic_now: tokio::time::Instant) -> bool {
+        wall_now_ms >= self.wall_ms || monotonic_now >= self.monotonic
+    }
+
+    fn elapsed(&self) -> bool {
+        self.elapsed_at(
+            chrono::Utc::now().timestamp_millis(),
+            tokio::time::Instant::now(),
+        )
+    }
+}
+
 async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String, String> {
     let ShadowCapture {
         engine,
@@ -983,8 +1011,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         manifest.run_id,
         market_summary,
     );
-    let remaining_ms = deadline_ms.saturating_sub(now_ms).max(0) as u64;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
+    let deadline = ShadowDeadline::new(deadline_ms);
     let interval = Duration::from_secs(5);
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -999,7 +1026,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
     let mut stop_reason = "completed";
     let mut simulated_fills = fills;
-    loop {
+    while !deadline.elapsed() {
         stop_exhausted_sportsbook(
             &mut sportsbook,
             &mut bundle,
@@ -1007,7 +1034,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
             chrono::Utc::now().timestamp_millis(),
         )?;
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep_until(deadline.monotonic) => break,
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_ok() {
                     stop_reason = "interrupted";
@@ -1015,6 +1042,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 }
             }
             Some(request) = controls.recv() => {
+                if deadline.elapsed() { break; }
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
                 bundle.append(received_at_ms, BundleEvent::Control { control: request.control.clone() })
                     .map_err(|e| e.to_string())?;
@@ -1023,6 +1051,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 let _ = request.reply.send(result);
             }
             _ = samples.tick() => {
+                if deadline.elapsed() { break; }
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
                 bundle.append(received_at_ms, BundleEvent::FeedHealth).map_err(|e| e.to_string())?;
                 engine.check_shadow_feed_health_at(received_at_ms);
@@ -1036,6 +1065,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 }
             }
             Some(update) = discovery_rx.recv(), if rolling.is_some() => {
+                if deadline.elapsed() { break; }
                 let now = chrono::Utc::now().timestamp_millis();
                 activity.observe_discovery(update.unavailable.is_empty());
                 for sport in &update.unavailable {
@@ -1062,6 +1092,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 }
             }
             Some(scoreboard) = inputs.context.recv() => {
+                if deadline.elapsed() { break; }
                 let received_at_ms = chrono::Utc::now().timestamp_millis();
                 if matches!(scoreboard, BundleEvent::SportsbookQuotaExhausted) {
                     stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, received_at_ms)?;
@@ -1075,6 +1106,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
             }
             Some((received_at_ms, Ok(Some(event)))) = inputs.feed.recv() => {
+                if deadline.elapsed() { break; }
                 stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, received_at_ms)?;
                 let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
                 writer.write_event(event.clone()).map_err(|e| e.to_string())?;
@@ -2194,6 +2226,19 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn shadow_deadline_respects_a_wall_clock_jump_without_monotonic_progress() {
+        let now = tokio::time::Instant::now();
+        let deadline = ShadowDeadline {
+            wall_ms: 60_000,
+            monotonic: now + Duration::from_secs(60),
+        };
+        assert!(!deadline.elapsed_at(59_999, now));
+        assert!(deadline.elapsed_at(60_000, now));
+        assert!(deadline.elapsed_at(120_000, now + Duration::from_secs(1)));
+        assert!(deadline.elapsed_at(45_000, now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn all_paper_defaults_to_all_sports_and_honors_overrides() {
