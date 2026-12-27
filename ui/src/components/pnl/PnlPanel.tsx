@@ -2,6 +2,7 @@ import { Card, Text, Group, SegmentedControl, Stack, Badge, Button } from '@mant
 import { IconX } from '@tabler/icons-react';
 import { useEngineStore } from '../../state/engineStore';
 import ReactApexChart from '../charts/LazyChart';
+import { chartPoints } from './chartPoints';
 import type { ApexOptions } from 'apexcharts';
 import { useMemo, useState } from 'react';
 import { loadPrefs, savePrefs } from '../../lib/prefs';
@@ -61,7 +62,7 @@ export function PnlPanel() {
     ? pnlSeriesForStrategy(selectedStrategyId, onlyStrategyId, strategyPnl, pnlSeries)
     : [];
   const hasStrategySeries = selectedSeries.length > 0;
-  const activeSeriesData = hasStrategySeries ? selectedSeries : pnlSeries;
+  const activeSeriesData = exactScope || hasStrategySeries ? selectedSeries : pnlSeries;
 
   const filtered = useMemo(() => {
     const windowMs = rangeToMs(range);
@@ -76,7 +77,7 @@ export function PnlPanel() {
     chart: {
       id: 'global-pnl',
       toolbar: { show: false },
-      animations: { enabled: true, speed: 180 },
+      animations: { enabled: false },
     },
     xaxis: {
       type: 'datetime',
@@ -107,7 +108,7 @@ export function PnlPanel() {
     })
     .map((strategy) => strategy.id) : [];
   const scopedSeries = exactScope
-    ? [{ name: hasPresentationFilters ? 'PnL in view' : selectedStrat?.name ?? 'Strategy PnL', data: filtered.map((p) => [p.t, p.pnl] as [number, number]) }]
+    ? [{ name: hasPresentationFilters ? 'PnL in view' : selectedStrat?.name ?? 'Strategy PnL', data: chartPoints(filtered) }]
     : hasPresentationFilters
     ? filteredStrategyIds.flatMap((id) => {
       const data = pnlSeriesForStrategy(id, onlyStrategyId, strategyPnl, pnlSeries);
@@ -117,11 +118,11 @@ export function PnlPanel() {
       const points = windowMs && latestTimestamp !== undefined
         ? data.filter((point) => point.t >= latestTimestamp - windowMs && point.t <= latestTimestamp)
         : data;
-      return [{ name: strategies.find((strategy) => strategy.id === id)?.name ?? id, data: points.map((point) => [point.t, point.pnl] as [number, number]) }];
+      return [{ name: strategies.find((strategy) => strategy.id === id)?.name ?? id, data: chartPoints(points) }];
     })
     : [{
       name: selectedStrat && hasStrategySeries ? `${selectedStrat.name} PnL` : 'Global PnL',
-      data: filtered.map((p) => [p.t, p.pnl] as [number, number]),
+      data: chartPoints(filtered),
     }];
   const chartHasPoints = scopedSeries.some((item) => item.data.length > 0);
 
@@ -201,7 +202,7 @@ export function PnlPanel() {
           Time windows use timestamps from the engine data, so replay ranges follow the dataset clock.
         </Text>
 
-        {selectedStrat && !hasStrategySeries && !hasPresentationFilters && (
+        {selectedStrat && !exactScope && !hasStrategySeries && !hasPresentationFilters && (
           <Text size="xs" c="dimmed">
             The engine does not provide per-strategy PnL yet. This chart shows the global portfolio total.
           </Text>
