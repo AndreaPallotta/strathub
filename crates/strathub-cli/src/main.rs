@@ -594,6 +594,21 @@ enum Command {
         #[arg(long)]
         bundle: Vec<PathBuf>,
     },
+    /// Freeze an NFL holdout protocol and execution configuration before kickoff.
+    FreezeStrategyScorecard {
+        #[arg(long)]
+        configuration: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        holdout_start: chrono::DateTime<chrono::Utc>,
+        #[arg(long)]
+        min_games: usize,
+        #[arg(long)]
+        max_brier_score: f64,
+        #[arg(long)]
+        max_settled_drawdown_usd: f64,
+    },
     /// Build NFL in-game scorecard inputs from verified shadow bundles.
     ExportStrategyScorecard {
         /// Scorecard protocol frozen before the holdout.
@@ -2232,6 +2247,22 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::BenchmarkNflModel { path }) => {
             nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
         }
+        Some(Command::FreezeStrategyScorecard {
+            configuration,
+            output,
+            holdout_start,
+            min_games,
+            max_brier_score,
+            max_settled_drawdown_usd,
+        }) => scorecard_export::freeze(
+            &configuration,
+            &output,
+            holdout_start.timestamp_millis(),
+            min_games,
+            max_brier_score,
+            max_settled_drawdown_usd,
+        )
+        .map_err(|err| err.to_string()),
         Some(Command::ExportStrategyScorecard {
             protocol,
             configuration,

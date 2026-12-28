@@ -610,3 +610,18 @@ bundle. Run comparisons describe the observed differences between verified
 runs. A supplied scorecard assessment uses the rows in that file, with replay
 verification scoped to the review command's run arguments. See the
 [version 1 review fixture](crates/strathub-cli/tests/fixtures/run-review-v1.json).
+
+Use the freeze command to save the exact reference configuration before kickoff.
+Set the holdout start and acceptance thresholds before observing evaluation
+games. The command creates a new protocol file and refuses to replace it.
+
+```sh
+strathub freeze-strategy-scorecard --configuration frozen-reference.bundle \
+  --output new-protocol.json --holdout-start 2027-01-03T18:00:00Z \
+  --min-games 30 --max-brier-score 0.25 --max-settled-drawdown-usd 25
+```
+
+Use the same identified build and execution configuration across capture sessions.
+Replay complete games from kickoff or earlier through the official result and
+position settlement. The scorecard retains coverage failures and no-trade games.
+The example thresholds are illustrative.
