@@ -184,6 +184,9 @@ pub(crate) enum Event {
     MarketsUpdated {
         pairs: Vec<SportsMarketPair>,
     },
+    CollegeDiscovery {
+        scan: crate::rolling_games::CollegeScan,
+    },
     FeedHealth,
     Activity {
         sample: ActivitySample,
@@ -764,7 +767,7 @@ fn replay_observed(
                 prior_coverage.quota_exhausted = true;
                 engine.stop_sportsbook_for_quota();
             }
-            Event::Gap { .. } => {}
+            Event::Gap { .. } | Event::CollegeDiscovery { .. } => {}
             Event::Control { control } => {
                 // Rejected requests were journaled before applying, too.
                 let _ = engine.apply_shadow_control(control, received_at_ms);

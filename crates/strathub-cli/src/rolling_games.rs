@@ -14,6 +14,35 @@ pub(crate) struct RollingDiscovery {
 pub(crate) struct DiscoveryUpdate {
     pub eligible: Vec<SportsMarketPair>,
     pub unavailable: BTreeSet<Sport>,
+    pub college_scans: Vec<CollegeScan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CollegeScan {
+    pub sport: Sport,
+    // An empty list is a completed scan with no matching markets.
+    pub candidates: Option<Vec<CollegeCandidate>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CollegeCandidate {
+    pub event_key: String,
+    pub kickoff_ms: i64,
+    pub kalshi_market_id: String,
+    pub quote_eligible: bool,
+    pub subscribed: bool,
+}
+
+impl CollegeScan {
+    pub(crate) fn record_subscriptions(&mut self, pairs: &[SportsMarketPair]) {
+        for candidate in self.candidates.iter_mut().flatten() {
+            candidate.subscribed = pairs.iter().any(|pair| {
+                pair.sport == self.sport
+                    && pair.event_key == candidate.event_key
+                    && pair.kalshi_market_id == candidate.kalshi_market_id
+            });
+        }
+    }
 }
 
 const MINUTE_MS: i64 = 60_000;
@@ -30,6 +59,7 @@ pub(crate) async fn poll(config: RollingDiscovery, sender: mpsc::Sender<Discover
         let mut update = DiscoveryUpdate {
             eligible: Vec::new(),
             unavailable: BTreeSet::new(),
+            college_scans: Vec::new(),
         };
         let mut discovery = tokio::task::JoinSet::new();
         for &sport in &config.sports {
@@ -47,6 +77,24 @@ pub(crate) async fn poll(config: RollingDiscovery, sender: mpsc::Sender<Discover
             let Ok((sport, result)) = result else {
                 continue;
             };
+            if strathub_feeds::college::market_rules(sport).is_some() {
+                let candidates = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|scan| scan.as_ref().ok())
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|row| CollegeCandidate {
+                                event_key: row.pair.event_key.clone(),
+                                kickoff_ms: row.pair.kickoff_ms,
+                                kalshi_market_id: row.pair.kalshi_market_id.clone(),
+                                quote_eligible: row.usable,
+                                subscribed: false,
+                            })
+                            .collect()
+                    });
+                update.college_scans.push(CollegeScan { sport, candidates });
+            }
             match result {
                 Ok(Ok(rows)) => update.eligible.extend(
                     rows.into_iter()
@@ -156,6 +204,7 @@ mod tests {
         let discovery = || DiscoveryUpdate {
             eligible: vec![too_early.clone(), next.clone()],
             unavailable: BTreeSet::new(),
+            college_scans: Vec::new(),
         };
         let mut finished = BTreeSet::from([(Sport::Nfl, first.event_key.clone())]);
         let active = select(
@@ -174,6 +223,7 @@ mod tests {
         let unavailable = DiscoveryUpdate {
             eligible: vec![],
             unavailable: BTreeSet::from([Sport::Nfl]),
+            college_scans: Vec::new(),
         };
         assert_eq!(
             select(unavailable, &active, &[], &finished, later, 2),

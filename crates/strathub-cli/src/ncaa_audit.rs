@@ -1,3 +1,4 @@
+use crate::rolling_games::CollegeScan;
 use crate::{
     run_audit,
     shadow_bundle::{read_manifest, Entry, Event, Markets},
@@ -43,6 +44,61 @@ struct Fixture {
 struct LeagueCoverage {
     fixtures: BTreeMap<String, Fixture>,
     markets: BTreeMap<Venue, BTreeMap<String, MarketCoverage>>,
+    discovery: DiscoveryCoverage,
+}
+
+#[derive(Default, Serialize)]
+struct DiscoveryCoverage {
+    polls: u64,
+    unavailable_polls: u64,
+    no_matching_market_polls: u64,
+    quote_rejected_observations: u64,
+    eligible_unsubscribed_observations: u64,
+    last_scan: Option<ObservedCollegeScan>,
+}
+
+#[derive(Serialize)]
+struct ObservedCollegeScan {
+    observed_at_ms: i64,
+    #[serde(flatten)]
+    scan: CollegeScan,
+}
+
+impl DiscoveryCoverage {
+    fn observe(&mut self, now: i64, scan: &CollegeScan) {
+        self.polls += 1;
+        match &scan.candidates {
+            None => self.unavailable_polls += 1,
+            Some(candidates) => {
+                self.no_matching_market_polls += u64::from(candidates.is_empty());
+                for candidate in candidates.iter().filter(|candidate| !candidate.subscribed) {
+                    if candidate.quote_eligible {
+                        self.eligible_unsubscribed_observations += 1;
+                    } else {
+                        self.quote_rejected_observations += 1;
+                    }
+                }
+            }
+        }
+        self.last_scan = Some(ObservedCollegeScan {
+            observed_at_ms: now,
+            scan: scan.clone(),
+        });
+    }
+
+    fn no_subscription_reason(&self) -> &'static str {
+        match &self.last_scan {
+            None => "no_subscribed_fixture",
+            Some(latest) => match &latest.scan.candidates {
+                None => "discovery_unavailable",
+                Some(candidates) if candidates.is_empty() => "no_matching_markets_in_window",
+                Some(candidates) if candidates.iter().any(|candidate| candidate.quote_eligible) => {
+                    "eligible_markets_not_subscribed"
+                }
+                Some(_) => "matched_markets_failed_quote_checks",
+            },
+        }
+    }
 }
 
 struct Coverage {
@@ -98,6 +154,11 @@ impl Coverage {
         let now = entry.received_at_ms;
         match &entry.event {
             Event::MarketsUpdated { pairs } => self.register(pairs, now),
+            Event::CollegeDiscovery { scan } => {
+                if let Some(league) = self.leagues.get_mut(&scan.sport) {
+                    league.discovery.observe(now, scan);
+                }
+            }
             Event::Market {
                 event,
                 fills,
@@ -178,7 +239,7 @@ pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> 
         .map(|(league, coverage)| {
             let markets = coverage.markets.values().flat_map(|venue| venue.values());
             let status = if coverage.fixtures.is_empty() {
-                "no_subscribed_fixture"
+                coverage.discovery.no_subscription_reason()
             } else if !markets
                 .clone()
                 .any(|market| market.fresh_two_sided_quotes > 0)
@@ -211,6 +272,50 @@ pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> 
 mod tests {
     use super::*;
     use strathub_core::{OrderBook, Outcome, Price, PriceLevel};
+
+    #[test]
+    fn distinguishes_discovery_outages_and_unsubscribed_candidates() {
+        use crate::rolling_games::{CollegeCandidate, CollegeScan};
+        let mut audit = DiscoveryCoverage::default();
+        let mut scan = CollegeScan {
+            sport: Sport::NcaaBasketball,
+            candidates: None,
+        };
+        assert_eq!(audit.no_subscription_reason(), "no_subscribed_fixture");
+        audit.observe(1, &scan);
+        assert_eq!(audit.no_subscription_reason(), "discovery_unavailable");
+        scan.candidates = Some(Vec::new());
+        audit.observe(2, &scan);
+        assert_eq!(
+            audit.no_subscription_reason(),
+            "no_matching_markets_in_window"
+        );
+        let mut candidate = CollegeCandidate {
+            event_key: "fixture".into(),
+            kickoff_ms: 10,
+            kalshi_market_id: "ticker".into(),
+            quote_eligible: false,
+            subscribed: false,
+        };
+        scan.candidates = Some(vec![candidate.clone()]);
+        audit.observe(3, &scan);
+        assert_eq!(
+            audit.no_subscription_reason(),
+            "matched_markets_failed_quote_checks"
+        );
+        candidate.quote_eligible = true;
+        scan.candidates = Some(vec![candidate]);
+        audit.observe(4, &scan);
+        assert_eq!(
+            audit.no_subscription_reason(),
+            "eligible_markets_not_subscribed"
+        );
+        assert_eq!(audit.polls, 4);
+        assert_eq!(audit.unavailable_polls, 1);
+        assert_eq!(audit.no_matching_market_polls, 1);
+        assert_eq!(audit.quote_rejected_observations, 1);
+        assert_eq!(audit.eligible_unsubscribed_observations, 1);
+    }
 
     #[test]
     fn separates_stale_and_ambiguous_quotes_from_usable_ncaa_coverage() {
