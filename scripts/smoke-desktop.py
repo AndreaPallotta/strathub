@@ -52,12 +52,16 @@ def install(bundle, scratch):
             check=True,
         )
         try:
-            shutil.copytree(one(mount, "*.app"), destination, symlinks=True)
+            app = one(mount, "*.app")
+            installed_app = destination / app.name
+            shutil.copytree(app, installed_app, symlinks=True)
         finally:
             subprocess.run(["hdiutil", "detach", mount], check=True)
-        with (destination / "Contents/Info.plist").open("rb") as file:
+        if not (installed_app / "Contents/Resources/dashboard/index.html").is_file():
+            raise RuntimeError("Desktop dashboard missing from the macOS bundle")
+        with (installed_app / "Contents/Info.plist").open("rb") as file:
             executable = plistlib.load(file)["CFBundleExecutable"]
-        return destination / "Contents/MacOS" / executable
+        return installed_app / "Contents/MacOS" / executable
     if sys.platform == "win32":
         subprocess.run(
             ["msiexec", "/a", one(bundle / "msi", "*.msi"), "/qn", f"TARGETDIR={destination}"],
@@ -129,7 +133,9 @@ def main():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 8766))
     with tempfile.TemporaryDirectory(prefix="strathub-desktop-") as temp:
-        scratch = Path(temp)
+        # On macOS the default temp path may start with a symlink (/var).
+        # Tauri requires a symlink-free executable path to resolve bundle resources.
+        scratch = Path(temp).resolve()
         binary = install(bundle, scratch)
         env = dict(os.environ)
         for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA", "APPDATA"):
