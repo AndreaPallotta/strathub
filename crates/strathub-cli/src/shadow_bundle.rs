@@ -452,23 +452,125 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
     }))?)
 }
 
-pub(crate) fn compare_signals(path: &Path) -> BundleResult<String> {
+#[derive(Default, Serialize)]
+struct PriorCoverage {
+    refresh_events: usize,
+    received_quotes: usize,
+    usable_matches: usize,
+    quota_exhausted: bool,
+    earliest_source_at_ms: Option<i64>,
+    latest_source_at_ms: Option<i64>,
+}
+
+#[derive(Default)]
+struct Calibration {
+    forecasts: std::collections::BTreeMap<String, (u64, i64, f64)>,
+    outcomes: std::collections::BTreeMap<String, (i64, Option<bool>)>,
+}
+
+impl Calibration {
+    fn observe(
+        &mut self,
+        engine: &EngineHandle,
+        entry: u64,
+        now: i64,
+        keys: &[String],
+        holdout: i64,
+    ) {
+        let eligible: Vec<String> = engine
+            .active_shadow_games()
+            .into_iter()
+            .filter(|pair| {
+                pair.sport == strathub_feeds::Sport::Nfl
+                    && pair.kickoff_ms >= holdout
+                    && keys.contains(&pair.event_key)
+            })
+            .map(|pair| pair.event_key)
+            .collect();
+        for (key, probability, input) in engine.nfl_in_game_home_forecasts(now, &eligible) {
+            if input <= now {
+                self.forecasts
+                    .entry(key)
+                    .or_insert((entry, now, probability));
+            }
+        }
+        for (key, outcome) in engine.nfl_final_game_results(now, &eligible) {
+            self.outcomes.entry(key).or_insert((now, outcome));
+        }
+    }
+}
+
+fn prior_calibration(
+    with_prior: &Calibration,
+    baseline: &Calibration,
+    holdout_start_ms: Option<i64>,
+) -> serde_json::Value {
+    let mut rows = Vec::new();
+    let (mut model_brier, mut baseline_brier) = (0.0, 0.0);
+    for (game, (completed, outcome)) in &with_prior.outcomes {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        let (Some(&(entry, decision, model)), Some(&(baseline_entry, baseline_decision, score))) =
+            (with_prior.forecasts.get(game), baseline.forecasts.get(game))
+        else {
+            continue;
+        };
+        if (entry, decision) != (baseline_entry, baseline_decision) || decision >= *completed {
+            continue;
+        }
+        model_brier += (model - f64::from(*outcome)).powi(2);
+        baseline_brier += (score - f64::from(*outcome)).powi(2);
+        rows.push(serde_json::json!({
+            "event_key": game, "decision_at_ms": decision, "timeline_entry": entry,
+            "completed_at_ms": completed, "home_won": outcome,
+            "sportsbook_prior": model, "scoreboard_only": score,
+        }));
+    }
+    let n = rows.len();
+    serde_json::json!({
+        "holdout_start_ms": holdout_start_ms,
+        "selection": "first_paired_fresh_in_game_forecast",
+        "completed_games_observed": with_prior.outcomes.len(),
+        "paired_completed_games": n,
+        "unscored_completed_games": with_prior.outcomes.len() - n,
+        "sportsbook_prior_brier": (n > 0).then_some(model_brier / n as f64),
+        "scoreboard_only_brier": (n > 0).then_some(baseline_brier / n as f64),
+        "rows": rows,
+    })
+}
+
+pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> BundleResult<String> {
     let manifest = read_manifest(path)?;
     if !manifest.sportsbook_prior {
         return Err("bundle was recorded without the sportsbook prior".into());
     }
     let expected = completed_summary(path)?;
-    let (with_prior, observations) = simulate(path, &manifest, &expected, true)?;
-    if observations == 0 {
-        return Err("bundle contains no matched sportsbook observations".into());
+    let holdout = holdout_start_ms.unwrap_or(manifest.started_at_ms);
+    let mut with_calibration = Calibration::default();
+    let mut base_calibration = Calibration::default();
+    let recorded = replay_observed(path, &manifest, true, |engine, id, clock, keys| {
+        with_calibration.observe(engine, id, clock, keys, holdout)
+    })?;
+    let with_prior = recorded.final_summary(&expected)?;
+    if with_prior != expected {
+        return Err("replay summary differs from recording".into());
     }
-    let (scoreboard_only, _) = simulate(path, &manifest, &expected, false)?;
+    if recorded.prior_coverage.usable_matches == 0 {
+        return Err("bundle contains no usable, uniquely matched sportsbook observations".into());
+    }
+    let baseline = replay_observed(path, &manifest, false, |engine, id, clock, keys| {
+        base_calibration.observe(engine, id, clock, keys, holdout)
+    })?
+    .final_summary(&expected)?;
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "run_id": manifest.run_id,
-        "matched_bookmaker_quotes": observations,
-        "delta_mark_to_market_pnl_usd": with_prior.total_pnl_usd - scoreboard_only.total_pnl_usd,
+        "matched_bookmaker_quotes": recorded.prior_coverage.usable_matches,
+        "sportsbook_coverage": recorded.prior_coverage,
+        "calibration": prior_calibration(&with_calibration, &base_calibration, Some(holdout)),
+        "delta_mark_to_market_pnl_usd": with_prior.total_pnl_usd - baseline.total_pnl_usd,
         "sportsbook_prior": with_prior,
-        "scoreboard_only": scoreboard_only,
+        "scoreboard_only": baseline,
     }))?)
 }
 
@@ -502,6 +604,7 @@ struct RecoveredRun {
     entries: u64,
     total_fills: u64,
     observations: usize,
+    prior_coverage: PriorCoverage,
     had_processing_error: bool,
     latest_receipt_ms: Option<i64>,
 }
@@ -585,6 +688,7 @@ fn replay_observed(
     let mut entries = 0;
     let mut total_fills = 0;
     let mut observations = 0;
+    let mut prior_coverage = PriorCoverage::default();
     let mut had_processing_error = false;
     let mut latest_receipt_ms = None;
     for line in timeline(path)? {
@@ -639,11 +743,27 @@ fn replay_observed(
             }
             Event::Sportsbook { quotes } => {
                 observations += quotes.len();
+                prior_coverage.refresh_events += 1;
+                prior_coverage.received_quotes += quotes.len();
+                for quote in &quotes {
+                    prior_coverage.earliest_source_at_ms = prior_coverage
+                        .earliest_source_at_ms
+                        .min(Some(quote.source_at_ms))
+                        .or(Some(quote.source_at_ms));
+                    prior_coverage.latest_source_at_ms = prior_coverage
+                        .latest_source_at_ms
+                        .max(Some(quote.source_at_ms));
+                }
                 if verify_recorded {
                     engine.update_sportsbook_quotes(&quotes);
+                    prior_coverage.usable_matches +=
+                        engine.usable_sportsbook_matches_at(received_at_ms);
                 }
             }
-            Event::SportsbookQuotaExhausted => engine.stop_sportsbook_for_quota(),
+            Event::SportsbookQuotaExhausted => {
+                prior_coverage.quota_exhausted = true;
+                engine.stop_sportsbook_for_quota();
+            }
             Event::Gap { .. } => {}
             Event::Control { control } => {
                 // Rejected requests were journaled before applying, too.
@@ -666,6 +786,7 @@ fn replay_observed(
         entries,
         total_fills,
         observations,
+        prior_coverage,
         had_processing_error,
         latest_receipt_ms,
     })
@@ -1006,6 +1127,37 @@ mod tests {
     }
 
     #[test]
+    fn scores_only_paired_forecasts_recorded_before_the_outcome() {
+        let mut model = Calibration::default();
+        let mut baseline = Calibration::default();
+        for key in [
+            "paired",
+            "different_entry",
+            "after_final",
+            "missing_baseline",
+        ] {
+            model.outcomes.insert(key.into(), (100, Some(true)));
+        }
+        model.forecasts.insert("paired".into(), (12, 90, 0.75));
+        baseline.forecasts.insert("paired".into(), (12, 90, 0.5));
+        model
+            .forecasts
+            .insert("different_entry".into(), (12, 90, 0.9));
+        baseline
+            .forecasts
+            .insert("different_entry".into(), (13, 90, 0.1));
+        model.forecasts.insert("after_final".into(), (18, 101, 0.9));
+        baseline
+            .forecasts
+            .insert("after_final".into(), (18, 101, 0.5));
+        let report = prior_calibration(&model, &baseline, Some(0));
+        assert_eq!(report["paired_completed_games"], 1);
+        assert_eq!(report["unscored_completed_games"], 3);
+        assert_eq!(report["sportsbook_prior_brier"], 0.0625);
+        assert_eq!(report["scoreboard_only_brier"], 0.25);
+    }
+
+    #[test]
     fn compares_sportsbook_and_scoreboard_on_the_same_inputs() -> BundleResult<()> {
         let now = 1_000_000;
         let kickoff = now + 60_000;
@@ -1101,7 +1253,7 @@ mod tests {
         }
         engine.finish_shadow_session_at("completed", now + 200);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, fills)?)?;
-        let comparison: serde_json::Value = serde_json::from_str(&compare_signals(&path)?)?;
+        let comparison: serde_json::Value = serde_json::from_str(&compare_signals(&path, None)?)?;
         fs::remove_dir_all(temp)?;
         assert_eq!(comparison["sportsbook_prior"]["fills"], 1);
         assert_eq!(comparison["scoreboard_only"]["fills"], 0);

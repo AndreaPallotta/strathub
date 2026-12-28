@@ -555,6 +555,35 @@ impl EngineHandle {
             .collect()
     }
 
+    /// Final NFL outcomes visible by this receipt clock for the updated games.
+    pub fn nfl_final_game_results(
+        &self,
+        now_ms: i64,
+        updated_keys: &[String],
+    ) -> Vec<(String, Option<bool>)> {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        inner
+            .tracked_games
+            .iter()
+            .filter_map(|game| {
+                let state = game.state.as_ref()?;
+                (game.pair.sport == strathub_feeds::Sport::Nfl
+                    && game.pair.kickoff_ms <= now_ms
+                    && updated_keys.contains(&game.pair.event_key)
+                    && matches!(state.status, strathub_feeds::game_state::GameStatus::Final)
+                    && state.observed_at_ms <= now_ms)
+                    .then(|| {
+                        let outcome = state
+                            .home_score
+                            .zip(state.away_score)
+                            .filter(|(home, away)| home != away)
+                            .map(|(home, away)| home > away);
+                        (game.pair.event_key.clone(), outcome)
+                    })
+            })
+            .collect()
+    }
+
     pub fn sportsbook_quota_exhausted(&self) -> bool {
         self.inner
             .lock()
@@ -595,6 +624,20 @@ impl EngineHandle {
                 game.sportsbook_quote = None;
             }
         }
+    }
+
+    /// How many tracked games have a uniquely matched prior usable on this clock.
+    pub fn usable_sportsbook_matches_at(&self, now_ms: i64) -> usize {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        inner
+            .tracked_games
+            .iter()
+            .filter(|game| {
+                game.sportsbook_quote
+                    .as_ref()
+                    .is_some_and(|quote| quote.is_usable_at(now_ms))
+            })
+            .count()
     }
 
     pub fn active_shadow_games(&self) -> Vec<strathub_feeds::SportsMarketPair> {
