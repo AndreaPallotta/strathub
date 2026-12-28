@@ -535,6 +535,24 @@ impl EngineHandle {
         now_ms: i64,
         updated_keys: &[String],
     ) -> Vec<(String, f64, i64)> {
+        self.nfl_forecasts(now_ms, updated_keys, false)
+    }
+
+    /// Reports in-game forecasts only when an observed sportsbook prior was applied.
+    pub fn nfl_in_game_home_forecasts_with_sportsbook_prior(
+        &self,
+        now_ms: i64,
+        updated_keys: &[String],
+    ) -> Vec<(String, f64, i64)> {
+        self.nfl_forecasts(now_ms, updated_keys, true)
+    }
+
+    fn nfl_forecasts(
+        &self,
+        now_ms: i64,
+        updated_keys: &[String],
+        require_sportsbook_prior: bool,
+    ) -> Vec<(String, f64, i64)> {
         let inner = self.inner.lock().expect("engine mutex poisoned");
         if !inner.nfl_strategies.contains_key(IN_GAME_ID) {
             return Vec::new();
@@ -548,9 +566,10 @@ impl EngineHandle {
                     && updated_keys.contains(&game.pair.event_key)
             })
             .filter_map(|game| {
-                let (probability, input_ms, _) =
+                let (probability, input_ms, has_prior) =
                     crate::nfl_fair::in_game_home_probability(game, now_ms)?;
-                Some((game.pair.event_key.clone(), probability, input_ms))
+                (!require_sportsbook_prior || has_prior)
+                    .then(|| (game.pair.event_key.clone(), probability, input_ms))
             })
             .collect()
     }

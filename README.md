@@ -593,7 +593,10 @@ scoreboard inputs are fresh. Other venue feed holds still block new entries.
 Manual and accounting holds, restart warmup, and route limits apply to exits.
 
 To evaluate it, capture full games, then run `audit-run` and `replay-run` on the
-bundle. Use `compare-signals` on bundles with matched sportsbook observations to
+bundle. Use `compare-signals` on bundles with matched sportsbook observations.
+Its calibration comparison uses the first in-game forecast with a sportsbook
+prior and the scoreboard-only prediction at the same recorded timeline entry.
+It counts completed games with no prior-backed forecast separately. Use it to
 measure how that prior changes trades and PnL. Compare the results across
 held-out games and include fees, unresolved positions, and quote gaps.
 

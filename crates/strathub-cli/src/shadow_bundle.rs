@@ -479,6 +479,7 @@ impl Calibration {
         now: i64,
         keys: &[String],
         holdout: i64,
+        match_forecasts: Option<&Calibration>,
     ) {
         let eligible: Vec<String> = engine
             .active_shadow_games()
@@ -487,10 +488,22 @@ impl Calibration {
                 pair.sport == strathub_feeds::Sport::Nfl
                     && pair.kickoff_ms >= holdout
                     && keys.contains(&pair.event_key)
+                    && match_forecasts.is_none_or(|model| {
+                        model.forecasts.get(&pair.event_key).is_some_and(
+                            |&(model_entry, model_clock, _)| {
+                                (model_entry, model_clock) == (entry, now)
+                            },
+                        )
+                    })
             })
             .map(|pair| pair.event_key)
             .collect();
-        for (key, probability, input) in engine.nfl_in_game_home_forecasts(now, &eligible) {
+        let forecasts = if match_forecasts.is_some() {
+            engine.nfl_in_game_home_forecasts(now, &eligible)
+        } else {
+            engine.nfl_in_game_home_forecasts_with_sportsbook_prior(now, &eligible)
+        };
+        for (key, probability, input) in forecasts {
             if input <= now {
                 self.forecasts
                     .entry(key)
@@ -533,7 +546,9 @@ fn prior_calibration(
     let n = rows.len();
     serde_json::json!({
         "holdout_start_ms": holdout_start_ms,
-        "selection": "first_paired_fresh_in_game_forecast",
+        "selection": "first_prior_backed_fresh_in_game_forecast_matched_by_timeline_entry",
+        "completed_games_without_prior_backed_forecast": with_prior.outcomes.keys()
+            .filter(|game| !with_prior.forecasts.contains_key(*game)).count(),
         "completed_games_observed": with_prior.outcomes.len(),
         "paired_completed_games": n,
         "unscored_completed_games": with_prior.outcomes.len() - n,
@@ -553,7 +568,7 @@ pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> Bun
     let mut with_calibration = Calibration::default();
     let mut base_calibration = Calibration::default();
     let recorded = replay_observed(path, &manifest, true, |engine, id, clock, keys| {
-        with_calibration.observe(engine, id, clock, keys, holdout)
+        with_calibration.observe(engine, id, clock, keys, holdout, None)
     })?;
     let with_prior = recorded.final_summary(&expected)?;
     if with_prior != expected {
@@ -563,7 +578,7 @@ pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> Bun
         return Err("bundle contains no usable, uniquely matched sportsbook observations".into());
     }
     let baseline = replay_observed(path, &manifest, false, |engine, id, clock, keys| {
-        base_calibration.observe(engine, id, clock, keys, holdout)
+        base_calibration.observe(engine, id, clock, keys, holdout, Some(&with_calibration))
     })?
     .final_summary(&expected)?;
     Ok(serde_json::to_string_pretty(&serde_json::json!({
@@ -1156,6 +1171,7 @@ mod tests {
         let report = prior_calibration(&model, &baseline, Some(0));
         assert_eq!(report["paired_completed_games"], 1);
         assert_eq!(report["unscored_completed_games"], 3);
+        assert_eq!(report["completed_games_without_prior_backed_forecast"], 1);
         assert_eq!(report["sportsbook_prior_brier"], 0.0625);
         assert_eq!(report["scoreboard_only_brier"], 0.25);
     }
@@ -1175,13 +1191,20 @@ mod tests {
             "polymarket_yes_token_id": "yes",
             "polymarket_no_token_id": "no"
         }))?;
+        let mut unbacked_pair = pair.clone();
+        unbacked_pair.event_key = "no-prior".into();
+        unbacked_pair.home_team = "KC".into();
+        unbacked_pair.away_team = "NE".into();
+        unbacked_pair.kalshi_yes_team = "KC".into();
+        unbacked_pair.kalshi_market_id = "kalshi-no-prior".into();
+        unbacked_pair.polymarket = None;
         let mut manifest = Manifest {
             schema_version: SCHEMA_VERSION,
             run_id: String::new(),
             engine_version: strathub_core::VERSION.to_string(),
             git_revision: None,
             started_at_ms: now,
-            duration_ms: 60_000,
+            duration_ms: 120_000,
             initial_cash_usd: 1_000.0,
             max_exposure_usd: 500.0,
             max_drawdown_pct: 0.25,
@@ -1194,8 +1217,9 @@ mod tests {
             sportsbook_prior: true,
             markets: serde_json::from_value(serde_json::json!({
                 "type": "sports",
-                "pairs": [pair],
+                "pairs": [pair, unbacked_pair],
                 "fair_value": true,
+                "in_game": true,
                 "paper_fills": true,
                 "nfl_require_pregame_prior": true
             }))?,
@@ -1254,12 +1278,47 @@ mod tests {
                 },
             )?;
         }
-        engine.finish_shadow_session_at("completed", now + 200);
+        for (observed, status) in [(kickoff + 1_000, "in_progress"), (kickoff + 2_000, "final")] {
+            let keys = vec!["fixture".into(), "no-prior".into()];
+            let game = |id, away, home| {
+                serde_json::from_value(serde_json::json!({
+                    "provider_id": id,
+                    "scheduled_start_ms": kickoff,
+                    "observed_at_ms": observed,
+                    "away_team": away,
+                    "home_team": home,
+                    "status": status,
+                    "period": 1,
+                    "clock_seconds": 899,
+                    "home_score": 7,
+                    "away_score": 0,
+                }))
+            };
+            let states = vec![
+                game("fixture", "NYJ", "BUF")?,
+                game("no-prior", "NE", "KC")?,
+            ];
+            engine.update_game_states(&keys, &states);
+            writer.append(observed, Event::GameStates { keys, states })?;
+        }
+        engine.finish_shadow_session_at("completed", kickoff + 3_000);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, fills)?)?;
         let comparison: serde_json::Value = serde_json::from_str(&compare_signals(&path, None)?)?;
         fs::remove_dir_all(temp)?;
         assert_eq!(comparison["sportsbook_prior"]["fills"], 1);
         assert_eq!(comparison["scoreboard_only"]["fills"], 0);
+        let calibration = &comparison["calibration"];
+        assert_eq!(calibration["completed_games_observed"], 2);
+        assert_eq!(
+            calibration["completed_games_without_prior_backed_forecast"],
+            1
+        );
+        assert_eq!(calibration["paired_completed_games"], 1);
+        assert_eq!(calibration["rows"][0]["event_key"], "fixture");
+        assert!(
+            calibration["rows"][0]["sportsbook_prior"].as_f64().unwrap()
+                > calibration["rows"][0]["scoreboard_only"].as_f64().unwrap()
+        );
         Ok(())
     }
 }
