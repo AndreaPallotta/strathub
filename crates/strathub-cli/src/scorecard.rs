@@ -4,47 +4,47 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize)]
-struct Evaluation {
-    schema_version: u32,
-    protocol: Protocol,
-    games: Vec<Game>,
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Evaluation {
+    pub(crate) schema_version: u32,
+    pub(crate) protocol: Protocol,
+    pub(crate) games: Vec<Game>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Protocol {
-    strategy_id: String,
-    model_version: String,
-    baseline_id: String,
-    frozen_at_ms: i64,
-    holdout_start_ms: i64,
-    min_games: usize,
-    max_brier_score: f64,
-    max_settled_drawdown_usd: f64,
+pub(crate) struct Protocol {
+    pub(crate) strategy_id: String,
+    pub(crate) model_version: String,
+    pub(crate) baseline_id: String,
+    pub(crate) frozen_at_ms: i64,
+    pub(crate) holdout_start_ms: i64,
+    pub(crate) min_games: usize,
+    pub(crate) max_brier_score: f64,
+    pub(crate) max_settled_drawdown_usd: f64,
 }
 
-#[derive(Deserialize)]
-struct Game {
-    game_id: String,
-    kickoff_at_ms: i64,
-    decision_at_ms: i64,
-    model_input_at_ms: i64,
-    baseline_input_at_ms: i64,
-    completed_at_ms: Option<i64>,
-    model_probability: Option<f64>,
-    baseline_probability: Option<f64>,
-    proposition: String,
-    outcome: Option<bool>,
-    model_net_pnl_usd: Option<f64>,
-    baseline_net_pnl_usd: Option<f64>,
-    routing: Routing,
-    evidence: String,
-    bundle_run_id: Option<String>,
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Game {
+    pub(crate) game_id: String,
+    pub(crate) kickoff_at_ms: i64,
+    pub(crate) decision_at_ms: i64,
+    pub(crate) model_input_at_ms: i64,
+    pub(crate) baseline_input_at_ms: i64,
+    pub(crate) completed_at_ms: Option<i64>,
+    pub(crate) model_probability: Option<f64>,
+    pub(crate) baseline_probability: Option<f64>,
+    pub(crate) proposition: String,
+    pub(crate) outcome: Option<bool>,
+    pub(crate) model_net_pnl_usd: Option<f64>,
+    pub(crate) baseline_net_pnl_usd: Option<f64>,
+    pub(crate) routing: Routing,
+    pub(crate) evidence: String,
+    pub(crate) bundle_run_id: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Routing {
+pub(crate) enum Routing {
     Verified,
     Failed,
     Unverified,
@@ -114,7 +114,7 @@ pub(crate) fn run(path: &Path, bundles: &[PathBuf]) -> Result<String, Box<dyn st
     Ok(serde_json::to_string_pretty(&output)?)
 }
 
-fn evaluate(input: &Evaluation) -> Result<serde_json::Value, String> {
+pub(crate) fn evaluate(input: &Evaluation) -> Result<serde_json::Value, String> {
     let protocol = &input.protocol;
     if input.schema_version != 1 {
         return Err(format!(

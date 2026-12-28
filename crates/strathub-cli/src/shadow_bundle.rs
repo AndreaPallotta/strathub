@@ -551,10 +551,35 @@ pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
     }))?)
 }
 
+pub(crate) fn replay_with_game_updates(
+    path: &Path,
+    manifest: &Manifest,
+    observe: impl FnMut(&EngineHandle, u64, i64, &[String]),
+) -> BundleResult<Vec<strathub_core::Position>> {
+    let expected = completed_summary(path)?;
+    if expected.status != "completed" {
+        return Err(format!("bundle session ended with status {:?}", expected.status).into());
+    }
+    let run = replay_observed(path, manifest, true, observe)?;
+    if run.had_processing_error || run.final_summary(&expected)? != expected {
+        return Err("bundle has processing errors or differs from recorded accounting".into());
+    }
+    Ok(run.engine.snapshot().positions)
+}
+
 fn replay_timeline(
     path: &Path,
     manifest: &Manifest,
     verify_recorded: bool,
+) -> BundleResult<RecoveredRun> {
+    replay_observed(path, manifest, verify_recorded, |_, _, _, _| {})
+}
+
+fn replay_observed(
+    path: &Path,
+    manifest: &Manifest,
+    verify_recorded: bool,
+    mut observe: impl FnMut(&EngineHandle, u64, i64, &[String]),
 ) -> BundleResult<RecoveredRun> {
     let engine = manifest.engine()?;
     let mut entries = 0;
@@ -608,7 +633,10 @@ fn replay_timeline(
                 }
                 total_fills += actual.fills.len() as u64;
             }
-            Event::GameStates { keys, states } => engine.update_game_states(&keys, &states),
+            Event::GameStates { keys, states } => {
+                engine.update_game_states(&keys, &states);
+                observe(&engine, id, received_at_ms, &keys);
+            }
             Event::Sportsbook { quotes } => {
                 observations += quotes.len();
                 if verify_recorded {
