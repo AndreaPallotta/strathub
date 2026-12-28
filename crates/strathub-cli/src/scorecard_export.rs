@@ -162,7 +162,7 @@ fn build(
                 } else {
                     Routing::Unverified
                 },
-                evidence: format!("run {} / timeline.ndjson / game {id}", manifest.run_id),
+                evidence: format!("run {} / timeline.jsonl / game {id}", manifest.run_id),
                 bundle_run_id: Some(manifest.run_id.clone()),
             });
             evidence.insert(
