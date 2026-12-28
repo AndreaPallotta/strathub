@@ -198,6 +198,25 @@ If a step fails, the script engages the demo kill switch. Rerun with
 `--recover-active YOUR_DEMO_TICKER` to inspect and reconcile the saved test
 order without submitting another bid.
 
+### Read-only Kalshi production preflight
+
+A separately configured primary-account read key may be checked using
+`KALSHI_PRODUCTION_READ_KEY_ID` and `KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE`.
+Use the name recorded for that key at the venue and a previously saved demo
+account checkpoint for the environment separation test:
+
+```sh
+strathub kalshi-production-check --demo-checkpoint demo-account.json \
+  --expected-key-name "StratHub preflight" --ticker YOUR_MARKET --confirm-production-read
+```
+
+The preflight uses the fixed production read origin. It verifies that the
+credential is distinct from the saved demo key, that the venue returns the
+expected primary-account read scope, and that the selected binary market and
+balance are readable. It exposes no order route and always reports production
+arming as disabled. The funded gate requires separate demo and operator
+acceptance.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.
@@ -594,22 +613,3 @@ bundle. Run comparisons describe the observed differences between verified
 runs. A supplied scorecard assessment uses the rows in that file, with replay
 verification scoped to the review command's run arguments. See the
 [version 1 review fixture](crates/strathub-cli/tests/fixtures/run-review-v1.json).
-
-### Read-only Kalshi production preflight
-
-A separately configured primary-account read key may be checked using
-`KALSHI_PRODUCTION_READ_KEY_ID` and `KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE`.
-Use the name recorded for that key at the venue and a previously saved demo
-account checkpoint for the environment separation test:
-
-```sh
-strathub kalshi-production-check --demo-checkpoint demo-account.json \
-  --expected-key-name "StratHub preflight" --ticker YOUR_MARKET --confirm-production-read
-```
-
-The preflight uses the fixed production read origin. It verifies that the
-credential is distinct from the saved demo key, that the venue returns the
-expected primary-account read scope, and that the selected binary market and
-balance are readable. It exposes no order route and always reports production
-arming as disabled. The funded gate requires separate demo and operator
-acceptance.

@@ -13,14 +13,15 @@ use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
 
 mod orders;
-mod production;
 pub use orders::{DemoFill, DemoOrderState, DemoSubmission};
-pub use production::{KalshiProductionReadClient, ProductionReadiness};
 
 const DEMO_ORIGIN: &str = "https://external-api.demo.kalshi.co";
 const BASE_PATH: &str = "/trade-api/v2/portfolio";
 // The balance endpoint has a separate one-request-per-second bucket on Basic.
 const BALANCE_INTERVAL: Duration = Duration::from_millis(1050);
+
+mod production;
+pub use production::{KalshiProductionReadClient, ProductionReadiness};
 
 enum Signer {
     Ed25519(signature::Ed25519KeyPair),
