@@ -53,6 +53,25 @@ logs live in its `logs` subdirectory. On macOS use
 uninstalling. Close the application before installing a newer package or
 reinstalling an earlier version.
 
+## Read-only Kalshi production preflight
+
+A separately configured primary-account read key may be checked using
+`KALSHI_PRODUCTION_READ_KEY_ID` and `KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE`.
+Use the name recorded for that key at the venue and a previously saved demo
+account checkpoint for the environment separation test:
+
+```sh
+strathub kalshi-production-check --demo-checkpoint demo-account.json \
+  --expected-key-name "StratHub preflight" --ticker YOUR_MARKET --confirm-production-read
+```
+
+The preflight uses the fixed production read origin. It verifies that the
+credential is distinct from the saved demo key, that the venue returns the
+expected primary-account read scope, and that the selected binary market and
+balance are readable. It exposes no order route and always reports production
+arming as disabled. The funded gate requires separate demo and operator
+acceptance.
+
 ## Kalshi demo account check
 
 Generate a separate key in the [Kalshi demo environment](https://docs.kalshi.com/getting_started/demo_env)
@@ -197,25 +216,6 @@ recorded order, reconcile the account, and reject a retry of the same signal ID.
 If a step fails, the script engages the demo kill switch. Rerun with
 `--recover-active YOUR_DEMO_TICKER` to inspect and reconcile the saved test
 order without submitting another bid.
-
-### Read-only Kalshi production preflight
-
-A separately configured primary-account read key may be checked using
-`KALSHI_PRODUCTION_READ_KEY_ID` and `KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE`.
-Use the name recorded for that key at the venue and a previously saved demo
-account checkpoint for the environment separation test:
-
-```sh
-strathub kalshi-production-check --demo-checkpoint demo-account.json \
-  --expected-key-name "StratHub preflight" --ticker YOUR_MARKET --confirm-production-read
-```
-
-The preflight uses the fixed production read origin. It verifies that the
-credential is distinct from the saved demo key, that the venue returns the
-expected primary-account read scope, and that the selected binary market and
-balance are readable. It exposes no order route and always reports production
-arming as disabled. The funded gate requires separate demo and operator
-acceptance.
 
 ## Workspace
 
