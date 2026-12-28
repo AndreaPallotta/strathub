@@ -8,6 +8,7 @@ const MARKET_LIMIT: i64 = 200;
 const TOTAL_LIMIT: i64 = 500;
 const MAX_DAILY_RISK_CENTS: i64 = 300;
 const FEE_RESERVE_CENTS: i64 = 5;
+const MIN_ROUTE_INTERVAL_MS: i64 = 2_000;
 
 pub(super) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
     let age = now - observed;
@@ -35,6 +36,21 @@ pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), 
     Ok(())
 }
 
+fn route_rate(journal: &[Terminal], now: DateTime<Utc>) -> Result<(), String> {
+    if journal
+        .last()
+        .and_then(|row| row.route.reserved_at_ms)
+        .is_some_and(|previous| {
+            now.timestamp_millis().saturating_sub(previous) < MIN_ROUTE_INTERVAL_MS
+        })
+    {
+        return Err(
+            "Demo route rate limit requires two seconds after the last reserved attempt".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn authorize(
     journal: &[Terminal],
     account: &DemoCheckpoint,
@@ -42,6 +58,7 @@ pub(super) fn authorize(
     cents: u8,
     now: DateTime<Utc>,
 ) -> Result<RouteMeta, String> {
+    route_rate(journal, now)?;
     if !(1..=99).contains(&cents) {
         return Err(
             "Demo per-order limit requires one YES contract priced from 1 to 99 cents".into(),
@@ -98,6 +115,7 @@ pub(super) fn authorize(
         day: date,
         reserve_cents: reserve,
         opening_risk_cents: opening_risk,
+        reserved_at_ms: Some(now.timestamp_millis()),
     })
 }
 
@@ -107,6 +125,7 @@ pub(super) fn authorize_reduction(
     ticker: &str,
     now: DateTime<Utc>,
 ) -> Result<(RouteMeta, u16), String> {
+    route_rate(journal, now)?;
     if journal.is_empty() || account.has_resting_orders() {
         return Err(
             "A reconciled demo position and zero resting orders are required for an exit".into(),
@@ -136,6 +155,7 @@ pub(super) fn authorize_reduction(
             day,
             reserve_cents: FEE_RESERVE_CENTS,
             opening_risk_cents,
+            reserved_at_ms: Some(now.timestamp_millis()),
         },
         quantity,
     ))

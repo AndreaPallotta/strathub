@@ -17,6 +17,8 @@ pub(super) struct RouteMeta {
     day: NaiveDate,
     reserve_cents: i64,
     opening_risk_cents: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved_at_ms: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
