@@ -7,7 +7,9 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoSubmission, KalshiDemoClient};
+use strathub_feeds::kalshi_demo::{
+    DemoCheckpoint, DemoSubmission, KalshiDemoClient, KalshiDemoMarketData,
+};
 
 mod risk;
 
@@ -19,6 +21,8 @@ pub(super) struct RouteMeta {
     opening_risk_cents: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_at_ms: Option<i64>,
+    #[serde(default)]
+    lifecycle_entry: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,6 +83,14 @@ fn result_path(dir: &Path, seq: usize) -> PathBuf {
     dir.join(format!("{seq:010}.json"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Passive,
+    Recovery,
+    Strategy,
+    Lifecycle,
+}
+
 pub(crate) async fn route(
     signal_id: &str,
     ticker: &str,
@@ -86,15 +98,12 @@ pub(crate) async fn route(
     observed_at: DateTime<Utc>,
     recovery_test: bool,
 ) -> Result<String, String> {
-    route_once(
-        signal_id,
-        ticker,
-        bid_cents,
-        observed_at,
-        recovery_test,
-        false,
-    )
-    .await
+    let entry = if recovery_test {
+        Entry::Recovery
+    } else {
+        Entry::Passive
+    };
+    route_once(signal_id, ticker, bid_cents, observed_at, entry).await
 }
 
 pub(crate) async fn route_strategy(
@@ -103,7 +112,11 @@ pub(crate) async fn route_strategy(
     bid_cents: u8,
     observed_at: DateTime<Utc>,
 ) -> Result<String, String> {
-    route_once(signal_id, ticker, bid_cents, observed_at, false, true).await
+    route_once(signal_id, ticker, bid_cents, observed_at, Entry::Strategy).await
+}
+
+pub(crate) async fn enter(signal_id: &str, ticker: &str, max_cents: u8) -> Result<String, String> {
+    route_once(signal_id, ticker, max_cents, Utc::now(), Entry::Lifecycle).await
 }
 
 async fn route_once(
@@ -111,10 +124,9 @@ async fn route_once(
     ticker: &str,
     bid_cents: u8,
     observed_at: DateTime<Utc>,
-    recovery_test: bool,
-    require_flat: bool,
+    entry: Entry,
 ) -> Result<String, String> {
-    if recovery_test && bid_cents != 1 {
+    if entry == Entry::Recovery && bid_cents != 1 {
         return Err("Demo recovery testing requires a 1-cent bid.".into());
     }
     if !valid_token(signal_id) || !valid_token(ticker) || !(1..=99).contains(&bid_cents) {
@@ -148,23 +160,38 @@ async fn route_once(
         }
         Err(error) => return halt_error(&safety, error),
     };
-    if require_flat && !baseline.is_flat_with_available_cash(0) {
-        return Err(
-            "The demo strategy runner requires a flat account without resting orders".into(),
-        );
+    if matches!(entry, Entry::Strategy | Entry::Lifecycle)
+        && !baseline.is_flat_with_available_cash(0)
+    {
+        return Err("The demo entry requires a flat account without resting orders".into());
+    }
+    if entry == Entry::Lifecycle {
+        let market_data = KalshiDemoMarketData::new().map_err(safety_error)?;
+        let market = match market_data.market(ticker).await {
+            Ok(market) => market,
+            Err(error) => return halt_error(&safety, error),
+        };
+        if !market.is_open_winner(ticker) {
+            return Err("Lifecycle entry requires an open binary winner market".into());
+        }
     }
     let quote_started = std::time::Instant::now();
     let book = match client.demo_no_bids(ticker).await {
         Ok(book) => book,
         Err(error) => return halt_error(&safety, error),
     };
-    risk::non_crossing(&book, bid_cents)?;
+    if entry == Entry::Lifecycle {
+        risk::executable_entry(&book, bid_cents)?;
+    } else {
+        risk::non_crossing(&book, bid_cents)?;
+    }
     let now = Utc::now();
     risk::fresh(observed_at, now)?;
     if safety.smoke_reserved(now).map_err(safety_error)? {
         return Err("A manual demo smoke attempt already used today's budget".into());
     }
-    let meta = risk::authorize(&journal.entries, &baseline, ticker, bid_cents, now)?;
+    let mut meta = risk::authorize(&journal.entries, &baseline, ticker, bid_cents, now)?;
+    meta.lifecycle_entry = entry == Entry::Lifecycle;
     let intent = Intent {
         version: 1,
         route: Some(meta),
@@ -184,7 +211,7 @@ async fn route_once(
         &intent,
         observed_at,
         quote_started,
-        recovery_test,
+        entry == Entry::Recovery,
     )
     .await;
     result.or_else(|error| halt_error(&safety, error))
@@ -268,6 +295,7 @@ async fn submit_and_reconcile(
     if quote_started.elapsed() > std::time::Duration::from_secs(5) {
         return Err("Demo orderbook aged out before submission".into());
     }
+    let lifecycle_entry = intent.route.is_some_and(|route| route.lifecycle_entry);
     let receipt = match intent.reduce_quantity_hundredths {
         Some(quantity) => {
             client
@@ -277,6 +305,11 @@ async fn submit_and_reconcile(
                     intent.bid_cents,
                     quantity,
                 )
+                .await
+        }
+        None if lifecycle_entry => {
+            client
+                .submit_lifecycle_bid(&intent.ticker, &intent.client_order_id, intent.bid_cents)
                 .await
         }
         None => {
@@ -296,7 +329,8 @@ async fn submit_and_reconcile(
         // for an independent process to recover.
         std::process::exit(75);
     }
-    let cancellation_acknowledged = if intent.reduce_quantity_hundredths.is_some()
+    let cancellation_acknowledged = if (lifecycle_entry
+        || intent.reduce_quantity_hundredths.is_some())
         && super::hundredths(&receipt.remaining_count) == Some(0)
     {
         true
@@ -408,6 +442,16 @@ fn finish(
             "requested_hundredths": quantity,
             "minimum_price_cents": intent.bid_cents,
             "remaining_yes_contracts": remaining.unwrap_or("0.00"),
+            "cash_change_cents": state.available_cents() - intent.baseline.available_cents(),
+        });
+    }
+    if route.lifecycle_entry {
+        let acquired = state
+            .positions()
+            .find_map(|(ticker, quantity)| (ticker == intent.ticker).then_some(quantity));
+        output["reconciled_entry"] = serde_json::json!({
+            "maximum_price_cents": intent.bid_cents,
+            "acquired_yes_contracts": acquired.unwrap_or("0.00"),
             "cash_change_cents": state.available_cents() - intent.baseline.available_cents(),
         });
     }

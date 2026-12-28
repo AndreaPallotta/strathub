@@ -219,6 +219,22 @@ If a step fails, the script engages the demo kill switch. Rerun with
 `--recover-active YOUR_DEMO_TICKER` to inspect and reconcile the saved test
 order without submitting another bid.
 
+For a supervised position lifecycle, approve a specific open demo winner
+ticker and maximum YES price, then use a new entry signal ID. The command
+requires a flat reconciled demo account, verifies one contract of executable
+depth at the cap or better, and submits a single immediate-or-cancel YES bid.
+The journal reports the acquired quantity and cash movement after reconciliation.
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-enter --ticker YOUR_DEMO_TICKER \
+  --signal-id UNIQUE_ENTRY_ID --max-cents YOUR_MAXIMUM_YES_PRICE --confirm-demo
+```
+
+A zero-fill result leaves no position. After a positive fill, optionally test
+restart recovery by running `kalshi-demo-halt` and then
+`kalshi-demo-resume --confirm-demo` from fresh processes. A disagreement in
+positions, cash, or resting orders leaves demo routing halted.
+
 After a positive guarded demo fill, an operator can explicitly approve a
 bounded reduction at a chosen YES floor price. The command uses the existing
 reconciled journal, limits the quantity to the held amount or one contract,

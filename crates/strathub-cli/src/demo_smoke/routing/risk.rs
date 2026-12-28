@@ -18,20 +18,43 @@ pub(super) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), S
     Ok(())
 }
 
-pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), String> {
-    let mut best_no = None;
-    for (price, quantity) in no_bids {
+fn yes_asks(no_bids: &[(String, String)]) -> impl Iterator<Item = Result<(i64, i64), String>> + '_ {
+    no_bids.iter().map(|(price, quantity)| {
         let price = fixed(price, 4)
             .filter(|p| (1..10_000).contains(p))
             .ok_or("Invalid price in demo book")?;
         let quantity = fixed(quantity, 2).ok_or("Invalid size in demo book")?;
+        Ok((10_000 - price, quantity))
+    })
+}
+
+pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), String> {
+    let mut best_ask = None;
+    for ask in yes_asks(no_bids) {
+        let (price, quantity) = ask?;
         if quantity > 0 {
-            best_no = Some(best_no.map_or(price, |prior: i64| prior.max(price)));
+            best_ask = Some(best_ask.map_or(price, |prior: i64| prior.min(price)));
         }
     }
-    let ask = 10_000 - best_no.ok_or("No executable YES ask in the demo book")?;
+    let ask = best_ask.ok_or("No executable YES ask in the demo book")?;
     if i64::from(bid) * 100 >= ask {
         return Err("Strategy bid would cross the fresh demo book".into());
+    }
+    Ok(())
+}
+
+pub(super) fn executable_entry(no_bids: &[(String, String)], max_cents: u8) -> Result<(), String> {
+    let mut depth = 0_i64;
+    for ask in yes_asks(no_bids) {
+        let (price, quantity) = ask?;
+        if price <= i64::from(max_cents) * 100 {
+            depth = depth.saturating_add(quantity);
+        }
+    }
+    if depth < ORDER_QUANTITY {
+        return Err(
+            "Demo YES asks within the approved cap have less than one contract of depth".into(),
+        );
     }
     Ok(())
 }
@@ -116,6 +139,7 @@ pub(super) fn authorize(
         reserve_cents: reserve,
         opening_risk_cents: opening_risk,
         reserved_at_ms: Some(now.timestamp_millis()),
+        lifecycle_entry: false,
     })
 }
 
@@ -156,6 +180,7 @@ pub(super) fn authorize_reduction(
             reserve_cents: FEE_RESERVE_CENTS,
             opening_risk_cents,
             reserved_at_ms: Some(now.timestamp_millis()),
+            lifecycle_entry: false,
         },
         quantity,
     ))
@@ -209,7 +234,9 @@ pub(super) fn verify_fill_transition(
             .ok_or("Demo fill exceeds its fee reserve")?;
         if fill.book_side != if reducing { "ask" } else { "bid" }
             || fill.ticker != intent.ticker
-            || (!reducing && fill.is_taker)
+            || (!reducing
+                && !intent.route.is_some_and(|route| route.lifecycle_entry)
+                && fill.is_taker)
         {
             return Err("Demo reported fill does not match the journaled YES intent".into());
         }
