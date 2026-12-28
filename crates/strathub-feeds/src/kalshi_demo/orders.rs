@@ -67,6 +67,109 @@ fn validate_token(value: &str) -> Result<(), FeedError> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DemoMarketIdentity {
+    pub ticker: String,
+    pub market_type: String,
+    pub status: String,
+    pub yes_sub_title: String,
+    pub rules_primary: String,
+}
+
+impl DemoMarketIdentity {
+    pub fn is_open_winner(&self, ticker: &str) -> bool {
+        let label = self.yes_sub_title.trim();
+        self.ticker == ticker
+            && self.market_type == "binary"
+            && matches!(self.status.as_str(), "active" | "open")
+            && !label.is_empty()
+            && self
+                .rules_primary
+                .to_ascii_lowercase()
+                .starts_with(&format!("if {} wins ", label.to_ascii_lowercase()))
+    }
+}
+
+/// Keyless market discovery and observation pinned to the Kalshi demo origin.
+pub struct KalshiDemoMarketData(reqwest::Client);
+
+const DEMO_READ_ORIGIN: &str = "https://external-api-read.demo.kalshi.co";
+
+impl KalshiDemoMarketData {
+    pub fn new() -> Result<Self, FeedError> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .map(Self)
+            .map_err(|_| FeedError::Http("could not initialize Kalshi demo public client".into()))
+    }
+
+    pub async fn market(&self, ticker: &str) -> Result<DemoMarketIdentity, FeedError> {
+        #[derive(Deserialize)]
+        struct MarketResponse {
+            market: DemoMarketIdentity,
+        }
+        validate_token(ticker)?;
+        let body = public_body(&self.0, DEMO_READ_ORIGIN, &format!("markets/{ticker}")).await?;
+        let response: MarketResponse = serde_json::from_str(&body)
+            .map_err(|_| FeedError::Json("invalid Kalshi demo market identity".into()))?;
+        if !response.market.is_open_winner(ticker) {
+            return Err(invalid(
+                "Kalshi demo contract is not an open binary YES game-winner market",
+            ));
+        }
+        Ok(response.market)
+    }
+
+    pub async fn orderbook(&self, ticker: &str) -> Result<strathub_core::OrderBook, FeedError> {
+        read_orderbook(&self.0, DEMO_READ_ORIGIN, ticker).await
+    }
+}
+
+async fn read_orderbook(
+    http: &reqwest::Client,
+    origin: &str,
+    ticker: &str,
+) -> Result<strathub_core::OrderBook, FeedError> {
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    let body = book_body(http, origin, ticker).await?;
+    crate::parse_orderbook_response(ticker, &body, observed_at_ms)
+        .map_err(|_| invalid("invalid Kalshi demo orderbook"))
+}
+
+async fn book_body(
+    http: &reqwest::Client,
+    origin: &str,
+    ticker: &str,
+) -> Result<String, FeedError> {
+    validate_token(ticker)?;
+    public_body(http, origin, &format!("markets/{ticker}/orderbook")).await
+}
+
+async fn public_body(
+    http: &reqwest::Client,
+    origin: &str,
+    path: &str,
+) -> Result<String, FeedError> {
+    let response = http
+        .get(format!("{origin}/trade-api/v2/{path}"))
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+        .map_err(|_| FeedError::Http("Kalshi demo public market request failed".into()))?;
+    if !response.status().is_success() {
+        return Err(FeedError::Http(format!(
+            "Kalshi demo public market returned {}",
+            response.status()
+        )));
+    }
+    response
+        .text()
+        .await
+        .map_err(|_| FeedError::Http("could not read Kalshi demo market response".into()))
+}
+
 impl KalshiDemoClient {
     /// Return NO bids whose complementary prices form the YES ask side.
     pub async fn demo_no_bids(&self, ticker: &str) -> Result<Vec<(String, String)>, FeedError> {
@@ -78,7 +181,7 @@ impl KalshiDemoClient {
         struct Book {
             no_dollars: Vec<(String, String)>,
         }
-        let body = self.demo_book_body(ticker).await?;
+        let body = book_body(&self.http, &self.origin, ticker).await?;
         let response: BookResponse = serde_json::from_str(&body)
             .map_err(|_| FeedError::Json("invalid Kalshi demo orderbook".into()))?;
         Ok(response.orderbook_fp.no_dollars)
@@ -89,34 +192,7 @@ impl KalshiDemoClient {
         &self,
         ticker: &str,
     ) -> Result<strathub_core::OrderBook, FeedError> {
-        let observed_at_ms = chrono::Utc::now().timestamp_millis();
-        let body = self.demo_book_body(ticker).await?;
-        crate::parse_orderbook_response(ticker, &body, observed_at_ms)
-            .map_err(|_| FeedError::InvalidPayload("invalid Kalshi demo orderbook".into()))
-    }
-
-    async fn demo_book_body(&self, ticker: &str) -> Result<String, FeedError> {
-        validate_token(ticker)?;
-        let response = self
-            .http
-            .get(format!(
-                "{}/trade-api/v2/markets/{ticker}/orderbook",
-                self.origin
-            ))
-            .timeout(std::time::Duration::from_secs(3))
-            .send()
-            .await
-            .map_err(|_| FeedError::Http("Kalshi demo book request failed".into()))?;
-        if !response.status().is_success() {
-            return Err(FeedError::Http(format!(
-                "Kalshi demo book returned {}",
-                response.status()
-            )));
-        }
-        response
-            .text()
-            .await
-            .map_err(|_| FeedError::Http("could not read Kalshi demo orderbook".into()))
+        read_orderbook(&self.http, &self.origin, ticker).await
     }
 
     /// Place one post-only YES bid for at most five cents with a short venue expiry.

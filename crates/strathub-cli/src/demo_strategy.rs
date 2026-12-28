@@ -6,7 +6,10 @@ use strathub_core::{
     AccountLedger, FeeSchedule, MeanReversionMmStrategy, OrderBook, OrderIntent, OrderSide,
     Outcome, Strategy, StrategyContext, StrategyParams, Venue,
 };
-use strathub_feeds::Sport;
+use strathub_feeds::{
+    kalshi_demo::{DemoMarketIdentity, KalshiDemoMarketData},
+    Sport,
+};
 
 const STRATEGY: &str = "mean_reversion_mm";
 const MAX_QUOTE_AGE_MS: i64 = 5_000;
@@ -18,6 +21,8 @@ struct Journal {
     strategy: String,
     league: Sport,
     ticker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    market: Option<DemoMarketIdentity>,
     samples: Vec<Sample>,
 }
 
@@ -142,9 +147,13 @@ pub(crate) async fn run(
     if path.try_exists().map_err(|error| error.to_string())? {
         return Err("Demo signal journal already exists. Use replay to inspect it.".into());
     }
-    let client = demo_smoke::client_from_env()?;
+    let market_data = KalshiDemoMarketData::new().map_err(|err| err.to_string())?;
+    let market = market_data
+        .market(ticker)
+        .await
+        .map_err(|err| err.to_string())?;
     if armed {
-        let account = client
+        let account = demo_smoke::client_from_env()?
             .check_account()
             .await
             .map_err(|error| error.to_string())?;
@@ -168,11 +177,12 @@ pub(crate) async fn run(
         strategy: STRATEGY.into(),
         league,
         ticker: ticker.into(),
+        market: Some(market),
         samples: Vec::with_capacity(usize::from(count)),
     };
     let mut failure = None;
     for index in 0..count {
-        let book = match client.demo_orderbook(ticker).await {
+        let book = match market_data.orderbook(ticker).await {
             Ok(book) => book,
             Err(error) => {
                 failure = Some(error.to_string());
@@ -204,6 +214,15 @@ pub(crate) async fn run(
     }
     if let Some(sample) = journal.samples.last() {
         if let Some(bid) = sample.decision.bid_cents.filter(|_| armed) {
+            let current = market_data
+                .market(ticker)
+                .await
+                .map_err(|err| err.to_string())?;
+            if journal.market.as_ref().map(|market| &market.rules_primary)
+                != Some(&current.rules_primary)
+            {
+                return Err("Demo winner market rules changed since observation".into());
+            }
             let observed = DateTime::from_timestamp_millis(sample.book.timestamp_ms)
                 .ok_or("invalid demo quote timestamp")?;
             return demo_smoke::route_strategy(&sample.decision.signal_id, ticker, bid, observed)
@@ -216,6 +235,7 @@ pub(crate) async fn run(
 fn summary(journal: &Journal) -> Result<String, String> {
     serde_json::to_string_pretty(&serde_json::json!({
         "environment": "kalshi_demo", "strategy": journal.strategy, "league": journal.league,
+        "market": journal.market,
         "ticker": journal.ticker, "samples": journal.samples.len(),
         "last_decision": journal.samples.last().map(|sample| &sample.decision)
     }))
@@ -230,6 +250,20 @@ pub(crate) fn replay(path: &Path) -> Result<String, String> {
         || league_for(&journal.ticker)? != journal.league
     {
         return Err("Unsupported demo strategy journal or market identity".into());
+    }
+    if journal
+        .market
+        .as_ref()
+        .is_some_and(|market| !market.is_open_winner(&journal.ticker))
+    {
+        return Err("Demo journal market identity does not match the recorded winner".into());
+    }
+    if journal
+        .market
+        .as_ref()
+        .is_some_and(|market| !market.is_open_winner(&journal.ticker))
+    {
+        return Err("Demo journal market identity does not match the recorded winner".into());
     }
     let mut evaluator = Evaluation::new()?;
     for (index, sample) in journal.samples.iter().enumerate() {
@@ -256,6 +290,21 @@ mod tests {
 
     const TICKER: &str = "KXNCAAMBGAME-26DEC22DEMO-HOME";
 
+    #[test]
+    fn public_market_identity_disallows_wrong_tickers_and_non_winner_rules() {
+        let mut market = DemoMarketIdentity {
+            ticker: TICKER.to_owned(),
+            status: "active".into(),
+            market_type: "binary".into(),
+            yes_sub_title: "Home Team".into(),
+            rules_primary: "If Home Team wins this game, the market resolves to Yes.".into(),
+        };
+        assert!(market.is_open_winner(TICKER));
+        assert!(!market.is_open_winner("DIFFERENT"));
+        market.rules_primary = "If Home Team leads at halftime, the market resolves to Yes.".into();
+        assert!(!market.is_open_winner(TICKER));
+    }
+
     fn book(bid: f64, ask: f64, timestamp: i64) -> OrderBook {
         let level = |price| PriceLevel::new(Price::new(price).unwrap(), 5.0).unwrap();
         OrderBook::new(
@@ -278,6 +327,7 @@ mod tests {
             strategy: STRATEGY.into(),
             league: Sport::NcaaBasketball,
             ticker: TICKER.into(),
+            market: None,
             samples: Vec::new(),
         };
         for (index, (book, receipt)) in [
