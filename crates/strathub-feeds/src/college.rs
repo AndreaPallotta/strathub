@@ -35,6 +35,15 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
             rules_phrase: "overtime is included",
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
         }),
+        Sport::NcaaWomensBasketball => Some(CollegeMarketRules {
+            // Kalshi and the observed Polymarket series have different postponement and void rules.
+            polymarket_slug: None,
+            espn_group: Some("50"),
+            allow_kalshi_only: true,
+            game_label: "women's college basketball",
+            rules_phrase: "",
+            settlement: SettlementSemantics::OfficialGameWinner,
+        }),
         Sport::NcaaBaseball => Some(CollegeMarketRules {
             polymarket_slug: Some("ncaabaseball"),
             espn_group: None,
@@ -201,7 +210,8 @@ pub fn pair_college_markets(
     let candidates: Vec<_> = polymarket
         .iter()
         .filter_map(|market| {
-            if market.status != "active"
+            if rules.polymarket_slug.is_none()
+                || market.status != "active"
                 || !market
                     .description
                     .as_deref()?
@@ -396,6 +406,44 @@ mod tests {
             "2026-12-21T20:00:00Z", [("NEOM","Omaha"), ("HOW","Howard")], Some(1170),
             "Overtime is included if played.",
         );
+    }
+
+    #[test]
+    fn womens_basketball_matches_the_verified_kalshi_proposition_only() {
+        let league = Sport::NcaaWomensBasketball;
+        let kickoff = "2026-12-28T19:00:00Z";
+        let game = parse_college_game(
+            &json!({"id":"401916023","date":kickoff,"competitions":[{
+                "status":{"type":{"name":"STATUS_IN_PROGRESS"},"period":1,"displayClock":"9:47"},
+                "competitors":[
+                    {"homeAway":"away","team":{"abbreviation":"COFC","location":"Charleston"}},
+                    {"homeAway":"home","team":{"abbreviation":"VT","location":"Virginia Tech"}}
+                ]
+            }]}),
+            1,
+            league,
+        )
+        .unwrap();
+        let kalshi = parse_markets_response(&json!({"markets":[
+            {"ticker":"KXNCAAWBGAME-26DEC28COFCVT-VT","status":"active","rules_primary":
+                "If Virginia Tech wins the Charleston vs Virginia Tech women's college basketball game originally scheduled for Dec 28, 2026, then the market resolves to Yes."},
+            {"ticker":"KXNCAAWBGAME-26DEC28COFCVT-COFC","status":"active","rules_primary":
+                "If Charleston wins the Charleston vs Virginia Tech men's college basketball game originally scheduled for Dec 28, 2026, then the market resolves to Yes."}
+        ]}).to_string()).unwrap();
+        let poly = parse_gamma_markets(&json!([{
+            "id":"9","active":true,"gameStartTime":kickoff,"outcomes":"[\"Virginia Tech\",\"Charleston\"]",
+            "clobTokenIds":"[\"1001\",\"1002\"]","description":"Official final result, including overtime."
+        }]).to_string()).unwrap();
+        assert_eq!(game.state.clock_seconds, Some(587));
+        let pairs = pair_college_markets(league, &kalshi, &poly, &[game]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].kalshi_yes_team, "VT");
+        assert_eq!(pairs[0].event_key, "espn-401916023");
+        assert_eq!(
+            pairs[0].settlement_semantics,
+            SettlementSemantics::OfficialGameWinner
+        );
+        assert!(pairs[0].polymarket.is_none());
     }
 
     #[test]

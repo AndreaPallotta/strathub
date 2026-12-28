@@ -15,6 +15,7 @@ pub enum Sport {
     Mls,
     NcaaFootball,
     NcaaBasketball,
+    NcaaWomensBasketball,
     NcaaBaseball,
     NcaaHockey,
     NcaaSoccer,
@@ -30,13 +31,14 @@ pub enum SportFamily {
 }
 
 impl Sport {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Nfl,
         Self::Nba,
         Self::Nhl,
         Self::Mls,
         Self::NcaaFootball,
         Self::NcaaBasketball,
+        Self::NcaaWomensBasketball,
         Self::NcaaBaseball,
         Self::NcaaHockey,
         Self::NcaaSoccer,
@@ -45,7 +47,9 @@ impl Sport {
     pub const fn family(self) -> SportFamily {
         match self {
             Self::Nfl | Self::NcaaFootball => SportFamily::Football,
-            Self::Nba | Self::NcaaBasketball => SportFamily::Basketball,
+            Self::Nba | Self::NcaaBasketball | Self::NcaaWomensBasketball => {
+                SportFamily::Basketball
+            }
             Self::NcaaBaseball => SportFamily::Baseball,
             Self::Nhl | Self::NcaaHockey => SportFamily::Hockey,
             Self::Mls | Self::NcaaSoccer => SportFamily::Soccer,
@@ -60,6 +64,7 @@ impl Sport {
             Self::Mls => "mls",
             Self::NcaaFootball => "ncaa_football",
             Self::NcaaBasketball => "ncaa_basketball",
+            Self::NcaaWomensBasketball => "ncaa_womens_basketball",
             Self::NcaaBaseball => "ncaa_baseball",
             Self::NcaaHockey => "ncaa_hockey",
             Self::NcaaSoccer => "ncaa_soccer",
@@ -74,6 +79,7 @@ impl Sport {
             Self::Mls => "KXMLSGAME",
             Self::NcaaFootball => "KXNCAAFGAME",
             Self::NcaaBasketball => "KXNCAAMBGAME",
+            Self::NcaaWomensBasketball => "KXNCAAWBGAME",
             Self::NcaaBaseball => "KXNCAABBGAME",
             Self::NcaaHockey => "KXNCAAHGAME",
             Self::NcaaSoccer => "KXNCAAMSOCCERGAME",
@@ -88,6 +94,7 @@ impl Sport {
             Self::Mls => "soccer/usa.1",
             Self::NcaaFootball => "football/college-football",
             Self::NcaaBasketball => "basketball/mens-college-basketball",
+            Self::NcaaWomensBasketball => "basketball/womens-college-basketball",
             Self::NcaaBaseball => "baseball/college-baseball",
             Self::NcaaHockey => "hockey/mens-college-hockey",
             Self::NcaaSoccer => return None,
@@ -300,7 +307,9 @@ pub(crate) fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Op
         let (minutes, seconds) = clock.split_once(':')?;
         let minutes: u32 = minutes.parse().ok()?;
         let seconds: u32 = seconds.parse().ok()?;
-        let max_minutes = if matches!(sport, Sport::NcaaBasketball | Sport::NcaaHockey) {
+        let max_minutes = if sport == Sport::NcaaWomensBasketball {
+            10
+        } else if matches!(sport, Sport::NcaaBasketball | Sport::NcaaHockey) {
             20
         } else {
             15
@@ -411,6 +420,10 @@ mod tests {
             (Sport::Nba, "basketball/nba"),
             (Sport::Nhl, "hockey/nhl"),
             (Sport::Mls, "soccer/usa.1"),
+            (
+                Sport::NcaaWomensBasketball,
+                "basketball/womens-college-basketball",
+            ),
         ];
         let event = serde_json::json!({
             "id": "event-1",
