@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use strathub_core::Venue;
+use strathub_core::{Fill, OrderSide, Outcome, SettlementEvent, Venue};
 use strathub_feeds::{FeedEvent, Sport, SportsMarketPair};
 
 const NCAA: [Sport; 6] = [
@@ -32,6 +32,40 @@ struct MarketCoverage {
     fees_usd: f64,
     settlement_events: u64,
     last_settlement_received_at_ms: Option<i64>,
+    last_winning_outcome: Option<Outcome>,
+    paper_position_settlement_events: u64,
+    settled_paper_contracts: f64,
+    #[serde(skip)]
+    open_contracts: BTreeMap<(String, Outcome), f64>,
+}
+
+impl MarketCoverage {
+    fn record_fill(&mut self, fill: &Fill) {
+        self.fills += 1;
+        self.fees_usd += fill.fee_usd;
+        let quantity = self
+            .open_contracts
+            .entry((fill.strategy_id.clone(), fill.outcome))
+            .or_default();
+        *quantity += match fill.side {
+            OrderSide::Buy => fill.filled_quantity,
+            OrderSide::Sell => -fill.filled_quantity,
+        };
+    }
+
+    fn record_settlement(&mut self, event: &SettlementEvent, now: i64) {
+        self.settlement_events += 1;
+        self.last_settlement_received_at_ms = Some(now);
+        self.last_winning_outcome = Some(event.winning_outcome);
+        let quantity: f64 = std::mem::take(&mut self.open_contracts)
+            .into_values()
+            .filter(|qty| *qty > 1e-9)
+            .sum();
+        if quantity > 0.0 {
+            self.paper_position_settlement_events += 1;
+            self.settled_paper_contracts += quantity;
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -150,6 +184,39 @@ impl Coverage {
             .get_mut(market)
     }
 
+    fn league_status(&self, sport: Sport, league: &LeagueCoverage) -> &'static str {
+        if league.fixtures.is_empty() {
+            return league.discovery.no_subscription_reason();
+        }
+        let markets = league.markets.iter().flat_map(|(venue, markets)| {
+            markets.iter().filter_map(|(ticker, market)| {
+                self.identities
+                    .get(&(*venue, ticker.clone()))
+                    .filter(|identity| {
+                        identity.len() == 1 && identity.first().is_some_and(|(s, _)| *s == sport)
+                    })
+                    .map(|_| market)
+            })
+        });
+        if !markets
+            .clone()
+            .any(|market| market.fresh_two_sided_quotes > 0)
+        {
+            "no_fresh_two_sided_quotes"
+        } else if !markets.clone().any(|market| market.fills > 0) {
+            "no_paper_fills"
+        } else if !markets.clone().any(|market| market.settlement_events > 0) {
+            "no_settlement_observations"
+        } else if !markets
+            .clone()
+            .any(|market| market.paper_position_settlement_events > 0)
+        {
+            "settlements_without_matching_open_paper_position"
+        } else {
+            "fill_and_settlement_observations"
+        }
+    }
+
     fn observe(&mut self, entry: &Entry) {
         let now = entry.received_at_ms;
         match &entry.event {
@@ -163,6 +230,7 @@ impl Coverage {
                 event,
                 fills,
                 execution_reports,
+                processing_error,
                 ..
             } => {
                 match event {
@@ -180,13 +248,12 @@ impl Coverage {
                             market.last_quote_received_at_ms = Some(now);
                         }
                     }
-                    FeedEvent::Settlement(event) => {
+                    FeedEvent::Settlement(event) if processing_error.is_none() => {
                         if let Some(market) = self.market(event.venue, &event.market_id) {
-                            market.settlement_events += 1;
-                            market.last_settlement_received_at_ms = Some(now);
+                            market.record_settlement(event, now);
                         }
                     }
-                    FeedEvent::TradeTick(_) => {}
+                    FeedEvent::TradeTick(_) | FeedEvent::Settlement(_) => {}
                 }
                 for report in execution_reports.iter().flatten() {
                     if let Some(market) = self.market(report.venue, &report.market_id) {
@@ -196,8 +263,7 @@ impl Coverage {
                 }
                 for fill in fills {
                     if let Some(market) = self.market(fill.venue, &fill.market_id) {
-                        market.fills += 1;
-                        market.fees_usd += fill.fee_usd;
+                        market.record_fill(fill);
                     }
                 }
             }
@@ -236,24 +302,7 @@ pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> 
     let scores: BTreeMap<_, _> = coverage
         .leagues
         .iter()
-        .map(|(league, coverage)| {
-            let markets = coverage.markets.values().flat_map(|venue| venue.values());
-            let status = if coverage.fixtures.is_empty() {
-                coverage.discovery.no_subscription_reason()
-            } else if !markets
-                .clone()
-                .any(|market| market.fresh_two_sided_quotes > 0)
-            {
-                "no_fresh_two_sided_quotes"
-            } else if !markets.clone().any(|market| market.fills > 0) {
-                "no_paper_fills"
-            } else if !markets.clone().any(|market| market.settlement_events > 0) {
-                "no_settlement_observations"
-            } else {
-                "fill_and_settlement_observations"
-            };
-            (league, status)
-        })
+        .map(|(&sport, league)| (sport, coverage.league_status(sport, league)))
         .collect();
     Ok(serde_json::to_string_pretty(&json!({
         "schema_version": 1,
@@ -271,7 +320,7 @@ pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strathub_core::{OrderBook, Outcome, Price, PriceLevel};
+    use strathub_core::{OrderBook, Price, PriceLevel};
 
     #[test]
     fn distinguishes_discovery_outages_and_unsubscribed_candidates() {
@@ -315,6 +364,110 @@ mod tests {
         assert_eq!(audit.no_matching_market_polls, 1);
         assert_eq!(audit.quote_rejected_observations, 1);
         assert_eq!(audit.eligible_unsubscribed_observations, 1);
+    }
+
+    #[test]
+    fn settlement_evidence_requires_an_open_position_on_the_exact_market() {
+        let sport = Sport::NcaaBasketball;
+        let mut coverage = Coverage {
+            leagues: [(sport, LeagueCoverage::default())].into(),
+            identities: BTreeMap::new(),
+            delay_ms: 0,
+            max_quote_age_ms: 5_000,
+        };
+        let pair = serde_json::from_value(json!({
+            "sport":"ncaa_basketball", "event_key":"game", "away_team":"AWAY", "home_team":"HOME",
+            "kickoff_ms":1000, "kalshi_market_id":"winner", "kalshi_yes_team":"HOME",
+            "polymarket_market_id":"same-game", "polymarket_yes_token_id":"yes",
+            "polymarket_no_token_id":"no"
+        }))
+        .unwrap();
+        coverage.register(std::slice::from_ref(&pair), 0);
+        let market = |id, event, fills| Entry {
+            id,
+            received_at_ms: 1_000 + id as i64,
+            event: Event::Market {
+                source_at_ms: 1_000 + id as i64,
+                event,
+                fills,
+                execution_reports: Some(Vec::new()),
+                pnl_usd: 0.0,
+                processing_error: None,
+            },
+        };
+        let price = Price::new(0.45).unwrap();
+        let book = OrderBook::new(
+            Venue::Kalshi,
+            "winner",
+            Outcome::Yes,
+            1_001,
+            vec![PriceLevel::new(price, 5.0).unwrap()],
+            vec![PriceLevel::new(Price::new(0.5).unwrap(), 5.0).unwrap()],
+        )
+        .unwrap();
+        let fill = |strategy: &str, side, outcome, quantity| Fill {
+            strategy_id: strategy.into(),
+            venue: Venue::Kalshi,
+            market_id: "winner".into(),
+            outcome,
+            side,
+            requested_quantity: quantity,
+            filled_quantity: quantity,
+            vwap_price: price,
+            fee_usd: 0.0,
+            slices: Vec::new(),
+            timestamp_ms: 1_001,
+        };
+        let settle = |venue, market_id: &str| {
+            FeedEvent::Settlement(SettlementEvent {
+                venue,
+                market_id: market_id.into(),
+                winning_outcome: Outcome::Yes,
+                timestamp_ms: 1_002,
+            })
+        };
+        coverage.observe(&market(
+            1,
+            FeedEvent::OrderBookSnapshot(book.clone()),
+            vec![fill("closed", OrderSide::Buy, Outcome::Yes, 1.0)],
+        ));
+        coverage.observe(&market(2, settle(Venue::Polymarket, "same-game"), vec![]));
+        assert_eq!(
+            coverage.league_status(sport, &coverage.leagues[&sport]),
+            "settlements_without_matching_open_paper_position"
+        );
+
+        coverage.observe(&market(
+            3,
+            FeedEvent::OrderBookSnapshot(book),
+            vec![
+                fill("closed", OrderSide::Sell, Outcome::Yes, 1.0),
+                fill("held", OrderSide::Buy, Outcome::No, 0.75),
+            ],
+        ));
+        coverage.observe(&market(4, settle(Venue::Kalshi, "winner"), vec![]));
+        coverage.observe(&market(5, settle(Venue::Kalshi, "winner"), vec![]));
+        let league = &coverage.leagues[&sport];
+        assert_eq!(
+            coverage.league_status(sport, league),
+            "fill_and_settlement_observations"
+        );
+        let kalshi = &league.markets[&Venue::Kalshi]["winner"];
+        assert_eq!(kalshi.settlement_events, 2);
+        assert_eq!(kalshi.paper_position_settlement_events, 1);
+        assert_eq!(kalshi.settled_paper_contracts, 0.75);
+
+        coverage.register(
+            &[SportsMarketPair {
+                event_key: "conflict".into(),
+                ..pair
+            }],
+            1_006,
+        );
+        assert_ne!(
+            coverage.league_status(sport, &coverage.leagues[&sport]),
+            "fill_and_settlement_observations"
+        );
     }
 
     #[test]

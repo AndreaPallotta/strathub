@@ -394,6 +394,9 @@ in the summary. Ambiguous market identities are excluded from quote and fill
 attribution. Recent rolling captures also record discovery failures and
 matching candidates that failed quote checks or stayed outside the selected
 subscriptions. Discovery only examines the rolling subscription window.
+A settlement sample qualifies when the venue resolves the exact market while
+a replayed paper position is still open. The report records the settled
+contract count and winning outcome.
 
 Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
