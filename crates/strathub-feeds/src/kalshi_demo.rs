@@ -513,6 +513,12 @@ mod tests {
                     "POST",
                     "/events/orders",
                     "201 Created",
+                    r#"{"order_id":"entry-order","client_order_id":"entry-1","fill_count":"1.00","remaining_count":"0.00"}"#,
+                ),
+                (
+                    "POST",
+                    "/events/orders",
+                    "201 Created",
                     r#"{"order_id":"order-3","client_order_id":"reduce-1","fill_count":"0.25","remaining_count":"0.00"}"#,
                 ),
             ] {
@@ -543,6 +549,13 @@ mod tests {
                         assert_eq!(body["reduce_only"], true);
                         assert_eq!(body["post_only"], false);
                         assert!(body.get("expiration_time").is_none());
+                    } else if body["client_order_id"] == "entry-1" {
+                        assert_eq!(body["side"], "bid");
+                        assert_eq!(body["count"], "1.00");
+                        assert_eq!(body["price"], "0.4200");
+                        assert_eq!(body["time_in_force"], "immediate_or_cancel");
+                        assert!(body.get("expiration_time").is_none());
+                        assert!(body.get("post_only").is_none());
                     } else {
                         assert_eq!(body["side"], "bid");
                         assert_eq!(body["count"], "1.00");
@@ -648,6 +661,12 @@ mod tests {
                 .order_id,
             "order-2"
         );
+        let entry = client
+            .submit_lifecycle_bid("GAME-A", "entry-1", 42)
+            .await
+            .unwrap();
+        assert_eq!(entry.fill_count, "1.00");
+        assert_eq!(entry.remaining_count, "0.00");
         assert!(client
             .submit_reduce_yes("GAME-A", "reduce-1", 50, 101)
             .await

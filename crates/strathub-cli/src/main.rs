@@ -275,6 +275,17 @@ enum Command {
         #[arg(long)]
         recovery_test: bool,
     },
+    /// Supervise a single one-contract IOC YES entry for a demo lifecycle test.
+    KalshiDemoEnter {
+        #[arg(long)]
+        signal_id: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=99))]
+        max_cents: u8,
+        #[arg(long, required = true)]
+        confirm_demo: bool,
+    },
     /// Reduce at most one reconciled YES contract with a demo-only IOC ask.
     KalshiDemoReduce {
         #[arg(long)]
@@ -1898,6 +1909,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             confirm_demo: _,
             recovery_test,
         }) => demo_smoke::route(&signal_id, &ticker, bid_cents, observed_at, recovery_test).await,
+        Some(Command::KalshiDemoEnter {
+            signal_id,
+            ticker,
+            max_cents,
+            confirm_demo: _,
+        }) => demo_smoke::enter(&signal_id, &ticker, max_cents).await,
         Some(Command::KalshiDemoReduce {
             signal_id,
             ticker,

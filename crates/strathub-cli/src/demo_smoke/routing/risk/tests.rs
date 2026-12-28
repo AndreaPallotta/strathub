@@ -84,6 +84,13 @@ fn enforce_exposure_daily_budget_and_freshness() {
     assert!(non_crossing(&[("0.7500".into(), "1.00".into())], 24).is_ok());
     assert!(non_crossing(&[("0.7500".into(), "1.00".into())], 25).is_err());
     assert!(non_crossing(&[], 5).is_err());
+    let book = [
+        ("0.7500".into(), "0.60".into()),
+        ("0.7400".into(), "0.50".into()),
+    ];
+    assert!(executable_entry(&book, 25).is_err());
+    assert!(executable_entry(&book, 26).is_ok());
+    assert!(executable_entry(&[], 99).is_err());
 }
 
 #[test]
@@ -145,6 +152,20 @@ fn reconcile_partial_fills_and_unacknowledged_orders() {
     )
     .unwrap_err()
     .contains("positions"));
+    evidence.fills[0].is_taker = true;
+    let filled = account(9_997, &[("GAME", "0.25")]);
+    assert!(verify_fill_transition(&intent, &evidence, &filled, now()).is_err());
+    let mut lifecycle_route = intent.route.unwrap();
+    lifecycle_route.lifecycle_entry = true;
+    let intent = Intent {
+        route: Some(lifecycle_route),
+        ..intent
+    };
+    assert!(verify_fill_transition(&intent, &evidence, &filled, now()).is_ok());
+    evidence.fills[0].yes_price_dollars = "0.0801".into();
+    assert!(verify_fill_transition(&intent, &evidence, &filled, now())
+        .unwrap_err()
+        .contains("price bound"));
     evidence.order = None;
     evidence.fills.clear();
     let recovered_at = now() + TimeDelta::seconds(90);
