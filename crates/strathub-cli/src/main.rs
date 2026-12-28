@@ -2346,6 +2346,7 @@ mod tests {
         let leagues = [
             (CliSport::Football, Sport::NcaaFootball),
             (CliSport::Basketball, Sport::NcaaBasketball),
+            (CliSport::Basketball, Sport::NcaaWomensBasketball),
             (CliSport::Baseball, Sport::NcaaBaseball),
             (CliSport::Hockey, Sport::NcaaHockey),
             (CliSport::Soccer, Sport::NcaaSoccer),
