@@ -316,6 +316,19 @@ Kalshi win or draw contracts for 90 minutes plus stoppage time. NCAA soccer
 currently runs as Kalshi-only paper and skips schools and rules it cannot match
 unambiguously.
 
+For a per-league NCAA report from a completed paper bundle:
+
+```sh
+strathub audit-ncaa-run data/shadow/YOUR_CAPTURE.ndjson.gz.bundle
+```
+
+The audit verifies replay and lists the subscribed fixtures, exact market IDs,
+fresh two-sided quotes, fills and settlement feed observations by league.
+Leagues without subscriptions or without fill or settlement samples are visible
+in the summary. Ambiguous market identities are excluded from quote and fill
+attribution. Game candidates outside the recorded subscriptions are outside
+the coverage counts.
+
 Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on
 NFL games, each with its own paper positions. You can override the leagues,
@@ -594,16 +607,3 @@ bundle. Run comparisons describe the observed differences between verified
 runs. A supplied scorecard assessment uses the rows in that file, with replay
 verification scoped to the review command's run arguments. See the
 [version 1 review fixture](crates/strathub-cli/tests/fixtures/run-review-v1.json).
-
-For a per-league NCAA report from a completed paper bundle:
-
-```sh
-strathub audit-ncaa-run data/shadow/YOUR_CAPTURE.ndjson.gz.bundle
-```
-
-The audit verifies replay and lists the subscribed fixtures, exact market IDs,
-fresh two-sided quotes, fills and settlement feed observations by league.
-Leagues without subscriptions or without fill or settlement samples are visible
-in the summary. Ambiguous market identities are excluded from quote and fill
-attribution. Game candidates outside the recorded subscriptions are outside
-the coverage counts.
