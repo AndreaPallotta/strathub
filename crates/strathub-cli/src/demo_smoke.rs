@@ -8,7 +8,7 @@ use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoFill, DemoOrderState, Kals
 
 mod routing;
 mod safety;
-pub(crate) use routing::{route, route_strategy};
+pub(crate) use routing::{reduce, route, route_strategy};
 use safety::Safety;
 
 #[derive(Serialize, Deserialize)]
@@ -19,6 +19,8 @@ struct Intent {
     ticker: String,
     client_order_id: String,
     bid_cents: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reduce_quantity_hundredths: Option<u16>,
     submitted_after: i64,
     expires_at: i64,
     baseline: DemoCheckpoint,
@@ -70,6 +72,7 @@ pub(crate) async fn run(ticker: &str, bid_cents: u8, journal: &Path) -> Result<S
             std::process::id()
         ),
         bid_cents,
+        reduce_quantity_hundredths: None,
         submitted_after: now.timestamp() - 30,
         expires_at: now.timestamp() + 60,
         baseline,
