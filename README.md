@@ -238,10 +238,24 @@ positions, cash, or resting orders leaves demo routing halted.
 After a positive guarded demo fill, an operator can explicitly approve a
 bounded reduction at a chosen YES floor price. The command uses the existing
 reconciled journal, limits the quantity to the held amount or one contract,
-and sends a venue-enforced reduce-only IOC ask on demo.
+and sends a venue-enforced reduce-only IOC ask on demo. To exercise the complete
+entry, restart reconciliation, and exit with approved terms, use the script with
+a new output directory:
 
 ```sh
-cargo run -p strathub-cli -- kalshi-demo-reduce --ticker YOUR_DEMO_TICKER   --signal-id UNIQUE_EXIT_ID --floor-cents YOUR_MINIMUM_YES_PRICE --confirm-demo
+./scripts/kalshi-demo-lifecycle-test.sh DEMO_TICKER ENTRY_CAP_CENTS \
+  EXIT_FLOOR_CENTS NEW_REPORT_DIR --confirm-demo
+```
+
+The report contains fill prices, sizes, fees, cash changes and residual exposure.
+It omits account and order identifiers. The script stops on a zero-fill entry
+or remains an incomplete test when the exit leaves a position open.
+
+For a separately approved exit, run:
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-reduce --ticker YOUR_DEMO_TICKER \
+  --signal-id UNIQUE_EXIT_ID --floor-cents YOUR_MINIMUM_YES_PRICE --confirm-demo
 ```
 
 A partial exit reports the remaining YES quantity and reconciled cash change.
