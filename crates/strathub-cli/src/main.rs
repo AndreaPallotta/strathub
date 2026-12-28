@@ -455,6 +455,12 @@ enum Command {
     /// Benchmark executable cross-venue opportunities against recorded mean reversion.
     BenchmarkCrossVenue {
         path: PathBuf,
+        /// Additional verified run bundles with the same execution assumptions.
+        #[arg(long = "compare-run")]
+        compare_run: Vec<PathBuf>,
+        /// Allocate fills from the recorded strategies before benchmark legs.
+        #[arg(long)]
+        share_recorded_depth: bool,
         #[arg(long, default_value_t = 0.10)]
         minimum_edge_usd: f64,
     },
@@ -1895,9 +1901,16 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::AuditRun { path }) => run_audit::audit(&path).map_err(|e| e.to_string()),
         Some(Command::BenchmarkCrossVenue {
             path,
+            compare_run,
+            share_recorded_depth,
             minimum_edge_usd,
-        }) => cross_venue_benchmark::benchmark(&path, minimum_edge_usd)
-            .map_err(|error| error.to_string()),
+        }) => cross_venue_benchmark::benchmark(
+            &path,
+            &compare_run,
+            minimum_edge_usd,
+            share_recorded_depth,
+        )
+        .map_err(|err| err.to_string()),
         Some(Command::InspectRun { path }) => {
             shadow_bundle::inspect(&path).map_err(|e| e.to_string())
         }
