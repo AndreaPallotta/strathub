@@ -199,8 +199,8 @@ cargo run -p strathub-cli -- kalshi-demo-strategy-replay \
   --journal /path/to/new-demo-signals.json
 ```
 
-Add `--confirm-demo` to the first command to allow a single eligible passive
-YES bid on a flat demo account. Use a new journal for each run. The guarded
+Add `--confirm-demo --max-bid-cents YOUR_APPROVED_PRICE` to allow a single
+eligible passive YES bid on a flat demo account. The cap is recorded and replayed. Use a new journal for each run. The guarded
 router checks the live demo book and its existing limits before submitting.
 An armed run can finish without a signal. The replay command reads the saved
 quotes and decisions offline.
