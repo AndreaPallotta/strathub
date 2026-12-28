@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "market_slug": "fixture-game-winner",
+  "yes_tick_cents": 1,
+  "starting_cash_micros": 10000000,
+  "events": [
+    {"type":"submit","signal_id":"reject-1","market_slug":"fixture-game-winner","side":"BID","yes_limit_cents":40,"executable_yes_cents":40,"depth_hundredths":100,"quote_age_ms":100},
+    {"type":"reject","signal_id":"reject-1"},
+    {"type":"submit","signal_id":"entry-1","market_slug":"fixture-game-winner","side":"BID","yes_limit_cents":40,"executable_yes_cents":40,"depth_hundredths":100,"quote_age_ms":100},
+    {"type":"ack","signal_id":"entry-1","order_id":"buy-ack","market_slug":"fixture-game-winner","side":"BID"},
+    {"type":"fill","fill":{"id":"buy-fill","order_id":"buy-ack","market_slug":"fixture-game-winner","side":"BID","quantity_hundredths":40,"yes_price_cents":40,"fee_micros":3000}},
+    {"type":"fill","fill":{"id":"buy-fill","order_id":"buy-ack","market_slug":"fixture-game-winner","side":"BID","quantity_hundredths":40,"yes_price_cents":40,"fee_micros":3000}},
+    {"type":"disconnect"},
+    {"type":"reconcile","checkpoint":{"cash_micros":9837000,"yes_hundredths":40,"resting_order_id":"buy-ack","resting_hundredths":60}},
+    {"type":"cancel","order_id":"buy-ack"},
+    {"type":"restart"},
+    {"type":"reconcile","checkpoint":{"cash_micros":9837000,"yes_hundredths":40,"resting_order_id":null,"resting_hundredths":0}},
+    {"type":"resume"},
+    {"type":"submit","signal_id":"reduce-1","market_slug":"fixture-game-winner","side":"ASK","yes_limit_cents":50,"executable_yes_cents":55,"depth_hundredths":40,"quote_age_ms":200},
+    {"type":"ack","signal_id":"reduce-1","order_id":"sell-ack","market_slug":"fixture-game-winner","side":"ASK"},
+    {"type":"fill","fill":{"id":"sell-fill","order_id":"sell-ack","market_slug":"fixture-game-winner","side":"ASK","quantity_hundredths":15,"yes_price_cents":55,"fee_micros":2000}},
+    {"type":"cancel","order_id":"sell-ack"},
+    {"type":"settle","market_slug":"fixture-game-winner","yes_won":true}
+  ]
+}

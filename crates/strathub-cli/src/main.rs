@@ -35,6 +35,7 @@ use strathub_feeds::{
     POLYMARKET_DATA_API_URL, POLYMARKET_GAMMA_URL, POLYMARKET_WS_URL,
 };
 
+mod polymarket_us_rehearsal;
 mod position_exit_compare;
 mod scorecard;
 mod scorecard_export;
@@ -220,6 +221,13 @@ impl From<CliOutcome> for Outcome {
 enum Command {
     /// Show version and workspace crate info
     Version,
+    /// Rehearse Polymarket US retail routing offline and write a new report.
+    PolymarketUsRehearse {
+        #[arg(long)]
+        fixture: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+    },
     /// Verify a local Kalshi demo key with read-only portfolio requests.
     KalshiDemoCheck {
         /// Compare a fresh account snapshot against this local checkpoint.
@@ -1798,6 +1806,9 @@ fn checks_len() -> usize {
 
 async fn run_cli(cli: Cli) -> Result<String, String> {
     match cli.command {
+        Some(Command::PolymarketUsRehearse { fixture, journal }) => {
+            polymarket_us_rehearsal::run(&fixture, &journal).map_err(|error| error.to_string())
+        }
         Some(Command::KalshiDemoCheck {
             checkpoint,
             initialize_checkpoint,
