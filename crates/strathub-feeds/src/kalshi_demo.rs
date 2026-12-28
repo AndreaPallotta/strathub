@@ -22,6 +22,9 @@ const BASE_PATH: &str = "/trade-api/v2/portfolio";
 // The balance endpoint has a separate one-request-per-second bucket on Basic.
 const BALANCE_INTERVAL: Duration = Duration::from_millis(1050);
 
+mod production;
+pub use production::{KalshiProductionReadClient, ProductionReadiness};
+
 enum Signer {
     Ed25519(signature::Ed25519KeyPair),
     Rsa(signature::RsaKeyPair),

@@ -309,6 +309,17 @@ enum Command {
         #[arg(long, required = true)]
         confirm_demo: bool,
     },
+    /// Validate a separately configured read-only Kalshi production account and market.
+    KalshiProductionCheck {
+        #[arg(long)]
+        demo_checkpoint: PathBuf,
+        #[arg(long)]
+        expected_key_name: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, required = true)]
+        confirm_production_read: bool,
+    },
     /// Start the engine and the dashboard together.
     Up {
         #[arg(long)]
@@ -1894,6 +1905,31 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
         None | Some(Command::Version) => Ok(format_version()),
         Some(Command::Doctor) => Ok(doctor()),
+        Some(Command::KalshiProductionCheck {
+            demo_checkpoint,
+            expected_key_name,
+            ticker,
+            confirm_production_read: _,
+        }) => {
+            let key_id = std::env::var("KALSHI_PRODUCTION_READ_KEY_ID").map_err(|_| {
+                "Set KALSHI_PRODUCTION_READ_KEY_ID to a separate production read key"
+            })?;
+            let key_path = std::env::var_os("KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE")
+                .map(PathBuf::from)
+                .ok_or("Set KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE to its local PEM")?;
+            let demo = std::fs::File::open(demo_checkpoint).map_err(|err| err.to_string())?;
+            let demo = serde_json::from_reader(std::io::BufReader::new(demo))
+                .map_err(|_| "Invalid demo account checkpoint")?;
+            let client = strathub_feeds::kalshi_demo::KalshiProductionReadClient::from_key_file(
+                &key_id, &key_path, &demo,
+            )
+            .map_err(|err| err.to_string())?;
+            let state = client
+                .check(&expected_key_name, &ticker)
+                .await
+                .map_err(|err| err.to_string())?;
+            serde_json::to_string_pretty(&state).map_err(|err| err.to_string())
+        }
         Some(Command::Dev {
             command: DevCommand::Check,
         }) => dev_check(),
