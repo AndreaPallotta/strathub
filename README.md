@@ -198,6 +198,20 @@ If a step fails, the script engages the demo kill switch. Rerun with
 `--recover-active YOUR_DEMO_TICKER` to inspect and reconcile the saved test
 order without submitting another bid.
 
+After a positive guarded demo fill, an operator can explicitly approve a
+bounded reduction at a chosen YES floor price. The command uses the existing
+reconciled journal, limits the quantity to the held amount or one contract,
+and sends a venue-enforced reduce-only IOC ask on demo.
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-reduce --ticker YOUR_DEMO_TICKER   --signal-id UNIQUE_EXIT_ID --floor-cents YOUR_MINIMUM_YES_PRICE --confirm-demo
+```
+
+A partial exit reports the remaining YES quantity and reconciled cash change.
+If reconciliation fails or the process is interrupted, use the demo halt and
+resume commands before attempting another order. An external settlement or
+account change still requires review.
+
 ## Workspace
 
 - `strathub-core`: binary YES/NO contracts, depth-aware fills, fees, settlement, strategies, backtesting, and optimization.

@@ -201,6 +201,7 @@ mod tests {
             ticker: "DEMO-GAME".into(),
             client_order_id: "smoke-test".into(),
             bid_cents: 5,
+            reduce_quantity_hundredths: None,
             submitted_after: now.timestamp() - 30,
             expires_at: now.timestamp() + 60,
             baseline,

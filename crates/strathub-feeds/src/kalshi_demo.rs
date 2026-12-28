@@ -504,6 +504,12 @@ mod tests {
                     "201 Created",
                     r#"{"order_id":"order-2","client_order_id":"route-1","fill_count":"0.00","remaining_count":"1.00"}"#,
                 ),
+                (
+                    "POST",
+                    "/events/orders",
+                    "201 Created",
+                    r#"{"order_id":"order-3","client_order_id":"reduce-1","fill_count":"0.25","remaining_count":"0.00"}"#,
+                ),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -524,20 +530,31 @@ mod tests {
                     let mut bytes = vec![0; length];
                     stream.read_exact(&mut bytes).await.unwrap();
                     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(body["side"], "bid");
-                    assert_eq!(body["count"], "1.00");
-                    let price = if body["client_order_id"] == "route-1" {
-                        "0.2500"
+                    if body["client_order_id"] == "reduce-1" {
+                        assert_eq!(body["side"], "ask");
+                        assert_eq!(body["count"], "0.50");
+                        assert_eq!(body["price"], "0.5000");
+                        assert_eq!(body["time_in_force"], "immediate_or_cancel");
+                        assert_eq!(body["reduce_only"], true);
+                        assert_eq!(body["post_only"], false);
+                        assert!(body.get("expiration_time").is_none());
                     } else {
-                        "0.0500"
-                    };
-                    assert_eq!(body["price"], price);
-                    assert_eq!(body["post_only"], true);
+                        assert_eq!(body["side"], "bid");
+                        assert_eq!(body["count"], "1.00");
+                        let price = if body["client_order_id"] == "route-1" {
+                            "0.2500"
+                        } else {
+                            "0.0500"
+                        };
+                        assert_eq!(body["price"], price);
+                        assert_eq!(body["post_only"], true);
+                        assert!(
+                            body["expiration_time"].as_i64().unwrap()
+                                > chrono::Utc::now().timestamp()
+                        );
+                    }
                     assert_eq!(body["cancel_order_on_pause"], true);
                     assert_eq!(body["subaccount"], 0);
-                    assert!(
-                        body["expiration_time"].as_i64().unwrap() > chrono::Utc::now().timestamp()
-                    );
                 }
                 let target = request
                     .lines()
@@ -626,6 +643,16 @@ mod tests {
                 .order_id,
             "order-2"
         );
+        assert!(client
+            .submit_reduce_yes("GAME-A", "reduce-1", 50, 101)
+            .await
+            .is_err());
+        let exit = client
+            .submit_reduce_yes("GAME-A", "reduce-1", 50, 50)
+            .await
+            .unwrap();
+        assert_eq!(exit.fill_count, "0.25");
+        assert_eq!(exit.remaining_count, "0.00");
         task.await.unwrap();
         assert_eq!(account.balance_cents, 12345);
         assert_eq!(account.resting_orders, 2);

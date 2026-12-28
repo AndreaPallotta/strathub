@@ -71,6 +71,7 @@ fn reconcile_partial_fills_and_unacknowledged_orders() {
         ticker: "GAME".into(),
         client_order_id: "test".into(),
         bid_cents: 8,
+        reduce_quantity_hundredths: None,
         submitted_after: now().timestamp() - 30,
         expires_at: now().timestamp() + 60,
         route: Some(authorize(&[], &before, "GAME", 8, now()).unwrap()),
@@ -128,5 +129,84 @@ fn reconcile_partial_fills_and_unacknowledged_orders() {
     assert!(verify_fill_transition(&intent, &evidence, &before, recovered_at).is_ok());
     assert!(
         verify_fill_transition(&intent, &evidence, &account(9_999, &[]), recovered_at).is_err()
+    );
+}
+
+#[test]
+fn bounded_demo_reduction_reconciles_partial_exit_fees_cash_and_residual() {
+    let before = account(9_970, &[("GAME", "0.50")]);
+    assert!(authorize_reduction(&[], &before, "GAME", now()).is_err());
+    let prior = Terminal {
+        client_order_id: "entry".into(),
+        route: authorize(&[], &account(10_000, &[]), "GAME", 60, now()).unwrap(),
+        state: before.clone(),
+        evidence: json!(null),
+    };
+    assert!(authorize_reduction(std::slice::from_ref(&prior), &before, "OTHER", now()).is_err());
+    let (route, count) = authorize_reduction(&[prior], &before, "GAME", now()).unwrap();
+    assert_eq!(count, 50);
+    let intent = Intent {
+        version: 1,
+        route: Some(route),
+        ticker: "GAME".into(),
+        client_order_id: "reduce".into(),
+        bid_cents: 50,
+        reduce_quantity_hundredths: Some(count),
+        submitted_after: now().timestamp() - 30,
+        expires_at: now().timestamp() + 60,
+        baseline: before,
+    };
+    let fill = json!({
+        "fill_id":"partial", "order_id":"demo-exit", "ticker":"GAME", "book_side":"ask",
+        "is_taker":true, "count_fp":"0.25", "yes_price_dollars":"0.5300", "fee_cost":"0.0100"
+    });
+    let mut evidence = Evidence {
+        environment: "kalshi_demo",
+        client_order_id: "reduce".into(),
+        expires_at: intent.expires_at,
+        order: Some(
+            serde_json::from_value(json!({
+                "order_id":"demo-exit", "client_order_id":"reduce", "status":"canceled",
+                "ticker":"GAME", "remaining_count_fp":"0.00", "fill_count_fp":"0.25"
+            }))
+            .unwrap(),
+        ),
+        fills: vec![serde_json::from_value(fill.clone()).unwrap()],
+        fills_match_order: true,
+        account_matches_baseline: false,
+        canceled_without_fill: false,
+    };
+    let after = account(9_982, &[("GAME", "0.25")]);
+    assert!(verify_fill_transition(&intent, &evidence, &after, now()).is_ok());
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_983, &[("GAME", "0.25")]),
+        now()
+    )
+    .is_ok());
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_981, &[("GAME", "0.25")]),
+        now()
+    )
+    .is_err());
+    assert!(verify_fill_transition(&intent, &evidence, &account(9_982, &[]), now()).is_err());
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_982, &[("GAME", "0.25"), ("OTHER", "0.01")]),
+        now()
+    )
+    .is_err());
+    evidence.fills[0].yes_price_dollars = "0.4900".into();
+    assert!(verify_fill_transition(&intent, &evidence, &after, now()).is_err());
+    evidence.fills[0] = serde_json::from_value(fill).unwrap();
+    evidence.order = None;
+    evidence.fills.clear();
+    assert!(verify_fill_transition(&intent, &evidence, &intent.baseline, now()).is_err());
+    assert!(
+        verify_fill_transition(&intent, &evidence, &after, now() + TimeDelta::seconds(90)).is_err()
     );
 }

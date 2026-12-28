@@ -266,6 +266,17 @@ enum Command {
         #[arg(long)]
         recovery_test: bool,
     },
+    /// Reduce at most one reconciled YES contract with a demo-only IOC ask.
+    KalshiDemoReduce {
+        #[arg(long)]
+        signal_id: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=99))]
+        floor_cents: u8,
+        #[arg(long, required = true)]
+        confirm_demo: bool,
+    },
     /// Observe one Kalshi demo game with mean reversion and optionally route one signal.
     KalshiDemoStrategy {
         #[arg(long)]
@@ -1835,6 +1846,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             confirm_demo: _,
             recovery_test,
         }) => demo_smoke::route(&signal_id, &ticker, bid_cents, observed_at, recovery_test).await,
+        Some(Command::KalshiDemoReduce {
+            signal_id,
+            ticker,
+            floor_cents,
+            confirm_demo: _,
+        }) => demo_smoke::reduce(&signal_id, &ticker, floor_cents).await,
         Some(Command::KalshiDemoStrategy {
             ticker,
             journal,

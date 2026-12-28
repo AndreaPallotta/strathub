@@ -169,6 +169,7 @@ async fn route_once(
         ticker: ticker.into(),
         client_order_id,
         bid_cents,
+        reduce_quantity_hundredths: None,
         submitted_after: now.timestamp() - 30,
         expires_at: now.timestamp() + 60,
         baseline,
@@ -187,6 +188,68 @@ async fn route_once(
     result.or_else(|error| halt_error(&safety, error))
 }
 
+pub(crate) async fn reduce(
+    signal_id: &str,
+    ticker: &str,
+    floor_cents: u8,
+) -> Result<String, String> {
+    if !valid_token(signal_id) || !valid_token(ticker) || !(1..=99).contains(&floor_cents) {
+        return Err(
+            "Use a valid signal ID, demo ticker, and YES exit floor between 1 and 99 cents".into(),
+        );
+    }
+    let safety = Safety::local().map_err(safety_error)?;
+    let _lock = safety.try_execution_lock().map_err(safety_error)?;
+    safety.ensure_route_available().map_err(safety_error)?;
+    let journal = Journal::open(&safety)?;
+    let client_order_id = format!("strathub-route-{signal_id}");
+    if journal
+        .entries
+        .iter()
+        .any(|row| row.client_order_id == client_order_id)
+    {
+        return Err(
+            "This signal ID already has a terminal journal entry. No order was sent.".into(),
+        );
+    }
+    let client = client_from_env()?;
+    let baseline = match client.reconciliation_checkpoint().await {
+        Ok(checkpoint) if journal.verify(&checkpoint) => checkpoint,
+        Ok(_) => {
+            return halt_error(
+                &safety,
+                "Demo account differs from the last reconciled journal",
+            )
+        }
+        Err(error) => return halt_error(&safety, error),
+    };
+    let now = Utc::now();
+    let (meta, quantity) = risk::authorize_reduction(&journal.entries, &baseline, ticker, now)?;
+    let intent = Intent {
+        version: 1,
+        route: Some(meta),
+        ticker: ticker.into(),
+        client_order_id,
+        bid_cents: floor_cents,
+        reduce_quantity_hundredths: Some(quantity),
+        submitted_after: now.timestamp() - 30,
+        expires_at: now.timestamp() + 60,
+        baseline,
+    };
+    safety.record_active(&intent).map_err(safety_error)?;
+    submit_and_reconcile(
+        &safety,
+        &client,
+        &journal,
+        &intent,
+        now,
+        std::time::Instant::now(),
+        false,
+    )
+    .await
+    .or_else(|error| halt_error(&safety, error))
+}
+
 async fn submit_and_reconcile(
     safety: &Safety,
     client: &KalshiDemoClient,
@@ -203,23 +266,44 @@ async fn submit_and_reconcile(
     if quote_started.elapsed() > std::time::Duration::from_secs(5) {
         return Err("Demo orderbook aged out before submission".into());
     }
-    let receipt = client
-        .submit_routed_bid(
-            &intent.ticker,
-            &intent.client_order_id,
-            intent.bid_cents,
-            intent.expires_at,
-        )
-        .await
-        .map_err(safety_error)?;
+    let receipt = match intent.reduce_quantity_hundredths {
+        Some(quantity) => {
+            client
+                .submit_reduce_yes(
+                    &intent.ticker,
+                    &intent.client_order_id,
+                    intent.bid_cents,
+                    quantity,
+                )
+                .await
+        }
+        None => {
+            client
+                .submit_routed_bid(
+                    &intent.ticker,
+                    &intent.client_order_id,
+                    intent.bid_cents,
+                    intent.expires_at,
+                )
+                .await
+        }
+    }
+    .map_err(safety_error)?;
     if recovery_test && recovery_receipt(&receipt, intent, std::io::stdout().lock()) {
         // Exit before cancellation, leaving the synced intent and venue order
         // for an independent process to recover.
         std::process::exit(75);
     }
-    let cancellation = client
-        .cancel_smoke_bid(&intent.ticker, &intent.client_order_id, &receipt.order_id)
-        .await;
+    let cancellation_acknowledged = if intent.reduce_quantity_hundredths.is_some()
+        && super::hundredths(&receipt.remaining_count) == Some(0)
+    {
+        true
+    } else {
+        client
+            .cancel_smoke_bid(&intent.ticker, &intent.client_order_id, &receipt.order_id)
+            .await
+            .is_ok()
+    };
     for attempt in 0..4 {
         let (evidence, state) = observe_with_checkpoint(client, intent)
             .await
@@ -235,7 +319,7 @@ async fn submit_and_reconcile(
             Ok(()) => return finish(safety, journal, intent, state, &evidence),
             Err(error) if attempt == 3 => return Err(format!(
                 "{error}. Cancellation acknowledged: {}. Use kalshi-demo-halt and kalshi-demo-resume to reconcile.",
-                cancellation.is_ok()
+                cancellation_acknowledged
             )),
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(350)).await,
         }
@@ -313,11 +397,23 @@ fn finish(
     evidence: &Evidence,
 ) -> Result<String, String> {
     let route = intent.route.ok_or("Missing route metadata")?;
+    let mut output = serde_json::to_value(evidence).map_err(safety_error)?;
+    if let Some(quantity) = intent.reduce_quantity_hundredths {
+        let remaining = state
+            .positions()
+            .find_map(|(ticker, quantity)| (ticker == intent.ticker).then_some(quantity));
+        output["reconciled_reduction"] = serde_json::json!({
+            "requested_hundredths": quantity,
+            "minimum_price_cents": intent.bid_cents,
+            "remaining_yes_contracts": remaining.unwrap_or("0.00"),
+            "cash_change_cents": state.available_cents() - intent.baseline.available_cents(),
+        });
+    }
     let terminal = Terminal {
         client_order_id: intent.client_order_id.clone(),
         route,
         state,
-        evidence: serde_json::to_value(evidence).map_err(safety_error)?,
+        evidence: output,
     };
     journal.record(&terminal)?;
     safety.clear_active().map_err(safety_error)?;

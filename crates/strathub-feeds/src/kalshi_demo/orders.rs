@@ -173,6 +173,40 @@ impl KalshiDemoClient {
         Ok(response)
     }
 
+    /// Submit an IOC ask that can only reduce an existing demo YES position.
+    pub async fn submit_reduce_yes(
+        &self,
+        ticker: &str,
+        client_id: &str,
+        floor_cents: u8,
+        quantity_hundredths: u16,
+    ) -> Result<DemoSubmission, FeedError> {
+        validate_token(ticker)?;
+        validate_token(client_id)?;
+        if !(1..=99).contains(&floor_cents) || !(1..=100).contains(&quantity_hundredths) {
+            return Err(invalid(
+                "Kalshi demo reduction exceeds price or quantity bounds",
+            ));
+        }
+        let response: DemoSubmission = self
+            .request(Method::POST, "events/orders", &[], Some(json!({
+                "ticker": ticker, "client_order_id": client_id, "side": "ask",
+                "count": format!("{}.{:02}", quantity_hundredths / 100, quantity_hundredths % 100),
+                "price": format!("0.{floor_cents:02}00"),
+                "time_in_force": "immediate_or_cancel", "reduce_only": true,
+                "post_only": false, "cancel_order_on_pause": true,
+                "self_trade_prevention_type": "taker_at_cross", "subaccount": 0
+            })))
+            .await?;
+        validate_token(&response.order_id)?;
+        if response.client_order_id != client_id {
+            return Err(invalid(
+                "Kalshi demo reduction returned a different client order ID",
+            ));
+        }
+        Ok(response)
+    }
+
     /// Cancel one identified order in the primary demo account.
     pub async fn cancel_smoke_bid(
         &self,

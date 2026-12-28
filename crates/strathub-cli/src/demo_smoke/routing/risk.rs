@@ -101,6 +101,46 @@ pub(super) fn authorize(
     })
 }
 
+pub(super) fn authorize_reduction(
+    journal: &[Terminal],
+    account: &DemoCheckpoint,
+    ticker: &str,
+    now: DateTime<Utc>,
+) -> Result<(RouteMeta, u16), String> {
+    if journal.is_empty() || account.has_resting_orders() {
+        return Err(
+            "A reconciled demo position and zero resting orders are required for an exit".into(),
+        );
+    }
+    let positions = positions(account)?;
+    let held = positions
+        .get(ticker)
+        .copied()
+        .ok_or("No reconciled long YES position for this ticker")?;
+    let quantity =
+        u16::try_from(held.min(ORDER_QUANTITY)).map_err(|_| "Invalid reduction quantity")?;
+    let day = now.date_naive();
+    if journal.last().is_some_and(|entry| entry.route.day > day) {
+        return Err("Demo UTC clock moved behind the routing journal".into());
+    }
+    let opening_risk_cents = journal
+        .iter()
+        .find(|entry| entry.route.day == day)
+        .map_or_else(
+            || positions.values().sum(),
+            |entry| entry.route.opening_risk_cents,
+        );
+    Ok((
+        RouteMeta {
+            sequence: journal.len(),
+            day,
+            reserve_cents: FEE_RESERVE_CENTS,
+            opening_risk_cents,
+        },
+        quantity,
+    ))
+}
+
 pub(super) fn verify_fill_transition(
     intent: &Intent,
     evidence: &Evidence,
@@ -123,32 +163,52 @@ pub(super) fn verify_fill_transition(
     {
         return Err("Demo order is not terminal or fills disagree with the venue order".into());
     }
+    let reducing = intent.reduce_quantity_hundredths.is_some();
+    let requested = intent
+        .reduce_quantity_hundredths
+        .map_or(ORDER_QUANTITY, i64::from);
+    if !(1..=ORDER_QUANTITY).contains(&requested) {
+        return Err("Invalid journaled demo quantity".into());
+    }
     let mut quantity = 0_i64;
     let mut micros = 0_i64;
+    let mut fee_micros = 0_i64;
     for fill in &evidence.fills {
         let count = fixed(&fill.count_fp, 2)
             .filter(|count| (1..=100).contains(count))
             .ok_or("Invalid demo fill quantity")?;
         let price = fixed(&fill.yes_price_dollars, 4)
-            .filter(|price| (1..=i64::from(intent.bid_cents) * 100).contains(price))
+            .filter(|price| {
+                let limit = i64::from(intent.bid_cents) * 100;
+                let range = if reducing { limit..=9_999 } else { 1..=limit };
+                range.contains(price)
+            })
             .ok_or("Demo fill exceeds its price bound")?;
         let fee = fixed(&fill.fee_cost, 4)
             .filter(|fee| *fee <= FEE_RESERVE_CENTS * 100)
             .ok_or("Demo fill exceeds its fee reserve")?;
-        if fill.is_taker || fill.book_side != "bid" || fill.ticker != intent.ticker {
-            return Err("Demo reported fill does not match the post-only YES intent".into());
+        if fill.book_side != if reducing { "ask" } else { "bid" }
+            || fill.ticker != intent.ticker
+            || (!reducing && fill.is_taker)
+        {
+            return Err("Demo reported fill does not match the journaled YES intent".into());
         }
         quantity += count;
-        micros += price * count + fee * 100;
+        fee_micros += fee * 100;
+        micros += if reducing {
+            -price * count + fee * 100
+        } else {
+            price * count + fee * 100
+        };
     }
-    if quantity > ORDER_QUANTITY || (order.status == "executed" && quantity != ORDER_QUANTITY) {
+    if quantity > requested || (order.status == "executed" && quantity != requested) {
         return Err("Demo terminal fill quantity disagrees with the submitted contract".into());
     }
     let reserve = intent
         .route
         .ok_or("Missing demo route allocation")?
         .reserve_cents;
-    if micros > reserve * 10_000 {
+    if micros > reserve * 10_000 || fee_micros > FEE_RESERVE_CENTS * 10_000 {
         return Err("Demo aggregate fill cost exceeds the order reservation".into());
     }
     if quantity == 0 && before != after {
@@ -156,7 +216,14 @@ pub(super) fn verify_fill_transition(
     }
     let mut expected = positions(before)?;
     if quantity > 0 {
-        *expected.entry(intent.ticker.clone()).or_default() += quantity;
+        let remaining = expected.entry(intent.ticker.clone()).or_default();
+        *remaining += if reducing { -quantity } else { quantity };
+        if *remaining < 0 {
+            return Err("Demo reduction exceeded the reconciled position".into());
+        }
+        if *remaining == 0 {
+            expected.remove(&intent.ticker);
+        }
     }
     if expected != positions(after)? {
         return Err("Demo positions do not match the reconciled fills".into());
@@ -166,9 +233,9 @@ pub(super) fn verify_fill_transition(
     let debit_cents = before
         .available_cents()
         .checked_sub(after.available_cents());
-    if !debit_cents
-        .is_some_and(|debit| (micros / 10_000..=(micros + 9_999) / 10_000).contains(&debit))
-    {
+    if !debit_cents.is_some_and(|debit| {
+        (micros.div_euclid(10_000)..=-(-micros).div_euclid(10_000)).contains(&debit)
+    }) {
         return Err("Demo account cash does not match the reconciled fills".into());
     }
     Ok(())
