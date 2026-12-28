@@ -13,6 +13,20 @@ chronological split by kickoff keeps every observation of a game in one split.
 The report compares game-weighted Brier scores on identical holdout rows and
 includes an optional matched comparison to nflfastR.
 
+To export input rows from completed paper recordings, repeat `--bundle` for
+each verified run and supply the frozen holdout cutoff as Unix milliseconds:
+
+```bash
+cargo run -p strathub-cli -- export-nfl-model \
+  --bundle data/shadow/<run>.ndjson.gz.bundle \
+  --holdout-start-ms <cutoff-ms> > observations.json
+```
+
+The export requires a tracked game from kickoff through a non-tie final. It
+keeps one fresh observation per period and clock, carries forward only
+point-in-time pregame odds, and counts rows with play context. It does not
+supply an nflfastR reference probability for recorded rows.
+
 The JSON file has `holdout_start_ms` and a `rows` array. Each row contains
 `game_id`, `kickoff_ms`, `observed_at_ms`, `decision_at_ms`, `home_won`,
 `home_score_margin`, and `game_seconds_remaining`. Supply `play` with

@@ -560,6 +560,13 @@ enum Command {
         #[arg(long, default_value = "nfl_in_game")]
         strategy: String,
     },
+    /// Export chronologically labeled NFL model inputs from verified game captures.
+    ExportNflModel {
+        #[arg(long, required = true)]
+        bundle: Vec<PathBuf>,
+        #[arg(long)]
+        holdout_start_ms: i64,
+    },
     /// Fit and benchmark NFL play context on a chronological holdout.
     BenchmarkNflModel { path: PathBuf },
     /// Evaluate a strategy and baseline on the same held-out games.
@@ -2195,6 +2202,11 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::NflHoldoutEvidence { path, strategy }) => {
             nfl_holdout::report(&path, &strategy).map_err(|error| error.to_string())
         }
+        Some(Command::ExportNflModel {
+            bundle,
+            holdout_start_ms,
+        }) => nfl_model_benchmark::export_bundles(&bundle, holdout_start_ms)
+            .map_err(|err| err.to_string()),
         Some(Command::BenchmarkNflModel { path }) => {
             nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
         }
