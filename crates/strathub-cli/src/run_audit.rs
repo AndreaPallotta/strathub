@@ -1,5 +1,5 @@
 use crate::run_activity::{Activity, ActivitySample};
-use crate::shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Event};
+use crate::shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Entry, Event};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 use strathub_feeds::FeedEvent;
@@ -19,6 +19,13 @@ struct RoutingActivity {
 }
 
 pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(serde_json::to_string_pretty(&report(path, |_| {})?)?)
+}
+
+pub(crate) fn report(
+    path: &Path,
+    mut observe: impl FnMut(&Entry),
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let manifest = read_manifest(path)?;
     let summary = read_summary(path)?.ok_or("audit-run requires a completed bundle")?;
     let accounting: serde_json::Value = serde_json::from_str(&recover_run(path)?)?;
@@ -39,6 +46,7 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut post_deadline_market_events = 0_u64;
     for entry in timeline(path)? {
         let entry = entry?;
+        observe(&entry);
         match entry.event {
             Event::Gap { source } => *gaps.entry(source).or_default() += 1,
             Event::Restart => *gaps.entry("process_restart".into()).or_default() += 1,
@@ -120,7 +128,7 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
         .saturating_sub(manifest.started_at_ms)
         .max(0);
     let restart_count = gaps.get("process_restart").copied().unwrap_or_default();
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
+    Ok(serde_json::json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
         "session_status": summary.status,
@@ -143,5 +151,5 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
             && elapsed_ms >= 48 * 60 * 60 * 1_000
             && restart_count > 0,
         "reconstructed_account": accounting,
-    }))?)
+    }))
 }

@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "run": {
+    "id": "review-fixture.bundle",
+    "engine_version": "fixture-build",
+    "git_revision": "fixture-revision",
+    "bundle_schema_version": 2,
+    "started_at_ms": 1000,
+    "finished_at_ms": 3000,
+    "status": "completed",
+    "activity": "no_quotes",
+    "restarts": 0,
+    "post_deadline_market_events": 0,
+    "timeline": "timeline.jsonl"
+  },
+  "replay": {
+    "status": "verified",
+    "through_entry": 2,
+    "market_events_without_route_reports": 0
+  },
+  "strategies": {
+    "nfl_in_game": {
+      "order_attempts": 0,
+      "outcomes": {},
+      "fills": 0,
+      "recorded_fill_fees_usd": 0.0,
+      "ledger_fees_usd": 0.0,
+      "realized_pnl_usd": 0.0,
+      "unrealized_pnl_usd": 0.0,
+      "open_cost_basis_usd": 0.0,
+      "open_contracts": 0.0,
+      "first_attempt": null,
+      "first_blocked_attempt": null,
+      "last_fill": null
+    }
+  },
+  "settlement_feed": {
+    "kalshi": {
+      "observations": 1,
+      "first": { "entry": 2, "received_at_ms": 2100 },
+      "last": { "entry": 2, "received_at_ms": 2100 }
+    }
+  },
+  "accounting": {
+    "fills": 0,
+    "fees_usd": 0.0,
+    "total_pnl_usd": 0.0,
+    "realized_pnl_usd": 0.0,
+    "unrealized_pnl_usd": 0.0,
+    "ledger_exposure_usd": 0.0,
+    "position_cost_basis_usd": 0.0,
+    "unexplained_exposure_usd": 0.0,
+    "open_positions": []
+  },
+  "comparison": null,
+  "scorecard": null
+}
