@@ -7,9 +7,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+use strathub_core::{OrderBook, Outcome, Venue};
 use strathub_feeds::{
     game_state::{GameState, GameStatus},
-    sportsbook::SportsbookQuote,
+    sportsbook::{SportsbookQuote, SPORTSBOOK_MAX_AGE_MS},
+    FeedEvent, SportsMarketPair,
 };
 
 type BenchmarkResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -35,10 +37,19 @@ struct Observation {
     nflfastr_home_probability: Option<TimedProbability>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 struct TimedProbability {
     observed_at_ms: i64,
     probability: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<PregameSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PregameSource {
+    Sportsbook,
+    KalshiMidpoint,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -57,13 +68,16 @@ impl Observation {
         f64::from(self.home_score_margin) / (3.0 + 6.0 * time)
     }
 
-    fn features(&self) -> Option<[f64; WIDTH]> {
+    fn features(&self, include_pregame: bool) -> Option<[f64; WIDTH]> {
         let p = self.play.as_ref()?;
         let side = if p.home_has_possession { 1.0 } else { -1.0 };
-        let prior = self.pregame_home_probability.as_ref().map_or(0.0, |prior| {
-            let prob = prior.probability.clamp(0.01, 0.99);
-            (prob / (1.0 - prob)).ln()
-        });
+        let prior = self
+            .pregame_home_probability
+            .filter(|_| include_pregame)
+            .map_or(0.0, |prior| {
+                let prob = prior.probability.clamp(0.01, 0.99);
+                (prob / (1.0 - prob)).ln()
+            });
         Some([
             1.0,
             prior * (f64::from(self.game_seconds_remaining) / 3_600.0).sqrt(),
@@ -118,14 +132,14 @@ fn score(row: &Observation, weights: &[f64; WIDTH], features: &[f64; WIDTH]) -> 
     )
 }
 
-fn fit(games: &BTreeMap<&str, Vec<&Observation>>) -> [f64; WIDTH] {
+fn fit(games: &BTreeMap<&str, Vec<&Observation>>, include_pregame: bool) -> [f64; WIDTH] {
     let mut weights = [0.0; WIDTH];
     for _ in 0..600 {
         let mut gradient = [0.0; WIDTH];
         for rows in games.values() {
             let weight = 1.0 / (games.len() * rows.len()) as f64;
             for row in rows {
-                let Some(features) = row.features() else {
+                let Some(features) = row.features(include_pregame) else {
                     continue;
                 };
                 let error = score(row, &weights, &features) - f64::from(row.home_won);
@@ -199,14 +213,18 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             "train and holdout each need a distinct game with complete play context".into(),
         );
     }
-    let weights = fit(&train);
-    let model = |row: &Observation| {
+    let weights = fit(&train, true);
+    let context_only_weights = fit(&train, false);
+    let predict = |row: &Observation, weights: &[f64; WIDTH], include_pregame| {
         score(
             row,
-            &weights,
-            &row.features().expect("complete play context"),
+            weights,
+            &row.features(include_pregame)
+                .expect("complete play context"),
         )
     };
+    let model = |row: &Observation| predict(row, &weights, true);
+    let context_only = |row: &Observation| predict(row, &context_only_weights, false);
     let baseline = |row: &Observation| probability(row.baseline());
     Ok(serde_json::json!({
         "schema_version": 1,
@@ -214,11 +232,15 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
         "holdout_start_ms": input.holdout_start_ms,
         "train_games": train.len(), "holdout_games": holdout.len(),
         "rows_without_context": missing_context,
+        "holdout_games_with_pregame_prior": holdout.values().filter(|rows| {
+            rows.iter().any(|row| row.pregame_home_probability.is_some())
+        }).count(),
         "feature_order": ["intercept","decayed_pregame_log_odds","possession","field_position","down_and_distance","timeouts"],
         "weights": weights,
         "holdout_game_weighted_brier": {
             "score_clock": mean_game_brier(&holdout, baseline),
             "play_context": mean_game_brier(&holdout, model),
+            "play_context_without_pregame": mean_game_brier(&holdout, context_only),
         },
         "matched_nflfastr_comparison": {
             "games": reference.len(),
@@ -248,6 +270,8 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
             .collect();
         completed += games.len();
         let mut matched_priors = BTreeMap::<String, SportsbookQuote>::new();
+        let mut market_priors = BTreeMap::<String, TimedProbability>::new();
+        let mut observed_live = BTreeSet::new();
         let mut duplicates = BTreeSet::new();
         let mut bundle_games = BTreeSet::new();
         for entry in timeline(path)? {
@@ -255,7 +279,9 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
             match entry.event {
                 Event::Sportsbook { quotes } => {
                     for (key, game) in &games {
-                        if entry.received_at_ms >= game.pair.kickoff_ms {
+                        if entry.received_at_ms >= game.pair.kickoff_ms
+                            || observed_live.contains(key)
+                        {
                             continue;
                         }
                         let mut matches = quotes.iter().filter(|quote| {
@@ -276,6 +302,34 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
                     }
                 }
                 Event::SportsbookQuotaExhausted => matched_priors.clear(),
+                Event::Market {
+                    event: FeedEvent::OrderBookSnapshot(book),
+                    processing_error: None,
+                    ..
+                } if book.venue == Venue::Kalshi && book.outcome == Outcome::Yes => {
+                    let mut candidates = games
+                        .iter()
+                        .filter(|(_, game)| game.pair.kalshi_market_id == book.market_id);
+                    let (Some((key, game)), None) = (candidates.next(), candidates.next()) else {
+                        continue;
+                    };
+                    if observed_live.contains(key) {
+                        continue;
+                    }
+                    let Some(prior) = kalshi_pregame_prior(
+                        &book,
+                        &game.pair,
+                        entry.received_at_ms,
+                        manifest.delay_ms,
+                        manifest.max_quote_age_ms,
+                    ) else {
+                        continue;
+                    };
+                    let previous = market_priors.entry(key.clone()).or_insert(prior);
+                    if previous.observed_at_ms <= prior.observed_at_ms {
+                        *previous = prior;
+                    }
+                }
                 Event::GameStates { keys, states } => {
                     for key in keys {
                         let Some(game) = games.get(&key) else {
@@ -295,13 +349,21 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
                         let (Some(state), None) = (states.next(), states.next()) else {
                             continue;
                         };
+                        if matches!(state.status, GameStatus::InProgress | GameStatus::Final) {
+                            observed_live.insert(key.clone());
+                        }
+                        let prior = sportsbook_pregame_prior(
+                            matched_priors.get(&key),
+                            game.pair.kickoff_ms,
+                        )
+                        .or_else(|| market_priors.get(&key).copied());
                         let Some(row) = recorded_observation(
                             state,
                             &key,
                             game.pair.kickoff_ms,
                             now,
                             game.home_won.unwrap(),
-                            matched_priors.get(&key),
+                            prior,
                         ) else {
                             continue;
                         };
@@ -328,6 +390,13 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
         ))
     });
     let complete_context_rows = rows.iter().filter(|row| row.play.is_some()).count();
+    let mut prior_rows_by_source = BTreeMap::<PregameSource, usize>::new();
+    for source in rows
+        .iter()
+        .filter_map(|row| row.pregame_home_probability?.source)
+    {
+        *prior_rows_by_source.entry(source).or_default() += 1;
+    }
     let mut output = serde_json::to_value(Input {
         holdout_start_ms,
         rows,
@@ -337,8 +406,59 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
         "completed_games_observed": completed,
         "games_with_benchmark_observations": emitted_games.len(),
         "complete_play_context_rows": complete_context_rows,
+        "pregame_prior_rows_by_source": prior_rows_by_source,
     });
     Ok(serde_json::to_string_pretty(&output)?)
+}
+
+fn sportsbook_pregame_prior(
+    prior: Option<&SportsbookQuote>,
+    kickoff_ms: i64,
+) -> Option<TimedProbability> {
+    let quote = prior.filter(|quote| {
+        quote.received_at_ms < kickoff_ms
+            && quote.is_usable_at(kickoff_ms.min(quote.kickoff_ms).saturating_sub(1))
+    })?;
+    Some(TimedProbability {
+        observed_at_ms: quote.received_at_ms,
+        probability: quote.home_probability,
+        source: Some(PregameSource::Sportsbook),
+    })
+}
+
+fn kalshi_pregame_prior(
+    book: &OrderBook,
+    pair: &SportsMarketPair,
+    received_at_ms: i64,
+    delay_ms: u64,
+    max_quote_age_ms: u64,
+) -> Option<TimedProbability> {
+    let until_kickoff = pair.kickoff_ms.saturating_sub(book.timestamp_ms);
+    let age = u64::try_from(received_at_ms.saturating_sub(book.timestamp_ms)).ok()?;
+    if received_at_ms >= pair.kickoff_ms
+        || !(1..=SPORTSBOOK_MAX_AGE_MS).contains(&until_kickoff)
+        || age.saturating_add(delay_ms) > max_quote_age_ms
+    {
+        return None;
+    }
+    let (bid, ask) = (book.best_bid()?, book.best_ask()?);
+    let spread = ask.price.value() - bid.price.value();
+    if spread <= 0.0 || spread > 0.10 || bid.size < 1.0 || ask.size < 1.0 {
+        return None;
+    }
+    let midpoint = (bid.price.value() + ask.price.value()) / 2.0;
+    let probability = if pair.kalshi_yes_team == pair.home_team {
+        midpoint
+    } else if pair.kalshi_yes_team == pair.away_team {
+        1.0 - midpoint
+    } else {
+        return None;
+    };
+    Some(TimedProbability {
+        observed_at_ms: received_at_ms,
+        probability,
+        source: Some(PregameSource::KalshiMidpoint),
+    })
 }
 
 fn recorded_observation(
@@ -347,7 +467,7 @@ fn recorded_observation(
     kickoff_ms: i64,
     now: i64,
     home_won: bool,
-    prior: Option<&SportsbookQuote>,
+    prior: Option<TimedProbability>,
 ) -> Option<Observation> {
     if !matches!(state.status, GameStatus::InProgress)
         || !(0..=30_000).contains(&now.saturating_sub(state.observed_at_ms))
@@ -387,15 +507,7 @@ fn recorded_observation(
         home_won,
         home_score_margin: i16::try_from(score_margin).ok()?,
         game_seconds_remaining: seconds,
-        pregame_home_probability: prior
-            .filter(|quote| {
-                quote.received_at_ms < kickoff_ms
-                    && quote.is_usable_at(kickoff_ms.saturating_sub(1))
-            })
-            .map(|quote| TimedProbability {
-                observed_at_ms: quote.received_at_ms,
-                probability: quote.home_probability,
-            }),
+        pregame_home_probability: prior,
         play,
         nflfastr_home_probability: None,
     };
@@ -410,6 +522,49 @@ pub(crate) fn benchmark(path: &Path) -> BenchmarkResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_prior_is_point_in_time_depth_checked_and_home_oriented() {
+        use strathub_core::{Price, PriceLevel};
+        let mut pair: SportsMarketPair = serde_json::from_value(serde_json::json!({
+            "sport": "nfl", "event_key": "game", "kickoff_ms": 1_000_000,
+            "home_team": "HOME", "away_team": "AWAY", "kalshi_yes_team": "AWAY",
+            "kalshi_market_id": "GAME-A", "polymarket_market_id": "other",
+            "polymarket_yes_token_id": "1", "polymarket_no_token_id": "2"
+        }))
+        .unwrap();
+        let book = |observed, bid, ask, size| {
+            let level = |price| PriceLevel::new(Price::new(price).unwrap(), size).unwrap();
+            OrderBook::new(
+                Venue::Kalshi,
+                "GAME-A",
+                Outcome::Yes,
+                observed,
+                vec![level(bid)],
+                vec![level(ask)],
+            )
+            .unwrap()
+        };
+        let fresh = book(999_000, 0.27, 0.29, 2.0);
+        let prior = kalshi_pregame_prior(&fresh, &pair, 999_100, 250, 5_000).unwrap();
+        assert!((prior.probability - 0.72).abs() < 1e-12);
+        assert_eq!(prior.source, Some(PregameSource::KalshiMidpoint));
+        assert_eq!(prior.observed_at_ms, 999_100);
+        assert!(kalshi_pregame_prior(&fresh, &pair, 1_000_000, 250, 5_000).is_none());
+        assert!(kalshi_pregame_prior(&fresh, &pair, 998_999, 250, 5_000).is_none());
+        assert!(kalshi_pregame_prior(&fresh, &pair, 999_100, 250, 300).is_none());
+        let old = book(699_999, 0.27, 0.29, 2.0);
+        assert!(kalshi_pregame_prior(&old, &pair, 700_000, 250, 5_000).is_none());
+        let thin = book(999_000, 0.27, 0.29, 0.9);
+        assert!(kalshi_pregame_prior(&thin, &pair, 999_100, 250, 5_000).is_none());
+        let wide = book(999_000, 0.27, 0.41, 2.0);
+        assert!(kalshi_pregame_prior(&wide, &pair, 999_100, 250, 5_000).is_none());
+        pair.kalshi_yes_team = "HOME".into();
+        let home = kalshi_pregame_prior(&fresh, &pair, 999_100, 250, 5_000).unwrap();
+        assert!((home.probability - 0.28).abs() < 1e-12);
+        pair.kalshi_yes_team = "UNKNOWN".into();
+        assert!(kalshi_pregame_prior(&fresh, &pair, 999_100, 250, 5_000).is_none());
+    }
 
     #[test]
     fn recorded_rows_preserve_context_and_reject_future_inputs() {
@@ -431,7 +586,15 @@ mod tests {
             received_at_ms: 900,
             home_probability: 0.6,
         };
-        let row = recorded_observation(&state, "game", 1000, 1200, true, Some(&prior)).unwrap();
+        let row = recorded_observation(
+            &state,
+            "game",
+            1000,
+            1200,
+            true,
+            sportsbook_pregame_prior(Some(&prior), 1000),
+        )
+        .unwrap();
         assert_eq!(row.game_seconds_remaining, 2400);
         assert_eq!(row.home_score_margin, 3);
         assert!(row.play.unwrap().home_has_possession);
@@ -439,7 +602,15 @@ mod tests {
 
         prior.received_at_ms = 1001;
         state.nfl_situation = None;
-        let row = recorded_observation(&state, "game", 1000, 1200, true, Some(&prior)).unwrap();
+        let row = recorded_observation(
+            &state,
+            "game",
+            1000,
+            1200,
+            true,
+            sportsbook_pregame_prior(Some(&prior), 1000),
+        )
+        .unwrap();
         assert!(row.play.is_none());
         assert!(row.pregame_home_probability.is_none());
         assert!(recorded_observation(&state, "game", 1000, 1099, true, None).is_none());
@@ -465,6 +636,8 @@ mod tests {
         };
         let valid = evaluate(&input([row("train", 100, 99), row("test", 200, 199)])).unwrap();
         assert_eq!(valid["holdout_games"], 1);
+        assert_eq!(valid["holdout_games_with_pregame_prior"], 1);
+        assert!(valid["holdout_game_weighted_brier"]["play_context_without_pregame"].is_number());
         assert_eq!(valid["matched_nflfastr_comparison"]["games"], 0);
         assert!(evaluate(&input([row("train", 100, 99), row("test", 200, 203)])).is_err());
     }

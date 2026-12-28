@@ -10,8 +10,10 @@ Run `cargo run -p strathub-cli -- benchmark-nfl-model observations.json` to
 fit a logistic adjustment to the score-and-clock baseline. It uses pregame
 strength, possession, field position, down and distance, and timeouts. A
 chronological split by kickoff keeps every observation of a game in one split.
-The report compares game-weighted Brier scores on identical holdout rows and
-includes an optional matched comparison to nflfastR.
+The report compares game-weighted Brier scores on identical holdout rows.
+It fits a second play-context model with the pregame input omitted to measure
+the prior's incremental contribution. It also includes an optional matched
+comparison to nflfastR.
 
 To export input rows from completed paper recordings, repeat `--bundle` for
 each verified run and supply the frozen holdout cutoff as Unix milliseconds:
@@ -23,9 +25,15 @@ cargo run -p strathub-cli -- export-nfl-model \
 ```
 
 The export requires a tracked game from kickoff through a non-tie final. It
-keeps one fresh observation per period and clock, carries forward only
-point-in-time pregame odds, and counts rows with play context. It does not
-supply an nflfastR reference probability for recorded rows.
+keeps one fresh observation per period and clock and counts rows with play
+context. It prefers a valid recorded sportsbook quote. Otherwise it can use
+the home-oriented Kalshi YES midpoint from the last five minutes before the
+scheduled kickoff. The midpoint requires a fresh, two-sided, uncrossed book,
+at least one contract on both sides, and a spread of at most 10 cents.
+Once the game is observed live, the exporter stops accepting pregame quotes.
+It labels each prior's source and reports coverage. The midpoint and fitted
+comparison are offline research inputs. Recorded rows have no nflfastR
+reference probability.
 
 The JSON file has `holdout_start_ms` and a `rows` array. Each row contains
 `game_id`, `kickoff_ms`, `observed_at_ms`, `decision_at_ms`, `home_won`,
