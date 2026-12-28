@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Run the paper/demo execution fixtures and produce a reviewed-evidence candidate."""
+
+import argparse
+import json
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+CHECKS = (
+    ("exposure_daily_risk_quote_age_and_rate", "strathub-cli",
+     "demo_smoke::routing::risk::tests::enforce_exposure_daily_budget_and_freshness"),
+    ("partial_fills_and_ambiguous_acknowledgement", "strathub-cli",
+     "demo_smoke::routing::risk::tests::reconcile_partial_fills_and_unacknowledged_orders"),
+    ("position_reduction_and_external_change", "strathub-cli",
+     "demo_smoke::routing::risk::tests::bounded_demo_reduction_reconciles_partial_exit_fees_cash_and_residual"),
+    ("interrupted_acknowledgement", "strathub-cli",
+     "demo_smoke::routing::tests::restart_test_only_interrupts_after_an_unfilled_acknowledgement"),
+    ("restart_with_saved_terminal_result", "strathub-cli",
+     "demo_smoke::routing::tests::journal_can_resume_after_result_is_persisted"),
+    ("persisted_halt_and_reservations", "strathub-cli",
+     "demo_smoke::safety::tests::halt_persists_and_preserves_the_daily_reservation"),
+    ("venue_rejection_cancel_and_ioc_wire_contract", "strathub-feeds",
+     "kalshi_demo::tests::demo_requests_sign_without_query_or_exposing_secrets"),
+    ("synthetic_restart_feed_rotation_and_settlement", "strathub-cli",
+     "shadow_bundle::unattended_tests::audits_48_recorded_hours_across_restart_rotation_and_settlement"),
+)
+
+
+def run_check(name, package, test):
+    result = subprocess.run(
+        ["cargo", "test", "--locked", "-p", package, test, "--", "--exact"],
+        text=True, capture_output=True, check=False,
+    )
+    passed = result.returncode == 0 and bool(re.search(r"test result: ok\. 1 passed;", result.stdout))
+    if not passed:
+        print(f"{name} failed or did not run exactly one fixture")
+    return {"check": name, "test": test, "package": package, "passed": passed}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", required=True, type=Path)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    if Path.cwd() != root:
+        parser.error("run the rehearsal from the repository root")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
+    with args.report.open("x", encoding="utf-8") as output:
+        checks = [run_check(*check) for check in CHECKS]
+        passed = all(check["passed"] for check in checks)
+        report = {
+            "schema_version": 1,
+            "build_revision": revision,
+            "working_tree_dirty": dirty,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "environment": "offline_fixtures",
+            "production_armed": False,
+            "live_demo_rehearsal_verified": False,
+            "status": "pass" if passed else "fail",
+            "checks": checks,
+        }
+        json.dump(report, output, indent=2)
+        output.write("\n")
+    print(f"Execution fixture report: {args.report}")
+    if not passed:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

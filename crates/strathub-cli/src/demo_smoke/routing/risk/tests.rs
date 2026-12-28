@@ -48,9 +48,32 @@ fn enforce_exposure_daily_budget_and_freshness() {
         evidence: json!(null),
     };
     let prior = [completed(0), completed(1)];
-    assert!(authorize(&prior, &flat, "A", 99, date)
+    let persisted: Terminal =
+        serde_json::from_value(serde_json::to_value(&prior[1]).unwrap()).unwrap();
+    for age_ms in [-1, 0, 1999] {
+        assert!(authorize(
+            std::slice::from_ref(&persisted),
+            &flat,
+            "A",
+            1,
+            date + TimeDelta::milliseconds(age_ms)
+        )
         .unwrap_err()
-        .contains("budget"));
+        .contains("rate limit"));
+    }
+    assert!(authorize(
+        std::slice::from_ref(&persisted),
+        &flat,
+        "A",
+        1,
+        date + TimeDelta::seconds(2)
+    )
+    .is_ok());
+    assert!(
+        authorize(&prior, &flat, "A", 99, date + TimeDelta::seconds(2))
+            .unwrap_err()
+            .contains("budget")
+    );
     assert!(authorize(&prior, &flat, "A", 99, date + TimeDelta::days(1)).is_ok());
     let opening = account(500, &[("B", "1.00"), ("C", "1.00")]);
     assert!(authorize(&[], &opening, "A", 99, date)
@@ -142,8 +165,15 @@ fn bounded_demo_reduction_reconciles_partial_exit_fees_cash_and_residual() {
         state: before.clone(),
         evidence: json!(null),
     };
-    assert!(authorize_reduction(std::slice::from_ref(&prior), &before, "OTHER", now()).is_err());
-    let (route, count) = authorize_reduction(&[prior], &before, "GAME", now()).unwrap();
+    assert!(authorize_reduction(
+        std::slice::from_ref(&prior),
+        &before,
+        "OTHER",
+        now() + TimeDelta::seconds(2)
+    )
+    .is_err());
+    let (route, count) =
+        authorize_reduction(&[prior], &before, "GAME", now() + TimeDelta::seconds(2)).unwrap();
     assert_eq!(count, 50);
     let intent = Intent {
         version: 1,

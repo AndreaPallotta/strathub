@@ -97,10 +97,17 @@ fn journal_can_resume_after_result_is_persisted() {
     );
     restarted.clear_active().unwrap();
     assert!(restarted.ensure_route_available().is_ok());
+    assert!(risk::authorize(&recovered.entries, &baseline, "DEMO", 5, now).is_err());
     assert_eq!(
-        risk::authorize(&recovered.entries, &baseline, "DEMO", 5, now)
-            .unwrap()
-            .sequence,
+        risk::authorize(
+            &recovered.entries,
+            &baseline,
+            "DEMO",
+            5,
+            now + chrono::TimeDelta::seconds(2)
+        )
+        .unwrap()
+        .sequence,
         1
     );
     fs::remove_dir_all(path).unwrap();
