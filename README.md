@@ -558,3 +558,25 @@ simulate how other strategies would reroute after the benchmark trades.
 Review partial legs, rejected attempts, expired signals, and unmatched contracts
 alongside the final ledger exposure. A bundle that ended early remains labeled
 with its recorded session status.
+
+### Export a scorecard from recorded games
+
+Before the holdout, save the reference bundle manifest configuration and a
+scorecard protocol with `strategy_id` set to `nfl_in_game` and `baseline_id` set
+to `equal_teams_no_trade`. The baseline assigns each team a 50% chance and places
+zero paper orders. Set `model_version` to the reference bundle's Git revision
+and build the recorder and exporter with that revision in
+`STRATHUB_GIT_REVISION`. An unidentified or different replay build leaves model
+probabilities unscored.
+
+```sh
+strathub export-strategy-scorecard protocol.json --configuration frozen-reference.bundle \
+  --bundle holdout-a.bundle --bundle holdout-b.bundle > evaluation.json
+strathub strategy-scorecard evaluation.json --bundle holdout-a.bundle --bundle holdout-b.bundle
+```
+
+The exporter takes the first fresh in-game scoreboard observation for each
+eligible game and includes games with zero trades. It verifies recorded fills
+and accounting, reports missing routing or outcome evidence, and leaves settled
+PnL unavailable when coverage is incomplete or contracts remain open. The
+export also includes the scorecard result, capture assumptions and replay links.

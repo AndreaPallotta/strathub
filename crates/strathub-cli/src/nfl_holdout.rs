@@ -1,4 +1,6 @@
-use crate::shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Event, Markets};
+use crate::shadow_bundle::{
+    read_manifest, read_summary, recover_run, timeline, Event, Manifest, Markets,
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,20 +12,23 @@ use strathub_feeds::{game_state::GameStatus, FeedEvent, Sport, SportsMarketPair}
 type EvidenceResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize)]
-struct Evidence {
-    pair: SportsMarketPair,
-    first_subscribed_at_ms: i64,
+pub(crate) struct Evidence {
+    pub(crate) pair: SportsMarketPair,
+    pub(crate) first_subscribed_at_ms: i64,
     #[serde(skip)]
     continuous_subscription_at_ms: Option<i64>,
-    final_score_at_ms: Option<i64>,
-    tracked_from_kickoff_to_final: bool,
-    home_won: Option<bool>,
-    in_game_quotes: BTreeMap<Venue, u64>,
-    strategy_order_attempts: u64,
-    strategy_fills: u64,
-    matched_open_contracts: f64,
-    paper_marked_pnl_usd: f64,
-    paper_closed_pnl_usd: Option<f64>,
+    pub(crate) final_score_at_ms: Option<i64>,
+    pub(crate) tracked_from_kickoff_to_final: bool,
+    pub(crate) home_won: Option<bool>,
+    pub(crate) in_game_quotes: BTreeMap<Venue, u64>,
+    pub(crate) strategy_order_attempts: u64,
+    pub(crate) strategy_fills: u64,
+    pub(crate) matched_open_contracts: f64,
+    pub(crate) paper_marked_pnl_usd: f64,
+    pub(crate) paper_closed_pnl_usd: Option<f64>,
+    pub(crate) fees_usd: f64,
+    pub(crate) routing_reports_complete: bool,
+    pub(crate) last_accounting_at_ms: Option<i64>,
 }
 
 impl Evidence {
@@ -41,10 +46,13 @@ impl Evidence {
             matched_open_contracts: 0.0,
             paper_marked_pnl_usd: 0.0,
             paper_closed_pnl_usd: None,
+            fees_usd: 0.0,
+            routing_reports_complete: true,
+            last_accounting_at_ms: None,
         }
     }
 
-    fn contains_market(&self, venue: Venue, id: &str) -> bool {
+    pub(crate) fn contains_market(&self, venue: Venue, id: &str) -> bool {
         self.pair.market_id(venue) == Some(id)
     }
 }
@@ -91,8 +99,25 @@ pub(crate) fn report(path: &Path, strategy: &str) -> EvidenceResult<String> {
     }
     let account: serde_json::Value = serde_json::from_str(&recover_run(path)?)?;
     let positions: Vec<Position> = serde_json::from_value(account["positions"].clone())?;
-    let pairs = match manifest.markets {
-        Markets::Sports { pairs, .. } | Markets::Nfl { pairs, .. } => pairs,
+    let games = collect(path, &manifest, &positions, strategy)?;
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": 1,
+        "bundle_run_id": manifest.run_id,
+        "strategy_id": strategy,
+        "bundle_accounting_verified": true,
+        "session_status": summary.status,
+        "games": games,
+    }))?)
+}
+
+pub(crate) fn collect(
+    path: &Path,
+    manifest: &Manifest,
+    positions: &[Position],
+    strategy: &str,
+) -> EvidenceResult<Vec<Evidence>> {
+    let pairs = match &manifest.markets {
+        Markets::Sports { pairs, .. } | Markets::Nfl { pairs, .. } => pairs.clone(),
         Markets::Manual { .. } => {
             return Err("NFL holdout evidence requires a sports shadow bundle".into())
         }
@@ -147,6 +172,29 @@ pub(crate) fn report(path: &Path, strategy: &str) -> EvidenceResult<String> {
                 execution_reports,
                 ..
             } => {
+                if execution_reports.is_none() {
+                    let (venue, market_id) = match &event {
+                        FeedEvent::OrderBookSnapshot(book) => (book.venue, book.market_id.as_str()),
+                        FeedEvent::TradeTick(tick) => (tick.venue, tick.market_id.as_str()),
+                        FeedEvent::Settlement(settlement) => {
+                            (settlement.venue, settlement.market_id.as_str())
+                        }
+                    };
+                    for game in games
+                        .values_mut()
+                        .filter(|g| g.contains_market(venue, market_id))
+                    {
+                        game.routing_reports_complete = false;
+                    }
+                }
+                if let FeedEvent::Settlement(settlement) = &event {
+                    for game in games
+                        .values_mut()
+                        .filter(|g| g.contains_market(settlement.venue, &settlement.market_id))
+                    {
+                        game.last_accounting_at_ms = Some(now);
+                    }
+                }
                 if let FeedEvent::OrderBookSnapshot(book) = event {
                     if book.best_bid().is_some()
                         && book.best_ask().is_some()
@@ -171,6 +219,7 @@ pub(crate) fn report(path: &Path, strategy: &str) -> EvidenceResult<String> {
                         .filter(|g| g.contains_market(fill.venue, &fill.market_id))
                     {
                         game.strategy_fills += 1;
+                        game.last_accounting_at_ms = Some(now);
                     }
                 }
                 for report in execution_reports
@@ -193,14 +242,17 @@ pub(crate) fn report(path: &Path, strategy: &str) -> EvidenceResult<String> {
         let mut realized = 0.0;
         let mut marked = 0.0;
         let mut open = 0.0;
+        let mut fees = 0.0;
         for position in positions.iter().filter(|position| {
             position.key.strategy_id == strategy
                 && game.contains_market(position.key.venue, &position.key.market_id)
         }) {
             realized += position.realized_pnl_usd;
+            fees += position.fees_paid_usd;
             marked += position.realized_pnl_usd + position.unrealized_pnl();
             open += position.quantity;
         }
+        game.fees_usd = fees;
         game.paper_marked_pnl_usd = marked;
         game.matched_open_contracts = open;
         if game.tracked_from_kickoff_to_final
@@ -211,12 +263,5 @@ pub(crate) fn report(path: &Path, strategy: &str) -> EvidenceResult<String> {
             game.paper_closed_pnl_usd = Some(realized);
         }
     }
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "schema_version": 1,
-        "bundle_run_id": manifest.run_id,
-        "strategy_id": strategy,
-        "bundle_accounting_verified": true,
-        "session_status": summary.status,
-        "games": games.into_values().collect::<Vec<_>>(),
-    }))?)
+    Ok(games.into_values().collect())
 }

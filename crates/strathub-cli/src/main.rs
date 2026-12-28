@@ -36,6 +36,7 @@ use strathub_feeds::{
 
 mod position_exit_compare;
 mod scorecard;
+mod scorecard_export;
 
 mod live_settlement;
 
@@ -555,6 +556,17 @@ enum Command {
         path: PathBuf,
         /// Optionally verify replay evidence from these shadow run bundles.
         #[arg(long)]
+        bundle: Vec<PathBuf>,
+    },
+    /// Build NFL in-game scorecard inputs from verified shadow bundles.
+    ExportStrategyScorecard {
+        /// Scorecard protocol frozen before the holdout.
+        protocol: PathBuf,
+        /// Reference bundle containing the frozen execution and strategy configuration.
+        #[arg(long)]
+        configuration: PathBuf,
+        /// Completed holdout bundles to replay.
+        #[arg(long, required = true)]
         bundle: Vec<PathBuf>,
     },
     /// Start the headless strathub-engine HTTP/WS paper-trading daemon
@@ -2168,6 +2180,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::BenchmarkNflModel { path }) => {
             nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
         }
+        Some(Command::ExportStrategyScorecard {
+            protocol,
+            configuration,
+            bundle,
+        }) => scorecard_export::export(&protocol, &configuration, &bundle)
+            .map_err(|err| err.to_string()),
         Some(Command::StrategyScorecard { path, bundle }) => {
             scorecard::run(&path, &bundle).map_err(|e| e.to_string())
         }
