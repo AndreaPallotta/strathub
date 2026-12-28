@@ -501,7 +501,12 @@ enum Command {
     /// Reproduce paper fills and PnL from a completed shadow run bundle.
     ReplayRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
-    CompareSignals { path: PathBuf },
+    CompareSignals {
+        path: PathBuf,
+        /// First eligible game kickoff for calibration, in Unix milliseconds.
+        #[arg(long)]
+        holdout_start_ms: Option<i64>,
+    },
     /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
     CompareRun {
         path: PathBuf,
@@ -1975,9 +1980,10 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::ReplayRun { path }) => {
             shadow_bundle::replay(&path).map_err(|e| e.to_string())
         }
-        Some(Command::CompareSignals { path }) => {
-            shadow_bundle::compare_signals(&path).map_err(|e| e.to_string())
-        }
+        Some(Command::CompareSignals {
+            path,
+            holdout_start_ms,
+        }) => shadow_bundle::compare_signals(&path, holdout_start_ms).map_err(|e| e.to_string()),
         Some(Command::ComparePositionExits {
             path,
             strategy,
