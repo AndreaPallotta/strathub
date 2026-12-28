@@ -47,3 +47,22 @@ a funded canary, record the selected account and market surface, independently
 verify the position and open-order snapshot, and complete the guarded lifecycle,
 limit and kill-switch evidence. No account identity or private venue access was
 verified as part of this qualification.
+
+## StratHub target
+
+The operator selected Polymarket US retail. To rehearse an IOC order lifecycle
+using conservative demo-sized limits and a new local report, run the checked-in
+fixture:
+
+```sh
+strathub polymarket-us-rehearse \
+  --fixture crates/strathub-cli/tests/fixtures/polymarket-us-rehearsal-v1.json \
+  --journal /tmp/new-polymarket-us-rehearsal.json
+```
+
+The command serializes the retail v2 YES-book order bodies and processes
+normalized fixtures only. It treats an ambiguous submission as unresolved,
+keeps halt state through restart, and checks identity, remaining quantity, cash,
+fees and settlement. This qualifies local rehearsal behavior. Private account
+connectivity and any funded trial have separate acceptance.
+[Retail v2 order schema](https://docs.polymarket.us/api-reference/orders-v2/create-order-v2)
