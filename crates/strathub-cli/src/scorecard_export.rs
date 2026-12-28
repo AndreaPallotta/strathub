@@ -3,6 +3,7 @@ use crate::{
     scorecard::{self, Evaluation, Game, Protocol, Routing},
     shadow_bundle::{read_manifest, replay_with_game_updates, Manifest, Markets},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +36,76 @@ fn capture_config(manifest: &Manifest) -> ExportResult<Value> {
     Ok(capture)
 }
 
+#[derive(Deserialize, Serialize)]
+struct ProtocolInput {
+    #[serde(flatten)]
+    protocol: Protocol,
+    #[serde(default)]
+    frozen_capture: Option<Value>,
+}
+
+pub(crate) fn freeze(
+    reference_bundle: &Path,
+    output: &Path,
+    holdout_start_ms: i64,
+    min_games: usize,
+    max_brier_score: f64,
+    max_settled_drawdown_usd: f64,
+) -> ExportResult<String> {
+    let reference = read_manifest(reference_bundle)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let input = freeze_configuration(
+        &reference,
+        now,
+        holdout_start_ms,
+        min_games,
+        max_brier_score,
+        max_settled_drawdown_usd,
+    )?;
+    crate::demo_checkpoint::write_new_json(output, &input)?;
+    Ok(serde_json::to_string_pretty(&input)?)
+}
+
+fn freeze_configuration(
+    reference: &Manifest,
+    now: i64,
+    holdout_start_ms: i64,
+    min_games: usize,
+    max_brier_score: f64,
+    max_settled_drawdown_usd: f64,
+) -> ExportResult<ProtocolInput> {
+    if holdout_start_ms <= now || reference.started_at_ms > now {
+        return Err(
+            "Holdout kickoff must be in the future and the reference must already exist".into(),
+        );
+    }
+    let revision = reference
+        .git_revision
+        .as_ref()
+        .filter(|revision| !revision.trim().is_empty())
+        .ok_or("Freeze requires a reference capture with a recorded Git revision")?;
+    let protocol = Protocol {
+        strategy_id: STRATEGY.into(),
+        model_version: revision.clone(),
+        baseline_id: BASELINE.into(),
+        frozen_at_ms: now,
+        holdout_start_ms,
+        min_games,
+        max_brier_score,
+        max_settled_drawdown_usd,
+    };
+    let evaluation = Evaluation {
+        schema_version: 1,
+        protocol,
+        games: Vec::new(),
+    };
+    scorecard::evaluate(&evaluation)?;
+    Ok(ProtocolInput {
+        protocol: evaluation.protocol,
+        frozen_capture: Some(capture_config(reference)?),
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Forecast {
     probability: f64,
@@ -48,11 +119,21 @@ pub(crate) fn export(
     configuration: &Path,
     paths: &[PathBuf],
 ) -> ExportResult<String> {
-    let protocol = serde_json::from_reader(BufReader::new(File::open(protocol_path)?))?;
+    let input: ProtocolInput = serde_json::from_reader(BufReader::new(File::open(protocol_path)?))?;
     let reference = read_manifest(configuration)?;
+    verify_reference(&input, &reference)?;
     let replay_revision = option_env!("STRATHUB_GIT_REVISION").or(option_env!("GITHUB_SHA"));
-    let output = build(protocol, &reference, paths, replay_revision)?;
+    let output = build(input.protocol, &reference, paths, replay_revision)?;
     Ok(serde_json::to_string_pretty(&output)?)
+}
+
+fn verify_reference(input: &ProtocolInput, reference: &Manifest) -> ExportResult<()> {
+    if let Some(config) = &input.frozen_capture {
+        if *config != capture_config(reference)? {
+            return Err("Replay reference differs from the pre-holdout frozen settings".into());
+        }
+    }
+    Ok(())
 }
 
 fn build(
@@ -305,7 +386,11 @@ mod tests {
         let unknown_model = build(protocol(), &reference, &paths, None)?;
         assert!(unknown_model["games"][0]["model_probability"].is_null());
         assert_eq!(unknown_model["source"]["frozen_model_reconstructed"], false);
+        let frozen = freeze_configuration(&reference, 900, 1_000, 2, 0.25, 10.0)?;
+        assert!(verify_reference(&frozen, &reference).is_ok());
+        assert!(freeze_configuration(&reference, 1_000, 1_000, 2, 0.25, 10.0).is_err());
         reference.delay_ms += 1;
+        assert!(verify_reference(&frozen, &reference).is_err());
         assert!(build(protocol(), &reference, &paths, Some("test-revision")).is_err());
         std::fs::remove_dir_all(temp)?;
         Ok(())
