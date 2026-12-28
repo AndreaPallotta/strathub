@@ -6,6 +6,7 @@ mod demo_checkpoint;
 mod demo_smoke;
 mod demo_strategy;
 mod exit_compare;
+mod ncaa_audit;
 mod nfl_holdout;
 mod nfl_model_benchmark;
 mod rolling_games;
@@ -454,6 +455,8 @@ enum Command {
     },
     /// Verify a completed bundle and summarize market, routing, and accounting evidence.
     AuditRun { path: PathBuf },
+    /// Audit verified NCAA subscriptions, quote health, fills and settlement observations.
+    AuditNcaaRun { path: PathBuf },
     /// Export a compact, offline review package from a verified paper run.
     ReviewRun {
         path: PathBuf,
@@ -1922,6 +1925,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             min_top_depth,
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
+        Some(Command::AuditNcaaRun { path }) => {
+            ncaa_audit::report(&path).map_err(|e| e.to_string())
+        }
         Some(Command::ReviewRun {
             path,
             compare_run,
