@@ -13,7 +13,9 @@ pub mod sports;
 pub mod types;
 pub mod webhooks;
 
-pub use api::{build_router, serve_on_listener, serve_on_listener_with_static};
+pub use api::{
+    build_router, serve_desktop_on_listener, serve_on_listener, serve_on_listener_with_static,
+};
 
 pub use metrics::{ProcessMetrics, ProcessMonitor};
 pub use python_worker::{PythonWorkerConfig, PythonWorkerStrategy, WorkerError};
