@@ -152,9 +152,11 @@ fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, 
 pub(crate) fn team_aliases(sport: Sport) -> &'static [(&'static str, &'static [&'static str])] {
     match sport {
         Sport::NcaaSoccer => &[],
-        Sport::NcaaFootball | Sport::NcaaBasketball | Sport::NcaaBaseball | Sport::NcaaHockey => {
-            &[]
-        }
+        Sport::NcaaFootball
+        | Sport::NcaaBasketball
+        | Sport::NcaaWomensBasketball
+        | Sport::NcaaBaseball
+        | Sport::NcaaHockey => &[],
         Sport::Nfl => NFL_TEAMS,
         Sport::Nba => &[
             ("ATL", &["hawks", "atlanta"]),
@@ -408,7 +410,9 @@ pub fn pair_sports_markets(
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
                 Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
-                Sport::NcaaHockey => SettlementSemantics::OfficialGameWinner,
+                Sport::NcaaHockey | Sport::NcaaWomensBasketball => {
+                    SettlementSemantics::OfficialGameWinner
+                }
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
                 Sport::Mls | Sport::NcaaSoccer => SettlementSemantics::RegulationFirstNinetyMinutes,
             },
@@ -540,7 +544,9 @@ mod tests {
                     SettlementSemantics::GameWinnerIncludingOvertime
                 }
                 Sport::NcaaBaseball => SettlementSemantics::GameWinnerIncludingExtraInnings,
-                Sport::NcaaHockey => SettlementSemantics::OfficialGameWinner,
+                Sport::NcaaHockey | Sport::NcaaWomensBasketball => {
+                    SettlementSemantics::OfficialGameWinner
+                }
                 Sport::Nhl => SettlementSemantics::GameWinnerIncludingOvertimeAndShootout,
                 Sport::Mls | Sport::NcaaSoccer => unreachable!(),
             };
