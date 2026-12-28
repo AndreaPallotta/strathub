@@ -121,12 +121,12 @@ export async function fetchAppVersion(): Promise<AppVersionInfo> {
   return requestJson<AppVersionInfo>('/version');
 }
 
-export async function fetchEngineSnapshot(): Promise<EngineSnapshot> {
-  return requestJson<EngineSnapshot>('/snapshot');
+export async function fetchEngineSnapshot(signal?: AbortSignal): Promise<EngineSnapshot> {
+  return requestJson<EngineSnapshot>('/snapshot', { signal, cache: 'no-store' });
 }
 
-export async function fetchDatasets(): Promise<string[]> {
-  const res = await requestJson<{ datasets: string[] }>('/datasets');
+export async function fetchDatasets(signal?: AbortSignal): Promise<string[]> {
+  const res = await requestJson<{ datasets: string[] }>('/datasets', { signal });
   return res.datasets ?? [];
 }
 

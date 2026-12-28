@@ -59,6 +59,9 @@ type DaemonWsEvent =
 
 const INITIAL_RECONNECT_MS = 1000;
 const MAX_RECONNECT_MS = 15000;
+const SNAPSHOT_TIMEOUT_MS = 10000;
+const MAX_BOOTSTRAP_EVENTS = 2000;
+const STREAM_IDLE_MS = 20000;
 
 export function useEngineStream() {
   useEffect(() => {
@@ -66,39 +69,11 @@ export function useEngineStream() {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectDelay = INITIAL_RECONNECT_MS;
     let disposed = false;
-    let snapshotPending = true;
-    let queuedEvents: DaemonWsEvent[] = [];
+    let closeConnection: (() => void) | undefined;
+    let retryConnection: (() => void) | undefined;
+    let lastMessageAt = 0;
 
     const store = useEngineStore.getState();
-
-    async function bootstrap() {
-      try {
-        const snapshot = await fetchEngineSnapshot();
-        if (!disposed) {
-          store.hydrateFromSnapshot(snapshot);
-        }
-      } catch (err) {
-        if (!disposed) {
-          store.addLog(`[ws] Failed to fetch initial snapshot: ${String(err)}`);
-        }
-      }
-
-      snapshotPending = false;
-      const events = queuedEvents;
-      queuedEvents = [];
-      events.forEach(handleEvent);
-
-      try {
-        const datasets = await fetchDatasets();
-        if (!disposed) {
-          store.setDatasets(datasets);
-        }
-      } catch (err) {
-        if (!disposed) {
-          store.addLog(`[ws] Failed to fetch datasets: ${String(err)}`);
-        }
-      }
-    }
 
     function handleEvent(evt: DaemonWsEvent) {
       const s = useEngineStore.getState();
@@ -160,12 +135,11 @@ export function useEngineStream() {
 
     function connect() {
       if (disposed) return;
-      snapshotPending = true;
-      queuedEvents = [];
       store.setConnectionStatus('connecting');
 
+      let socket: WebSocket;
       try {
-        ws = new WebSocket(ENGINE_WS_URL);
+        socket = new WebSocket(ENGINE_WS_URL);
       } catch (err) {
         store.setConnectionStatus('disconnected');
         store.addLog(`[ws] WebSocket creation failed: ${String(err)}`);
@@ -173,43 +147,79 @@ export function useEngineStream() {
         return;
       }
 
-      ws.onopen = () => {
-        if (disposed) return;
-        reconnectDelay = INITIAL_RECONNECT_MS;
-        useEngineStore.getState().setConnectionStatus('connected');
-        useEngineStore.getState().addLog(`[ws] Connected to ${ENGINE_WS_URL}`);
-        void bootstrap();
+      ws = socket;
+      lastMessageAt = Date.now();
+      const controller = new AbortController();
+      const isCurrent = () => !disposed && ws === socket;
+      let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+      let queuedEvents: DaemonWsEvent[] | null = [];
+      const disconnect = () => {
+        ws = null;
+        controller.abort();
+        clearTimeout(snapshotTimer);
+        queuedEvents = null;
+        socket.close();
+      };
+      const retry = () => {
+        if (!isCurrent()) return;
+        disconnect();
+        store.setConnectionStatus('disconnected');
+        scheduleReconnect();
+      };
+      closeConnection = disconnect;
+      retryConnection = retry;
+
+      socket.onopen = async () => {
+        if (!isCurrent()) return;
+        lastMessageAt = Date.now();
+        snapshotTimer = setTimeout(retry, SNAPSHOT_TIMEOUT_MS);
+        try {
+          const snapshot = await fetchEngineSnapshot(controller.signal);
+          if (!isCurrent()) return;
+          store.hydrateFromSnapshot(snapshot);
+          queuedEvents?.forEach(handleEvent);
+          queuedEvents = null;
+          reconnectDelay = INITIAL_RECONNECT_MS;
+          store.setConnectionStatus('connected');
+          store.addLog(`[ws] Connected to ${ENGINE_WS_URL}`);
+          void fetchDatasets(controller.signal).then(
+            (datasets) => {
+              if (isCurrent()) store.setDatasets(datasets);
+            },
+            (err: unknown) => {
+              if (isCurrent()) store.addLog(`[ws] Failed to fetch datasets: ${String(err)}`);
+            },
+          );
+        } catch (err) {
+          if (!isCurrent()) return;
+          store.addLog(`[ws] Failed to fetch snapshot: ${String(err)}`);
+          retry();
+        } finally {
+          clearTimeout(snapshotTimer);
+        }
       };
 
-      ws.onmessage = (message) => {
-        if (disposed) return;
+      socket.onmessage = (message) => {
+        if (!isCurrent()) return;
+        lastMessageAt = Date.now();
         try {
           const parsed = JSON.parse(String(message.data)) as DaemonWsEvent;
           if (parsed && typeof parsed === 'object' && 'type' in parsed) {
-            if (snapshotPending) {
+            if (queuedEvents === null) {
+              handleEvent(parsed);
+            } else if (queuedEvents.length < MAX_BOOTSTRAP_EVENTS) {
               queuedEvents.push(parsed);
             } else {
-              handleEvent(parsed);
+              retry();
             }
           }
         } catch (err) {
-          useEngineStore
-            .getState()
-            .addLog(`[ws] Invalid event payload: ${String(err)}`);
+          store.addLog(`[ws] Invalid event payload: ${String(err)}`);
         }
       };
 
-      ws.onerror = () => {
-        if (!disposed) {
-          useEngineStore.getState().setConnectionStatus('disconnected');
-        }
-      };
-
-      ws.onclose = () => {
-        if (disposed) return;
-        useEngineStore.getState().setConnectionStatus('disconnected');
-        scheduleReconnect();
-      };
+      socket.onerror = retry;
+      socket.onclose = retry;
     }
 
     function scheduleReconnect() {
@@ -221,16 +231,24 @@ export function useEngineStream() {
       }, delay);
     }
 
+    function checkStreamActivity() {
+      if (ws && Date.now() - lastMessageAt > STREAM_IDLE_MS) {
+        retryConnection?.();
+      }
+    }
+
     connect();
+    const activityTimer = setInterval(checkStreamActivity, STREAM_IDLE_MS / 2);
+    document.addEventListener('visibilitychange', checkStreamActivity);
 
     return () => {
       disposed = true;
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
       }
-      if (ws !== null) {
-        ws.close();
-      }
+      clearInterval(activityTimer);
+      document.removeEventListener('visibilitychange', checkStreamActivity);
+      closeConnection?.();
     };
   }, []);
 }

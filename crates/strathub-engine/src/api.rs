@@ -264,8 +264,8 @@ async fn handle_ws(socket: WebSocket, engine: EngineHandle) {
                             }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    // A lagged client must reconnect and load a fresh snapshot.
+                    Err(_) => break,
                 }
             }
             _ = ticker.tick() => {
