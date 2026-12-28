@@ -543,6 +543,22 @@ Sampling runs every five seconds and at session end. The most recent 24 hours
 of samples are saved beside the market recording as `.exits.json` after graceful
 shutdown. These comparisons leave the paper portfolio and fill history intact.
 
+### Benchmark cross-venue depth across captures
+
+```sh
+strathub benchmark-cross-venue first.bundle --compare-run second.bundle --share-recorded-depth
+```
+
+Each run is verified by replay and uses the same frozen execution assumptions.
+With `--share-recorded-depth`, recorded strategies get first allocation of the
+depth they filled on the recorded quote. The benchmark then trades against the
+remaining depth. This is a replay with fixed recorded competition. It does not
+simulate how other strategies would reroute after the benchmark trades.
+
+Review partial legs, rejected attempts, expired signals, and unmatched contracts
+alongside the final ledger exposure. A bundle that ended early remains labeled
+with its recorded session status.
+
 ### Export a scorecard from recorded games
 
 Before the holdout, save the reference bundle manifest configuration and a
