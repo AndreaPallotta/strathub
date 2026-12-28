@@ -269,15 +269,12 @@ fn matches_game_market(game: &TrackedGame, venue: Venue, market: &str) -> bool {
     game.pair.market_id(venue) == Some(market)
 }
 
-fn in_game_signal(
-    input: &Inputs<'_>,
+pub(crate) fn in_game_home_probability(
     game: &TrackedGame,
-    key: &Instrument,
-    side: OrderSide,
-    quantity: f64,
-) -> Option<(Price, f64, bool)> {
+    now_ms: i64,
+) -> Option<(f64, i64, bool)> {
     let state = game.state.as_ref()?;
-    let score_age = input.now_ms.saturating_sub(state.observed_at_ms);
+    let score_age = now_ms.saturating_sub(state.observed_at_ms);
     if !matches!(state.status, GameStatus::InProgress)
         || !(0..=MAX_SCORE_AGE_MS).contains(&score_age)
     {
@@ -287,12 +284,26 @@ fn in_game_signal(
     let prior = game
         .nfl_kickoff_prior
         .as_ref()
-        .filter(|quote| quote.received_at_ms <= input.now_ms);
+        .filter(|quote| quote.received_at_ms <= now_ms);
     let prior_logit = prior.map_or(0.0, |quote| {
         let p = quote.home_probability.clamp(0.01, 0.99);
         (p / (1.0 - p)).ln()
     });
     let home = probability_from_logit(score_logit + prior_logit * remaining_fraction);
+    let input_at_ms = prior.map_or(state.observed_at_ms, |quote| {
+        state.observed_at_ms.max(quote.received_at_ms)
+    });
+    Some((home, input_at_ms, prior.is_some()))
+}
+
+fn in_game_signal(
+    input: &Inputs<'_>,
+    game: &TrackedGame,
+    key: &Instrument,
+    side: OrderSide,
+    quantity: f64,
+) -> Option<(Price, f64, bool)> {
+    let (home, _, has_prior) = in_game_home_probability(game, input.now_ms)?;
     let fair = outcome_fair(game, key.2, home);
     let complementary;
     let book = if let Some(book) = input.books.get(key) {
@@ -328,7 +339,7 @@ fn in_game_signal(
         OrderSide::Sell => level.price.value() - fair,
     } - fee
         - slippage;
-    (advantage >= MIN_EDGE).then_some((level.price, advantage, prior.is_some()))
+    (advantage >= MIN_EDGE).then_some((level.price, advantage, has_prior))
 }
 
 fn evaluate(

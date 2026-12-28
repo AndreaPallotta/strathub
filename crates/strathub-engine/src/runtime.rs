@@ -529,6 +529,32 @@ impl EngineHandle {
         inner.finished_sports_games.extend(finished);
     }
 
+    /// Reports the current in-game model forecasts on the caller's receipt clock.
+    pub fn nfl_in_game_home_forecasts(
+        &self,
+        now_ms: i64,
+        updated_keys: &[String],
+    ) -> Vec<(String, f64, i64)> {
+        let inner = self.inner.lock().expect("engine mutex poisoned");
+        if !inner.nfl_strategies.contains_key(IN_GAME_ID) {
+            return Vec::new();
+        }
+        inner
+            .tracked_games
+            .iter()
+            .filter(|game| {
+                game.pair.sport == strathub_feeds::Sport::Nfl
+                    && game.pair.kickoff_ms <= now_ms
+                    && updated_keys.contains(&game.pair.event_key)
+            })
+            .filter_map(|game| {
+                let (probability, input_ms, _) =
+                    crate::nfl_fair::in_game_home_probability(game, now_ms)?;
+                Some((game.pair.event_key.clone(), probability, input_ms))
+            })
+            .collect()
+    }
+
     pub fn sportsbook_quota_exhausted(&self) -> bool {
         self.inner
             .lock()

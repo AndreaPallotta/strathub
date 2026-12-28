@@ -542,3 +542,25 @@ many contracts could not be sold and omits a full-close PnL.
 Sampling runs every five seconds and at session end. The most recent 24 hours
 of samples are saved beside the market recording as `.exits.json` after graceful
 shutdown. These comparisons leave the paper portfolio and fill history intact.
+
+### Export a scorecard from recorded games
+
+Before the holdout, save the reference bundle manifest configuration and a
+scorecard protocol with `strategy_id` set to `nfl_in_game` and `baseline_id` set
+to `equal_teams_no_trade`. The baseline assigns each team a 50% chance and places
+zero paper orders. Set `model_version` to the reference bundle's Git revision
+and build the recorder and exporter with that revision in
+`STRATHUB_GIT_REVISION`. An unidentified or different replay build leaves model
+probabilities unscored.
+
+```sh
+strathub export-strategy-scorecard protocol.json --configuration frozen-reference.bundle \
+  --bundle holdout-a.bundle --bundle holdout-b.bundle > evaluation.json
+strathub strategy-scorecard evaluation.json --bundle holdout-a.bundle --bundle holdout-b.bundle
+```
+
+The exporter takes the first fresh in-game scoreboard observation for each
+eligible game and includes games with zero trades. It verifies recorded fills
+and accounting, reports missing routing or outcome evidence, and leaves settled
+PnL unavailable when coverage is incomplete or contracts remain open. The
+export also includes the scorecard result, capture assumptions and replay links.
