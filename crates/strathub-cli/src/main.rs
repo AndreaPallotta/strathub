@@ -306,8 +306,11 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(2..=60))]
         samples: u8,
         /// Allow one guarded demo submission if the strategy produces an eligible signal.
-        #[arg(long)]
+        #[arg(long, requires = "max_bid_cents")]
         confirm_demo: bool,
+        /// Operator-approved maximum price for one passive YES contract.
+        #[arg(long, requires = "confirm_demo", value_parser = clap::value_parser!(u8).range(1..=99))]
+        max_bid_cents: Option<u8>,
     },
     /// Replay the signal decisions from a demo strategy journal offline.
     KalshiDemoStrategyReplay {
@@ -1925,8 +1928,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             ticker,
             journal,
             samples,
-            confirm_demo,
-        }) => demo_strategy::run(&ticker, &journal, samples, confirm_demo).await,
+            confirm_demo: _,
+            max_bid_cents,
+        }) => demo_strategy::run(&ticker, &journal, samples, max_bid_cents).await,
         Some(Command::KalshiDemoStrategyReplay { journal }) => demo_strategy::replay(&journal),
         Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
@@ -2411,6 +2415,27 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn kalshi_demo_strategy_arming_requires_an_explicit_price_cap() {
+        let command = [
+            "strathub",
+            "kalshi-demo-strategy",
+            "--ticker",
+            "DEMO",
+            "--journal",
+            "log.json",
+        ];
+        assert!(Cli::try_parse_from(command).is_ok());
+        assert!(Cli::try_parse_from(command.into_iter().chain(["--confirm-demo"])).is_err());
+        assert!(Cli::try_parse_from(command.into_iter().chain(["--max-bid-cents", "25"])).is_err());
+        assert!(Cli::try_parse_from(command.into_iter().chain([
+            "--confirm-demo",
+            "--max-bid-cents",
+            "25"
+        ]),)
+        .is_ok());
+    }
 
     #[test]
     fn shadow_deadline_respects_a_wall_clock_jump_without_monotonic_progress() {

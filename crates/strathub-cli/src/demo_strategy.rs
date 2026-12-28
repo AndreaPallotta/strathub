@@ -23,6 +23,8 @@ struct Journal {
     ticker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     market: Option<DemoMarketIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_bid_cents: Option<u8>,
     samples: Vec<Sample>,
 }
 
@@ -44,10 +46,14 @@ struct Decision {
 struct Evaluation {
     strategy: MeanReversionMmStrategy,
     ledger: AccountLedger,
+    max_bid_cents: Option<u8>,
 }
 
 impl Evaluation {
-    fn new() -> Result<Self, String> {
+    fn new(max_bid_cents: Option<u8>) -> Result<Self, String> {
+        if max_bid_cents.is_some_and(|cap| !(1..=99).contains(&cap)) {
+            return Err("Demo approval cap must be between 1 and 99 cents".into());
+        }
         let params = StrategyParams::new().with_param("order_size", 1.0);
         Ok(Self {
             strategy: MeanReversionMmStrategy::new(STRATEGY, params)
@@ -55,6 +61,7 @@ impl Evaluation {
             // This runner only handles one entry from a flat account. All
             // actual balance, position and loss checks are in the demo router.
             ledger: AccountLedger::new(100.0, 1.0).map_err(|error| error.to_string())?,
+            max_bid_cents,
         })
     }
 
@@ -104,16 +111,17 @@ impl Evaluation {
             && intent
                 .limit_price
                 .is_some_and(|limit| f64::from(passive_cents) / 100.0 <= limit.value());
+        let above_cap = self.max_bid_cents.is_some_and(|cap| passive_cents > cap);
+        let (bid_cents, reason) = match (supported, above_cap) {
+            (false, _) => (None, "unsupported demo intent"),
+            (true, true) => (None, "passive demo bid exceeds approved cap"),
+            (true, false) => (Some(passive_cents), "eligible passive demo bid"),
+        };
         Decision {
             signal_id,
             intent: Some(intent),
-            bid_cents: supported.then_some(passive_cents),
-            reason: if supported {
-                "eligible passive demo bid"
-            } else {
-                "unsupported demo intent"
-            }
-            .into(),
+            bid_cents,
+            reason: reason.into(),
         }
     }
 }
@@ -141,9 +149,10 @@ pub(crate) async fn run(
     ticker: &str,
     path: &Path,
     count: u8,
-    armed: bool,
+    max_bid_cents: Option<u8>,
 ) -> Result<String, String> {
     let league = league_for(ticker)?;
+    let mut evaluator = Evaluation::new(max_bid_cents)?;
     if path.try_exists().map_err(|error| error.to_string())? {
         return Err("Demo signal journal already exists. Use replay to inspect it.".into());
     }
@@ -152,7 +161,7 @@ pub(crate) async fn run(
         .market(ticker)
         .await
         .map_err(|err| err.to_string())?;
-    if armed {
+    if max_bid_cents.is_some() {
         let account = demo_smoke::client_from_env()?
             .check_account()
             .await
@@ -163,7 +172,6 @@ pub(crate) async fn run(
             );
         }
     }
-    let mut evaluator = Evaluation::new()?;
     let session_id = format!(
         "mm-{}-{}",
         Utc::now()
@@ -178,6 +186,7 @@ pub(crate) async fn run(
         league,
         ticker: ticker.into(),
         market: Some(market),
+        max_bid_cents,
         samples: Vec::with_capacity(usize::from(count)),
     };
     let mut failure = None;
@@ -213,14 +222,19 @@ pub(crate) async fn run(
         ));
     }
     if let Some(sample) = journal.samples.last() {
-        if let Some(bid) = sample.decision.bid_cents.filter(|_| armed) {
+        if let Some(bid) = sample
+            .decision
+            .bid_cents
+            .filter(|_| max_bid_cents.is_some())
+        {
             let current = market_data
                 .market(ticker)
                 .await
                 .map_err(|err| err.to_string())?;
-            if journal.market.as_ref().map(|market| &market.rules_primary)
-                != Some(&current.rules_primary)
-            {
+            if journal.market.as_ref().is_none_or(|market| {
+                market.rules_primary != current.rules_primary
+                    || market.yes_sub_title != current.yes_sub_title
+            }) {
                 return Err("Demo winner market rules changed since observation".into());
             }
             let observed = DateTime::from_timestamp_millis(sample.book.timestamp_ms)
@@ -236,6 +250,7 @@ fn summary(journal: &Journal) -> Result<String, String> {
     serde_json::to_string_pretty(&serde_json::json!({
         "environment": "kalshi_demo", "strategy": journal.strategy, "league": journal.league,
         "market": journal.market,
+        "max_bid_cents": journal.max_bid_cents,
         "ticker": journal.ticker, "samples": journal.samples.len(),
         "last_decision": journal.samples.last().map(|sample| &sample.decision)
     }))
@@ -258,14 +273,7 @@ pub(crate) fn replay(path: &Path) -> Result<String, String> {
     {
         return Err("Demo journal market identity does not match the recorded winner".into());
     }
-    if journal
-        .market
-        .as_ref()
-        .is_some_and(|market| !market.is_open_winner(&journal.ticker))
-    {
-        return Err("Demo journal market identity does not match the recorded winner".into());
-    }
-    let mut evaluator = Evaluation::new()?;
+    let mut evaluator = Evaluation::new(journal.max_bid_cents)?;
     for (index, sample) in journal.samples.iter().enumerate() {
         let actual = evaluator.evaluate(
             &sample.book,
@@ -320,7 +328,7 @@ mod tests {
 
     #[test]
     fn fresh_mean_reversion_signal_uses_passive_bid_and_replays() {
-        let mut evaluator = Evaluation::new().unwrap();
+        let mut evaluator = Evaluation::new(None).unwrap();
         let mut journal = Journal {
             version: 1,
             session_id: "fixture".into(),
@@ -328,6 +336,7 @@ mod tests {
             league: Sport::NcaaBasketball,
             ticker: TICKER.into(),
             market: None,
+            max_bid_cents: None,
             samples: Vec::new(),
         };
         for (index, (book, receipt)) in [
@@ -358,6 +367,26 @@ mod tests {
         let report: serde_json::Value = serde_json::from_str(&replayed).unwrap();
         assert_eq!(report["last_decision"]["signal_id"], "fixture-2");
         assert!(write_new_json(&path, &journal).is_err());
+        std::fs::remove_file(&path).unwrap();
+        journal.max_bid_cents = Some(44);
+        assert!(write_new_json(&path, &journal).is_ok());
+        assert!(replay(&path).unwrap_err().contains("differs at sample 3"));
+        std::fs::remove_file(&path).unwrap();
+        let mut evaluator = Evaluation::new(journal.max_bid_cents).unwrap();
+        for (index, sample) in journal.samples.iter_mut().enumerate() {
+            sample.decision = evaluator.evaluate(
+                &sample.book,
+                TICKER,
+                sample.received_at_ms,
+                format!("fixture-{index}"),
+            );
+        }
+        let decision = &journal.samples[2].decision;
+        assert!(decision.intent.is_some());
+        assert_eq!(decision.bid_cents, None);
+        assert_eq!(decision.reason, "passive demo bid exceeds approved cap");
+        write_new_json(&path, &journal).unwrap();
+        replay(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(league_for("KXNCAAMBTOTAL-example").is_err());
     }
