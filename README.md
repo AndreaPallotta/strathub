@@ -564,3 +564,17 @@ eligible game and includes games with zero trades. It verifies recorded fills
 and accounting, reports missing routing or outcome evidence, and leaves settled
 PnL unavailable when coverage is incomplete or contracts remain open. The
 export also includes the scorecard result, capture assumptions and replay links.
+
+### Export a review package
+
+```sh
+strathub review-run current.bundle --compare-run prior.bundle --scorecard evaluation.json > review.json
+```
+
+The command verifies the completed paper bundle offline and exports run provenance,
+routing outcome counts, fills, fees, settlement feed observations, and residual
+exposure. Timeline entry numbers refer to `timeline.jsonl` in the referenced
+bundle. Run comparisons describe the observed differences between verified
+runs. A supplied scorecard assessment uses the rows in that file, with replay
+verification scoped to the review command's run arguments. See the
+[version 1 review fixture](crates/strathub-cli/tests/fixtures/run-review-v1.json).

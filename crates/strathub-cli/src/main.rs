@@ -11,6 +11,7 @@ mod nfl_model_benchmark;
 mod rolling_games;
 mod run_activity;
 mod run_audit;
+mod run_review;
 mod shadow_bundle;
 mod shadow_inputs;
 
@@ -453,6 +454,17 @@ enum Command {
     },
     /// Verify a completed bundle and summarize market, routing, and accounting evidence.
     AuditRun { path: PathBuf },
+    /// Export a compact, offline review package from a verified paper run.
+    ReviewRun {
+        path: PathBuf,
+        /// Optional verified comparison run bundle.
+        #[arg(long)]
+        compare_run: Option<PathBuf>,
+        /// Optional strategy scorecard input that references this run.
+        #[arg(long)]
+        scorecard: Option<PathBuf>,
+    },
+
     /// Benchmark executable cross-venue opportunities against recorded mean reversion.
     BenchmarkCrossVenue {
         path: PathBuf,
@@ -1904,6 +1916,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             min_top_depth,
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
+        Some(Command::ReviewRun {
+            path,
+            compare_run,
+            scorecard,
+        }) => run_review::export(&path, compare_run.as_deref(), scorecard.as_deref())
+            .map_err(|e| e.to_string()),
         Some(Command::AuditRun { path }) => run_audit::audit(&path).map_err(|e| e.to_string()),
         Some(Command::BenchmarkCrossVenue {
             path,
