@@ -391,8 +391,9 @@ The audit verifies replay and lists the subscribed fixtures, exact market IDs,
 fresh two-sided quotes, fills and settlement feed observations by league.
 Leagues without subscriptions or without fill or settlement samples are visible
 in the summary. Ambiguous market identities are excluded from quote and fill
-attribution. Game candidates outside the recorded subscriptions are outside
-the coverage counts.
+attribution. Recent rolling captures also record discovery failures and
+matching candidates that failed quote checks or stayed outside the selected
+subscriptions. Discovery only examines the rolling subscription window.
 
 Use `--mode all-paper` to select all supported leagues.
 Mean Reversion runs on subscribed markets. NFL Fair Value and NFL In-Game run on

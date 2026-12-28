@@ -1168,7 +1168,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     bundle.flush().map_err(|e| e.to_string())?;
                 }
             }
-            Some(update) = discovery_rx.recv(), if rolling.is_some() => {
+            Some(mut update) = discovery_rx.recv(), if rolling.is_some() => {
                 if deadline.elapsed() { break; }
                 let now = chrono::Utc::now().timestamp_millis();
                 activity.observe_discovery(update.unavailable.is_empty());
@@ -1176,6 +1176,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     bundle.append(now, BundleEvent::Gap { source: format!("discovery_{sport:?}").to_ascii_lowercase() })
                         .map_err(|error| error.to_string())?;
                 }
+                let college_scans = std::mem::take(&mut update.college_scans);
                 let next = rolling_games::select(
                     update, &active, &engine.snapshot().positions, &engine.finished_sports_games(), now,
                     usize::from(rolling.expect("discovery is enabled").max_games),
@@ -1193,6 +1194,11 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     active = next;
                     inputs = updated;
                     println!("Tracking {} eligible or held games", active.len());
+                }
+                for mut scan in college_scans {
+                    scan.record_subscriptions(&active);
+                    bundle.append(now, BundleEvent::CollegeDiscovery { scan })
+                        .map_err(|error| error.to_string())?;
                 }
             }
             Some(scoreboard) = inputs.context.recv() => {
