@@ -20,6 +20,13 @@ INSTALLER_SUFFIXES = {
 
 
 def main():
+    git_ref = os.environ.get("GITHUB_REF", "")
+    if git_ref.startswith("refs/tags/"):
+        subprocess.run(
+            [sys.executable, Path(__file__).with_name("release-readiness.py"),
+             "--tag", git_ref.removeprefix("refs/tags/"), "--repository", os.environ["GITHUB_REPOSITORY"]],
+            check=True,
+        )
     target = os.environ["TARGET"]
     executable = os.environ["EXECUTABLE"]
     name = f"strathub-cli-{target}"
