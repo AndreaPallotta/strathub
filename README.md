@@ -169,7 +169,9 @@ The shadow runner continues to simulate orders locally.
 
 To observe the existing mean-reversion strategy on one Kalshi demo winner book,
 start a separate signal capture. The runner uses one contract and records the
-quote, original strategy intent, stable signal ID, and eligibility decision.
+quote, binary winner-market identity, original strategy intent, stable signal ID,
+and eligibility decision. The observation command uses public demo reads and
+requires credentials only when armed.
 
 ```sh
 cargo run -p strathub-cli -- kalshi-demo-strategy \
