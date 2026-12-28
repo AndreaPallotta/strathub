@@ -13,7 +13,9 @@ use tokio::{sync::Mutex, time::Instant};
 use zeroize::Zeroizing;
 
 mod orders;
+mod production;
 pub use orders::{DemoFill, DemoOrderState, DemoSubmission};
+pub use production::{KalshiProductionReadClient, ProductionReadiness};
 
 const DEMO_ORIGIN: &str = "https://external-api.demo.kalshi.co";
 const BASE_PATH: &str = "/trade-api/v2/portfolio";
