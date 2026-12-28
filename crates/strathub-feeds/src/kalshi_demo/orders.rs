@@ -1,4 +1,4 @@
-use super::{FeedError, KalshiDemoClient, Method};
+use super::{FeedError, KalshiDemoClient, Method, DEMO_READ_ORIGIN};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -93,8 +93,6 @@ impl DemoMarketIdentity {
 /// Keyless market discovery and observation pinned to the Kalshi demo origin.
 pub struct KalshiDemoMarketData(reqwest::Client);
 
-const DEMO_READ_ORIGIN: &str = "https://external-api-read.demo.kalshi.co";
-
 impl KalshiDemoMarketData {
     pub fn new() -> Result<Self, FeedError> {
         reqwest::Client::builder()
@@ -181,7 +179,7 @@ impl KalshiDemoClient {
         struct Book {
             no_dollars: Vec<(String, String)>,
         }
-        let body = book_body(&self.http, &self.origin, ticker).await?;
+        let body = book_body(&self.http, &self.read_origin, ticker).await?;
         let response: BookResponse = serde_json::from_str(&body)
             .map_err(|_| FeedError::Json("invalid Kalshi demo orderbook".into()))?;
         Ok(response.orderbook_fp.no_dollars)
@@ -192,7 +190,7 @@ impl KalshiDemoClient {
         &self,
         ticker: &str,
     ) -> Result<strathub_core::OrderBook, FeedError> {
-        read_orderbook(&self.http, &self.origin, ticker).await
+        read_orderbook(&self.http, &self.read_origin, ticker).await
     }
 
     /// Place one post-only YES bid for at most five cents with a short venue expiry.
