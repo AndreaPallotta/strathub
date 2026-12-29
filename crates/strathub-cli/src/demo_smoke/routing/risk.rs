@@ -229,8 +229,10 @@ pub(super) fn verify_fill_transition(
                 range.contains(price)
             })
             .ok_or("Demo fill exceeds its price bound")?;
-        let fee = fixed(&fill.fee_cost, 4)
-            .filter(|fee| *fee <= FEE_RESERVE_CENTS * 100)
+        // The venue can report fees to six decimal places. Carry them in
+        // the same exact microdollars as price (four places) × quantity (two).
+        let fee = fixed(&fill.fee_cost, 6)
+            .filter(|fee| *fee <= FEE_RESERVE_CENTS * 10_000)
             .ok_or("Demo fill exceeds its fee reserve")?;
         if fill.book_side != if reducing { "ask" } else { "bid" }
             || fill.ticker != intent.ticker
@@ -241,11 +243,11 @@ pub(super) fn verify_fill_transition(
             return Err("Demo reported fill does not match the journaled YES intent".into());
         }
         quantity += count;
-        fee_micros += fee * 100;
+        fee_micros += fee;
         micros += if reducing {
-            -price * count + fee * 100
+            -price * count + fee
         } else {
-            price * count + fee * 100
+            price * count + fee
         };
     }
     if quantity > requested || (order.status == "executed" && quantity != requested) {

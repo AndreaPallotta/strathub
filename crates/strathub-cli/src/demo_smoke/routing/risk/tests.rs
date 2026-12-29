@@ -162,6 +162,28 @@ fn reconcile_partial_fills_and_unacknowledged_orders() {
         ..intent
     };
     assert!(verify_fill_transition(&intent, &evidence, &filled, now()).is_ok());
+    evidence.fills[0].fee_cost = "0.013500".into();
+    assert!(verify_fill_transition(&intent, &evidence, &filled, now()).is_ok());
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_996, &[("GAME", "0.25")]),
+        now()
+    )
+    .is_ok());
+    assert!(verify_fill_transition(
+        &intent,
+        &evidence,
+        &account(9_998, &[("GAME", "0.25")]),
+        now()
+    )
+    .unwrap_err()
+    .contains("cash"));
+    evidence.fills[0].fee_cost = "0.050001".into();
+    assert!(verify_fill_transition(&intent, &evidence, &filled, now())
+        .unwrap_err()
+        .contains("fee reserve"));
+    evidence.fills[0].fee_cost = "0.013500".into();
     evidence.fills[0].yes_price_dollars = "0.0801".into();
     assert!(verify_fill_transition(&intent, &evidence, &filled, now())
         .unwrap_err()
