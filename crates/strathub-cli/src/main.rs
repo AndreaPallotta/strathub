@@ -1116,7 +1116,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         market_summary,
     );
     let deadline = ShadowDeadline::new(deadline_ms);
-    let interval = Duration::from_secs(5);
+    let interval = Duration::from_millis(run_audit::HEARTBEAT_INTERVAL_MS);
     let mut samples = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     bundle
@@ -1240,6 +1240,15 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
 
     let finished_at_ms = chrono::Utc::now().timestamp_millis();
+    if stop_reason == "completed"
+        && run_audit::recording_gap(
+            bundle.latest_receipt_ms().unwrap_or(manifest.started_at_ms),
+            finished_at_ms.min(deadline_ms),
+        )
+    {
+        stop_reason = "interrupted";
+        eprintln!("The shadow recorder stopped sampling before its original deadline.");
+    }
     stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, finished_at_ms)?;
     engine.finish_shadow_session_at(stop_reason, finished_at_ms);
     drop(controls);

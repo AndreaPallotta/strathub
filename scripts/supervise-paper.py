@@ -128,6 +128,8 @@ class _Supervisor:
             passed = isinstance(report, dict) and (name != "replay" or report.get("verified") is True)
             if isinstance(report, dict):
                 _save_json(path, report)
+                if name == "audit":
+                    self.state["recording_coverage"] = report.get("recording_coverage")
             self.state[name] = {
                 "exit_code": result.returncode,
                 "passed": passed,
