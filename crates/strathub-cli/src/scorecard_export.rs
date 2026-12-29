@@ -215,7 +215,7 @@ fn build(
                 .filter(|time| *time > decision_at_ms)
                 .map(|time| time.max(game.last_accounting_at_ms.unwrap_or(time)));
             let routing_verified = game.tracked_from_kickoff_to_final
-                && game.in_game_quotes.len() == 2
+                && game.synchronized_quote_samples > 0
                 && game.routing_reports_complete
                 && !unmatched;
             let net_pnl = game
@@ -378,6 +378,10 @@ mod tests {
         assert_eq!(output["games"][0]["outcome"], true);
         assert_eq!(output["games"][0]["model_net_pnl_usd"], 0.0);
         assert_eq!(output["games"][0]["routing"], "verified");
+        assert_eq!(
+            output["source"]["game_evidence"]["fixture"]["coverage"]["synchronized_quote_samples"],
+            1
+        );
         assert_eq!(output["scorecard"]["status"], "insufficient_data");
         assert_eq!(
             output["source"]["game_evidence"]["fixture"]["coverage"]["fees_usd"],

@@ -693,5 +693,7 @@ strathub freeze-strategy-scorecard --configuration frozen-reference.bundle \
 
 Use the same identified build and execution configuration across capture sessions.
 Replay complete games from kickoff or earlier through the official result and
-position settlement. The scorecard retains coverage failures and no-trade games.
+position settlement. Verified two-venue coverage requires overlapping fresh,
+two-sided YES books for the same game while the scoreboard is fresh and the
+game is in progress. The scorecard retains coverage failures and no-trade games.
 The example thresholds are illustrative.
