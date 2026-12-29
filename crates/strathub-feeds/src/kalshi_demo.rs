@@ -17,7 +17,8 @@ pub use orders::{
     DemoFill, DemoMarketIdentity, DemoOrderState, DemoSubmission, KalshiDemoMarketData,
 };
 
-const DEMO_ORIGIN: &str = "https://external-api.demo.kalshi.co";
+const DEMO_TRADING_ORIGIN: &str = "https://external-api.demo.kalshi.co";
+const DEMO_READ_ORIGIN: &str = "https://external-api-read.demo.kalshi.co";
 const BASE_PATH: &str = "/trade-api/v2/portfolio";
 // The balance endpoint has a separate one-request-per-second bucket on Basic.
 const BALANCE_INTERVAL: Duration = Duration::from_millis(1050);
@@ -78,7 +79,8 @@ impl Signer {
 
 /// Authenticated event-contract requests on a fixed demo API origin.
 pub struct KalshiDemoClient {
-    origin: String,
+    read_origin: String,
+    trading_origin: String,
     http: reqwest::Client,
     key_id: HeaderValue,
     signer: Signer,
@@ -188,7 +190,8 @@ impl KalshiDemoClient {
             .build()
             .map_err(|_| FeedError::Http("could not initialize Kalshi demo client".into()))?;
         Ok(Self {
-            origin: DEMO_ORIGIN.into(),
+            read_origin: DEMO_READ_ORIGIN.into(),
+            trading_origin: DEMO_TRADING_ORIGIN.into(),
             http,
             key_id,
             signer,
@@ -245,9 +248,14 @@ impl KalshiDemoClient {
         let header = self
             .signer
             .header(format!("{timestamp}{method}{path}").as_bytes())?;
+        let origin = if method == Method::GET {
+            &self.read_origin
+        } else {
+            &self.trading_origin
+        };
         let mut request = self
             .http
-            .request(method, format!("{}{path}", self.origin))
+            .request(method, format!("{origin}{path}"))
             .query(query)
             .header("KALSHI-ACCESS-KEY", self.key_id.clone())
             .header("KALSHI-ACCESS-TIMESTAMP", timestamp)
@@ -417,14 +425,17 @@ mod tests {
         let der = Zeroizing::new(PrivateKeyDer::Pkcs8(pkcs8.as_ref().to_vec().into()));
         let mut client =
             KalshiDemoClient::new("demo-fixture", Signer::from_der(&der).unwrap()).unwrap();
-        assert_eq!(client.origin, DEMO_ORIGIN);
+        assert_eq!(client.read_origin, DEMO_READ_ORIGIN);
+        assert_eq!(client.trading_origin, DEMO_TRADING_ORIGIN);
         let public = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
             .unwrap()
             .public_key()
             .as_ref()
             .to_vec();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        client.origin = format!("http://{}", listener.local_addr().unwrap());
+        let reader = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let writer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        client.read_origin = format!("http://{}", reader.local_addr().unwrap());
+        client.trading_origin = format!("http://{}", writer.local_addr().unwrap());
         let task = tokio::spawn(async move {
             let mut last_balance = None;
             for (method, expected, status, body) in [
@@ -522,6 +533,7 @@ mod tests {
                     r#"{"order_id":"order-3","client_order_id":"reduce-1","fill_count":"0.25","remaining_count":"0.00"}"#,
                 ),
             ] {
+                let listener = if method == "GET" { &reader } else { &writer };
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
