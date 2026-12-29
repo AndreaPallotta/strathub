@@ -237,8 +237,9 @@ positions, cash, or resting orders leaves demo routing halted.
 
 After a positive guarded demo fill, an operator can explicitly approve a
 bounded reduction at a chosen YES floor price. The command uses the existing
-reconciled journal, limits the quantity to the held amount or one contract,
-and sends a venue-enforced reduce-only IOC ask on demo. To exercise the complete
+reconciled journal and a fresh YES book. It caps the order at the held
+quantity, one contract, and displayed bid depth at the approved floor or
+better. It then sends a venue-enforced reduce-only IOC ask on demo. To exercise the complete
 entry, restart reconciliation, and exit with approved terms, use the script with
 a new output directory:
 

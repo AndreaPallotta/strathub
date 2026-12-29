@@ -252,8 +252,16 @@ pub(crate) async fn reduce(
         }
         Err(error) => return halt_error(&safety, error),
     };
+    let quote_started = std::time::Instant::now();
+    let bids = match client.demo_yes_bids(ticker).await {
+        Ok(bids) => bids,
+        Err(error) => return halt_error(&safety, error),
+    };
+    let executable_quantity = risk::executable_reduction(&bids, floor_cents)?;
     let now = Utc::now();
-    let (meta, quantity) = risk::authorize_reduction(&journal.entries, &baseline, ticker, now)?;
+    let (meta, held_quantity) =
+        risk::authorize_reduction(&journal.entries, &baseline, ticker, now)?;
+    let quantity = held_quantity.min(executable_quantity);
     let intent = Intent {
         version: 1,
         route: Some(meta),
@@ -265,6 +273,7 @@ pub(crate) async fn reduce(
         expires_at: now.timestamp() + 60,
         baseline,
     };
+    risk::fresh_book(quote_started)?;
     safety.record_active(&intent).map_err(safety_error)?;
     submit_and_reconcile(
         &safety,
@@ -272,7 +281,7 @@ pub(crate) async fn reduce(
         &journal,
         &intent,
         now,
-        std::time::Instant::now(),
+        quote_started,
         false,
     )
     .await
@@ -292,9 +301,7 @@ async fn submit_and_reconcile(
         return Err("Demo was halted before send".into());
     }
     risk::fresh(observed_at, Utc::now())?;
-    if quote_started.elapsed() > std::time::Duration::from_secs(5) {
-        return Err("Demo orderbook aged out before submission".into());
-    }
+    risk::fresh_book(quote_started)?;
     let lifecycle_entry = intent.route.is_some_and(|route| route.lifecycle_entry);
     let receipt = match intent.reduce_quantity_hundredths {
         Some(quantity) => {

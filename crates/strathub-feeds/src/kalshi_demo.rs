@@ -515,6 +515,12 @@ mod tests {
                     r#"{"orderbook_fp":{"no_dollars":[["0.6000","2.00"]]}}"#,
                 ),
                 (
+                    "GET",
+                    "/trade-api/v2/markets/GAME-A/orderbook",
+                    "200 OK",
+                    r#"{"orderbook_fp":{"yes_dollars":[["0.5700","0.75"]]}}"#,
+                ),
+                (
                     "POST",
                     "/events/orders",
                     "201 Created",
@@ -664,6 +670,10 @@ mod tests {
         assert_eq!(
             client.demo_no_bids("GAME-A").await.unwrap(),
             vec![("0.6000".into(), "2.00".into())]
+        );
+        assert_eq!(
+            client.demo_yes_bids("GAME-A").await.unwrap(),
+            vec![("0.5700".into(), "0.75".into())]
         );
         assert_eq!(
             client

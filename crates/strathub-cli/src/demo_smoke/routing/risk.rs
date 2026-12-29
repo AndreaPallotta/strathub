@@ -18,14 +18,25 @@ pub(super) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), S
     Ok(())
 }
 
-fn yes_asks(no_bids: &[(String, String)]) -> impl Iterator<Item = Result<(i64, i64), String>> + '_ {
-    no_bids.iter().map(|(price, quantity)| {
+pub(super) fn fresh_book(started: std::time::Instant) -> Result<(), String> {
+    if started.elapsed() > std::time::Duration::from_secs(5) {
+        return Err("Demo orderbook aged out before submission".into());
+    }
+    Ok(())
+}
+
+fn book_levels(bids: &[(String, String)]) -> impl Iterator<Item = Result<(i64, i64), String>> + '_ {
+    bids.iter().map(|(price, quantity)| {
         let price = fixed(price, 4)
             .filter(|p| (1..10_000).contains(p))
             .ok_or("Invalid price in demo book")?;
         let quantity = fixed(quantity, 2).ok_or("Invalid size in demo book")?;
-        Ok((10_000 - price, quantity))
+        Ok((price, quantity))
     })
+}
+
+fn yes_asks(no_bids: &[(String, String)]) -> impl Iterator<Item = Result<(i64, i64), String>> + '_ {
+    book_levels(no_bids).map(|level| level.map(|(price, quantity)| (10_000 - price, quantity)))
 }
 
 pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), String> {
@@ -57,6 +68,23 @@ pub(super) fn executable_entry(no_bids: &[(String, String)], max_cents: u8) -> R
         );
     }
     Ok(())
+}
+
+pub(super) fn executable_reduction(
+    yes_bids: &[(String, String)],
+    floor_cents: u8,
+) -> Result<u16, String> {
+    let mut depth = 0_i64;
+    for bid in book_levels(yes_bids) {
+        let (price, quantity) = bid?;
+        if price >= i64::from(floor_cents) * 100 {
+            depth = depth.saturating_add(quantity);
+        }
+    }
+    if depth == 0 {
+        return Err("No executable demo YES bid at or above the approved floor".into());
+    }
+    Ok(depth.min(ORDER_QUANTITY) as u16)
 }
 
 fn route_rate(journal: &[Terminal], now: DateTime<Utc>) -> Result<(), String> {

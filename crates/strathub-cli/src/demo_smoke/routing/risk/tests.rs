@@ -91,6 +91,19 @@ fn enforce_exposure_daily_budget_and_freshness() {
     assert!(executable_entry(&book, 25).is_err());
     assert!(executable_entry(&book, 26).is_ok());
     assert!(executable_entry(&[], 99).is_err());
+    let bids = [
+        ("0.7300".into(), "0.25".into()),
+        ("0.7400".into(), "0.30".into()),
+        ("0.7299".into(), "5.00".into()),
+    ];
+    assert_eq!(executable_reduction(&bids, 73).unwrap(), 55);
+    assert_eq!(executable_reduction(&bids, 72).unwrap(), 100);
+    assert!(executable_reduction(&bids, 75).is_err());
+    assert!(executable_reduction(&[], 73).is_err());
+    assert!(executable_reduction(&[("0.7400".into(), "bad".into())], 73).is_err());
+    let started = std::time::Instant::now();
+    assert!(fresh_book(started).is_ok());
+    assert!(fresh_book(started - std::time::Duration::from_secs(6)).is_err());
 }
 
 #[test]

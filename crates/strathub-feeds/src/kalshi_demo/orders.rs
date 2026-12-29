@@ -168,21 +168,34 @@ async fn public_body(
         .map_err(|_| FeedError::Http("could not read Kalshi demo market response".into()))
 }
 
+#[derive(Deserialize)]
+struct DemoBook {
+    #[serde(default)]
+    yes_dollars: Vec<(String, String)>,
+    #[serde(default)]
+    no_dollars: Vec<(String, String)>,
+}
+
 impl KalshiDemoClient {
-    /// Return NO bids whose complementary prices form the YES ask side.
-    pub async fn demo_no_bids(&self, ticker: &str) -> Result<Vec<(String, String)>, FeedError> {
+    async fn demo_book(&self, ticker: &str) -> Result<DemoBook, FeedError> {
         #[derive(Deserialize)]
         struct BookResponse {
-            orderbook_fp: Book,
-        }
-        #[derive(Deserialize)]
-        struct Book {
-            no_dollars: Vec<(String, String)>,
+            orderbook_fp: DemoBook,
         }
         let body = book_body(&self.http, &self.read_origin, ticker).await?;
         let response: BookResponse = serde_json::from_str(&body)
             .map_err(|_| FeedError::Json("invalid Kalshi demo orderbook".into()))?;
-        Ok(response.orderbook_fp.no_dollars)
+        Ok(response.orderbook_fp)
+    }
+
+    /// Return NO bids whose complementary prices form the YES ask side.
+    pub async fn demo_no_bids(&self, ticker: &str) -> Result<Vec<(String, String)>, FeedError> {
+        Ok(self.demo_book(ticker).await?.no_dollars)
+    }
+
+    /// Return YES bid prices and sizes in the venue's original fixed-point units.
+    pub async fn demo_yes_bids(&self, ticker: &str) -> Result<Vec<(String, String)>, FeedError> {
+        Ok(self.demo_book(ticker).await?.yes_dollars)
     }
 
     /// Read the demo YES book using the same normalization as the paper feed.
