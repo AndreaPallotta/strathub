@@ -30,7 +30,7 @@ pub const fn market_rules(league: Sport) -> Option<CollegeMarketRules> {
         Sport::NcaaBasketball => Some(CollegeMarketRules {
             polymarket_slug: Some("cbb"),
             espn_group: Some("50"),
-            allow_kalshi_only: false,
+            allow_kalshi_only: true,
             game_label: "men's college basketball",
             rules_phrase: "overtime is included",
             settlement: SettlementSemantics::GameWinnerIncludingOvertime,
@@ -406,6 +406,39 @@ mod tests {
             "2026-12-21T20:00:00Z", [("NEOM","Omaha"), ("HOW","Howard")], Some(1170),
             "Overtime is included if played.",
         );
+    }
+
+    #[test]
+    fn mens_basketball_keeps_kalshi_when_cross_venue_void_rules_differ() {
+        let kickoff = "2026-12-29T23:30:00Z";
+        let game = parse_college_game(
+            &json!({"id":"401916302","date":kickoff,"competitions":[{
+                "status":{"type":{"name":"STATUS_SCHEDULED"}},
+                "competitors":[
+                    {"homeAway":"away","team":{"abbreviation":"RAD","location":"Radford","displayName":"Radford Highlanders"}},
+                    {"homeAway":"home","team":{"abbreviation":"MD","location":"Maryland","displayName":"Maryland Terrapins"}}
+                ]
+            }]}),
+            1,
+            Sport::NcaaBasketball,
+        ).unwrap();
+        let kalshi = parse_markets_response(&json!({"markets":[{
+            "ticker":"KXNCAAMBGAME-26DEC29RADMD-MD","status":"active","rules_primary":
+                "If Maryland wins the Radford vs Maryland men's college basketball game originally scheduled for Dec 29, 2026, then the market resolves to Yes."
+        }]}).to_string()).unwrap();
+        let poly = parse_gamma_markets(&json!([{
+            "id":"9","active":true,"gameStartTime":kickoff,
+            "outcomes":"[\"Radford Highlanders\",\"Maryland Terrapins\"]",
+            "clobTokenIds":"[\"1001\",\"1002\"]",
+            "description":"A cancellation or no official result resolves 50-50. The result will be determined based on the final score including any overtime periods."
+        }]).to_string()).unwrap();
+
+        let pairs = pair_college_markets(Sport::NcaaBasketball, &kalshi, &poly, &[game]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].kalshi_market_id, "KXNCAAMBGAME-26DEC29RADMD-MD");
+        assert_eq!(pairs[0].kalshi_yes_team, "MD");
+        assert!(pairs[0].polymarket.is_none());
+        assert!(!pairs[0].requires_polymarket());
     }
 
     #[test]

@@ -365,6 +365,8 @@ NFL Fair Value and NFL In-Game keep their NFL eligibility filters.
 
 The basketball selector includes NCAA Division I men's basketball. Use
 `--leagues ncaa-basketball` to select it separately.
+Verified Kalshi winner markets can run paper on their own when the companion
+Polymarket listing has incompatible settlement rules or is unavailable.
 
 The baseball selector includes NCAA baseball (`--leagues ncaa-baseball`).
 Timed Kalshi game identifiers distinguish same-day games between the same
