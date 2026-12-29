@@ -6,10 +6,25 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use strathub_core::{Position, Venue};
+use strathub_core::{OrderBook, Outcome, Position, Venue};
 use strathub_feeds::{game_state::GameStatus, FeedEvent, Sport, SportsMarketPair};
 
 type EvidenceResult<T> = Result<T, Box<dyn std::error::Error>>;
+const MAX_IN_GAME_SCORE_AGE_MS: i64 = 30_000;
+
+struct BookTime {
+    source_at_ms: i64,
+    received_at_ms: i64,
+}
+
+impl BookTime {
+    fn fresh_at(&self, now: i64, delay_ms: u64, max_age_ms: u64) -> bool {
+        self.source_at_ms <= self.received_at_ms
+            && self.received_at_ms <= now
+            && u64::try_from(now.saturating_sub(self.source_at_ms))
+                .is_ok_and(|age| age.saturating_add(delay_ms) <= max_age_ms)
+    }
+}
 
 #[derive(Serialize)]
 pub(crate) struct Evidence {
@@ -21,6 +36,12 @@ pub(crate) struct Evidence {
     pub(crate) tracked_from_kickoff_to_final: bool,
     pub(crate) home_won: Option<bool>,
     pub(crate) in_game_quotes: BTreeMap<Venue, u64>,
+    pub(crate) synchronized_quote_samples: u64,
+    first_synchronized_quote_at_ms: Option<i64>,
+    #[serde(skip)]
+    latest_yes_books: BTreeMap<Venue, BookTime>,
+    #[serde(skip)]
+    in_game_score_at_ms: Option<i64>,
     pub(crate) strategy_order_attempts: u64,
     pub(crate) strategy_fills: u64,
     pub(crate) matched_open_contracts: f64,
@@ -41,6 +62,10 @@ impl Evidence {
             tracked_from_kickoff_to_final: false,
             home_won: None,
             in_game_quotes: BTreeMap::new(),
+            synchronized_quote_samples: 0,
+            first_synchronized_quote_at_ms: None,
+            latest_yes_books: BTreeMap::new(),
+            in_game_score_at_ms: None,
             strategy_order_attempts: 0,
             strategy_fills: 0,
             matched_open_contracts: 0.0,
@@ -54,6 +79,48 @@ impl Evidence {
 
     pub(crate) fn contains_market(&self, venue: Venue, id: &str) -> bool {
         self.pair.market_id(venue) == Some(id)
+    }
+
+    fn clear_quote_inputs(&mut self) {
+        self.latest_yes_books.clear();
+        self.in_game_score_at_ms = None;
+    }
+
+    fn observe_book(&mut self, book: &OrderBook, now: i64, delay_ms: u64, max_age_ms: u64) {
+        if self.continuous_subscription_at_ms.is_none()
+            || now < self.pair.kickoff_ms
+            || self.final_score_at_ms.is_some()
+            || !self.contains_market(book.venue, &book.market_id)
+        {
+            return;
+        }
+        let quote_time = BookTime {
+            source_at_ms: book.timestamp_ms,
+            received_at_ms: now,
+        };
+        let top = book.best_bid().zip(book.best_ask());
+        let fresh = quote_time.fresh_at(now, delay_ms, max_age_ms);
+        if fresh && top.is_some() {
+            *self.in_game_quotes.entry(book.venue).or_default() += 1;
+        }
+        if book.outcome != Outcome::Yes {
+            return;
+        }
+        self.latest_yes_books.remove(&book.venue);
+        if !fresh || !top.is_some_and(|(bid, ask)| bid.price.value() < ask.price.value()) {
+            return;
+        }
+        self.latest_yes_books.insert(book.venue, quote_time);
+        if self.in_game_score_at_ms.is_some_and(|score_time| {
+            (0..=MAX_IN_GAME_SCORE_AGE_MS).contains(&now.saturating_sub(score_time))
+        }) && [Venue::Kalshi, Venue::Polymarket].into_iter().all(|venue| {
+            self.latest_yes_books
+                .get(&venue)
+                .is_some_and(|quote| quote.fresh_at(now, delay_ms, max_age_ms))
+        }) {
+            self.synchronized_quote_samples += 1;
+            self.first_synchronized_quote_at_ms.get_or_insert(now);
+        }
     }
 }
 
@@ -70,6 +137,7 @@ fn update_membership(
     for (key, game) in games.iter_mut() {
         if !keys.contains(key.as_str()) {
             game.continuous_subscription_at_ms = None;
+            game.clear_quote_inputs();
         }
     }
     for pair in pairs.into_iter().filter(|pair| pair.sport == Sport::Nfl) {
@@ -80,6 +148,7 @@ fn update_membership(
             // A remapping interrupts coverage of the original contract and must be reviewed.
             game.tracked_from_kickoff_to_final = false;
             game.continuous_subscription_at_ms = None;
+            game.clear_quote_inputs();
             continue;
         }
         game.continuous_subscription_at_ms.get_or_insert(now);
@@ -134,6 +203,18 @@ pub(crate) fn collect(
                     if game.continuous_subscription_at_ms.is_some() {
                         game.continuous_subscription_at_ms = Some(now);
                     }
+                    game.clear_quote_inputs();
+                }
+            }
+            Event::Gap { source } => {
+                for game in games.values_mut() {
+                    if source.starts_with("espn_nfl:") || source == "paired_live" {
+                        game.clear_quote_inputs();
+                    } else if source.starts_with("kalshi_") {
+                        game.latest_yes_books.remove(&Venue::Kalshi);
+                    } else if source.starts_with("polymarket_") {
+                        game.latest_yes_books.remove(&Venue::Polymarket);
+                    }
                 }
             }
             Event::GameStates { keys, states } => {
@@ -149,8 +230,12 @@ pub(crate) fn collect(
                                 <= 15 * 60_000
                     });
                     let (Some(state), None) = (matching.next(), matching.next()) else {
+                        game.clear_quote_inputs();
                         continue;
                     };
+                    game.in_game_score_at_ms = (matches!(state.status, GameStatus::InProgress)
+                        && state.observed_at_ms <= now)
+                        .then_some(state.observed_at_ms);
                     if !matches!(state.status, GameStatus::Final) || state.observed_at_ms > now {
                         continue;
                     }
@@ -196,21 +281,8 @@ pub(crate) fn collect(
                     }
                 }
                 if let FeedEvent::OrderBookSnapshot(book) = event {
-                    if book.best_bid().is_some()
-                        && book.best_ask().is_some()
-                        && u64::try_from(now.saturating_sub(book.timestamp_ms))
-                            .ok()
-                            .is_some_and(|age| {
-                                age.saturating_add(manifest.delay_ms) <= manifest.max_quote_age_ms
-                            })
-                    {
-                        for game in games.values_mut().filter(|game| {
-                            now >= game.pair.kickoff_ms
-                                && game.final_score_at_ms.is_none()
-                                && game.contains_market(book.venue, &book.market_id)
-                        }) {
-                            *game.in_game_quotes.entry(book.venue).or_default() += 1;
-                        }
+                    for game in games.values_mut() {
+                        game.observe_book(&book, now, manifest.delay_ms, manifest.max_quote_age_ms);
                     }
                 }
                 for fill in fills.iter().filter(|fill| fill.strategy_id == strategy) {
@@ -257,11 +329,96 @@ pub(crate) fn collect(
         game.matched_open_contracts = open;
         if game.tracked_from_kickoff_to_final
             && game.home_won.is_some()
-            && game.in_game_quotes.len() == 2
+            && game.synchronized_quote_samples > 0
             && game.matched_open_contracts <= 1e-9
         {
             game.paper_closed_pnl_usd = Some(realized);
         }
     }
     Ok(games.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strathub_core::{Price, PriceLevel};
+
+    #[test]
+    fn requires_overlapping_two_sided_books_and_a_fresh_live_score() {
+        let pair = serde_json::from_value(serde_json::json!({
+            "event_key": "fixture", "kickoff_ms": 1000, "away_team": "NYJ", "home_team": "BUF",
+            "kalshi_market_id": "kalshi", "kalshi_yes_team": "BUF",
+            "polymarket_market_id": "poly", "polymarket_yes_token_id": "yes",
+            "polymarket_no_token_id": "no"
+        }))
+        .unwrap();
+        let mut game = Evidence::subscribe(pair, 0);
+        game.in_game_score_at_ms = Some(1_000);
+        let book = |venue, ticker, timestamp, two_sided| {
+            let level = |price| PriceLevel::new(Price::new(price).unwrap(), 1.0).unwrap();
+            OrderBook::new(
+                venue,
+                ticker,
+                Outcome::Yes,
+                timestamp,
+                vec![level(0.45)],
+                if two_sided {
+                    vec![level(0.55)]
+                } else {
+                    Vec::new()
+                },
+            )
+            .unwrap()
+        };
+
+        game.observe_book(
+            &book(Venue::Kalshi, "kalshi", 1_000, true),
+            1_000,
+            250,
+            5_000,
+        );
+        game.observe_book(
+            &book(Venue::Polymarket, "poly", 5_751, true),
+            5_751,
+            250,
+            5_000,
+        );
+        assert_eq!(game.in_game_quotes.len(), 2);
+        assert_eq!(game.synchronized_quote_samples, 0);
+
+        game.observe_book(
+            &book(Venue::Kalshi, "kalshi", 5_752, true),
+            5_752,
+            250,
+            5_000,
+        );
+        assert_eq!(game.first_synchronized_quote_at_ms, Some(5_752));
+        game.observe_book(
+            &book(Venue::Polymarket, "poly", 5_753, false),
+            5_753,
+            250,
+            5_000,
+        );
+        game.observe_book(
+            &book(Venue::Kalshi, "kalshi", 5_754, true),
+            5_754,
+            250,
+            5_000,
+        );
+        assert_eq!(game.synchronized_quote_samples, 1);
+
+        game.observe_book(
+            &book(Venue::Polymarket, "poly", 31_001, true),
+            31_001,
+            250,
+            5_000,
+        );
+        game.observe_book(
+            &book(Venue::Kalshi, "kalshi", 31_002, true),
+            31_002,
+            250,
+            5_000,
+        );
+        assert_eq!(game.synchronized_quote_samples, 1);
+    }
 }
