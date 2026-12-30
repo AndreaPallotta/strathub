@@ -372,6 +372,10 @@ impl BundleWriter {
         self.entries
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn latest_receipt_ms(&self) -> Option<i64> {
         self.latest_receipt_ms
     }

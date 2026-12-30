@@ -300,7 +300,9 @@ pub(crate) fn parse_game(event: &Value, observed_at_ms: i64, sport: Sport) -> Op
         "STATUS_SCHEDULED" => GameStatus::Scheduled,
         "STATUS_IN_PROGRESS" | "STATUS_HALFTIME" | "STATUS_END_PERIOD" => GameStatus::InProgress,
         "STATUS_FINAL" | "STATUS_FINAL_OVERTIME" => GameStatus::Final,
-        "STATUS_FINAL_SHOOTOUT" if sport == Sport::NcaaHockey => GameStatus::Final,
+        "STATUS_FINAL_SHOOTOUT" if matches!(sport, Sport::NcaaHockey | Sport::Nhl) => {
+            GameStatus::Final
+        }
         _ => GameStatus::Unavailable,
     };
     let clock_seconds = status["displayClock"].as_str().and_then(|clock| {
@@ -445,6 +447,19 @@ mod tests {
             assert_eq!(state.away_score, Some(2));
             assert_eq!(state.home_score, Some(1));
         }
+        let mut shootout = event;
+        shootout["competitions"][0]["status"]["type"]["name"] =
+            serde_json::json!("STATUS_FINAL_SHOOTOUT");
+        for sport in [Sport::Nhl, Sport::NcaaHockey] {
+            assert!(matches!(
+                parse_game(&shootout, 42, sport).unwrap().status,
+                GameStatus::Final
+            ));
+        }
+        assert!(matches!(
+            parse_game(&shootout, 42, Sport::Mls).unwrap().status,
+            GameStatus::Unavailable
+        ));
         assert_eq!(
             crate::nfl_discovery::label_team("WSH", Sport::Nfl),
             Some("WAS")

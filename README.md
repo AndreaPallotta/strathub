@@ -777,15 +777,50 @@ It counts completed games with no prior-backed forecast separately. Use it to
 measure how that prior changes trades and PnL. Compare the results across
 held-out games and include fees, unresolved positions, and quote gaps.
 
-To collect an independent pregame research sample for NFL, NBA or NHL, use
-`sportsbook-snapshot --league nba` while a matching paper feed is already
-recording. Pass saved JSON files and the completed paper recording to
-`compare-sportsbook-research --snapshot SNAPSHOT.json --bundle RUN.bundle
---holdout-start-ms CUTOFF`. It compares de-vigged moneylines with the fresh
-Kalshi midpoint available at observation time. Scoring requires a venue
-settlement corroborated by the final scoreboard. These samples support
-calibration research. The NFL `compare-signals` report separately compares
-paper execution outcomes.
+### Short sportsbook research sessions
+
+For NFL, NBA or NHL, use `--sample-sportsbook` to collect at most one
+DraftKings moneyline snapshot per named league. Set `ODDS_API_KEY` locally.
+Pick a fresh recording path and start within 45 minutes of a scheduled game.
+The cutoff is a Unix timestamp in milliseconds and selects games by kickoff.
+
+```sh
+cutoff=$(date +%s)000
+capture="data/shadow/pregame-$cutoff.ndjson.gz"
+strathub shadow --mode all-paper --leagues nba,nhl --sample-sportsbook nba,nhl \
+  --headless --duration-minutes 3 --record-to "$capture"
+strathub compare-sportsbook-research --bundle "$capture.bundle" --holdout-start-ms "$cutoff"
+```
+
+Sampling waits for a recent scheduled scoreboard match and a usable Kalshi
+book. Requests run one at a time. An error, exhausted credits or uncertain
+quota stops further sampling while the paper run continues. A resumed run
+never repeats these requests. Saved `sportsbook-<league>.json` files include
+the run ID and reported quota use. These observations stay separate from
+strategy inputs. The recurring NFL `--sportsbook-prior` option is mutually
+exclusive with sampling.
+
+After the games finish, add `--check-results` to the comparison command.
+This reads missing public ESPN and Kalshi results without using sportsbook
+credits. The default comparison runs offline. Repeat `--bundle` for more
+recordings. Explicit `--snapshot` arguments select standalone files from
+`sportsbook-snapshot --league nba` instead of the samples in the bundles.
+
+The research report freezes the first valid paired observation per game,
+using the latest available Kalshi book at receipt. It compares each
+de-vigged forecast with the market midpoint. Both simulations require at
+least 2¢ of edge after taker fees and assumed slippage to buy one contract.
+The first same-market YES book after the run's delay must still be fresh,
+two-sided and executable at the same ask or better. A NO ask uses the
+complement of the YES bid. Trades are held to settlement. The midpoint
+baseline normally has no trade after costs.
+
+The report requires a final scoreboard and agreeing venue outcome for
+scoring. A verified no-trade earns zero. Missing confirmation, a feed
+interruption during execution or unresolved results leave economics
+unknown. Check the paired game count alongside Brier scores and P&L.
+These figures describe an independent paper experiment. Use NFL
+`compare-signals` to measure the effect on the existing NFL strategies.
 
 To replay a profit exit for each position in one strategy, run:
 

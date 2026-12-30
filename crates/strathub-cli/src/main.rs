@@ -415,6 +415,9 @@ enum Command {
         /// Opt in to a DraftKings NFL pregame prior using ODDS_API_KEY.
         #[arg(long, requires = "fair_value_source")]
         sportsbook_prior: bool,
+        /// Save at most one research snapshot per named league (nfl,nba,nhl). No trading input.
+        #[arg(long, value_delimiter = ',', value_parser = parse_league, requires = "nfl_source", conflicts_with = "sportsbook_prior")]
+        sample_sportsbook: Vec<Sport>,
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=16))]
         max_games: u8,
         #[arg(long, required_unless_present_any = ["nfl", "mode", "sports", "leagues"], conflicts_with_all = ["nfl", "mode", "sports", "leagues"])]
@@ -682,12 +685,16 @@ enum Command {
     },
     /// Compare pregame sportsbook and Kalshi forecasts against settled paper outcomes.
     CompareSportsbookResearch {
-        #[arg(long, required = true)]
+        /// Explicit snapshots instead of the one-shot files inside the supplied bundles.
+        #[arg(long)]
         snapshot: Vec<PathBuf>,
         #[arg(long, required = true)]
         bundle: Vec<PathBuf>,
         #[arg(long)]
         holdout_start_ms: i64,
+        /// Look up missing final scores and Kalshi results after fixing all forecasts.
+        #[arg(long)]
+        check_results: bool,
     },
     /// Fit and benchmark NFL play context on a chronological holdout.
     BenchmarkNflModel { path: PathBuf },
@@ -911,6 +918,7 @@ async fn run_shadow(
     rehearse_restart: bool,
     nfl_paper_fills: bool,
     sportsbook_prior: bool,
+    sample_sportsbook: Vec<Sport>,
     duration_minutes: u64,
     kalshi_poll_interval_ms: u64,
     initial_cash_usd: f64,
@@ -937,6 +945,7 @@ async fn run_shadow(
     if sportsbook_prior && !(nfl_fair_value || nfl_in_game) {
         return Err("--sportsbook-prior requires an NFL strategy".into());
     }
+    let sampler = sportsbook_research::Sampler::new(&sample_sportsbook, &sports)?;
     let started_at = chrono::Utc::now();
     let output = record_to.unwrap_or_else(|| {
         PathBuf::from(format!(
@@ -1031,6 +1040,7 @@ async fn run_shadow(
             fills: 0,
             resuming: false,
             rehearse_restart,
+            sampler,
         },
         view,
     )
@@ -1045,6 +1055,7 @@ struct ShadowCapture {
     fills: u64,
     resuming: bool,
     rehearse_restart: bool,
+    sampler: Option<sportsbook_research::Sampler>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1082,6 +1093,9 @@ async fn resume_shadow(path: PathBuf, view: ShadowView) -> Result<String, String
             fills,
             resuming: true,
             rehearse_restart: false,
+            // Research requests are opt-in for a new process only. Never
+            // re-spend credits to recover a missing or interrupted request.
+            sampler: None,
         },
         view,
     )
@@ -1125,6 +1139,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         fills,
         resuming,
         rehearse_restart,
+        mut sampler,
     } = capture;
     let ShadowView {
         port,
@@ -1312,7 +1327,12 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     continue;
                 }
                 match &scoreboard {
-                    BundleEvent::GameStates { keys, states } => engine.update_game_states(keys, states),
+                    BundleEvent::GameStates { keys, states } => {
+                        if let Some(sampler) = &mut sampler {
+                            sampler.observe_states(states);
+                        }
+                        engine.update_game_states(keys, states)
+                    }
                     BundleEvent::Sportsbook { quotes, .. } => engine.update_sportsbook_quotes(quotes),
                     _ => {}
                 }
@@ -1327,6 +1347,10 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 activity.observe_market(&event, &result.execution_reports);
                 simulated_fills = simulated_fills.saturating_add(result.fills.len() as u64);
                 let failed = result.error.is_some();
+                if let (Some(sampler), false, FeedEvent::OrderBookSnapshot(book)) =
+                    (&mut sampler, failed, &event) {
+                    sampler.observe_book(book, &active, &manifest, deadline_ms, bundle.path());
+                }
                 bundle.append(received_at_ms, BundleEvent::Market {
                     event, source_at_ms,
                     fills: result.fills,
@@ -1358,6 +1382,9 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     engine.set_running(false);
     drop(inputs);
     background_tasks.shutdown().await;
+    if let Some(sampler) = sampler {
+        sampler.finish().await;
+    }
     let event_count = writer.events_written();
     writer.finish().map_err(|e| e.to_string())?;
     let bundle_summary = BundleSummary::from_engine(&engine, false, 0, simulated_fills)
@@ -2138,6 +2165,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             rehearse_restart,
             nfl_paper_fills,
             sportsbook_prior,
+            sample_sportsbook,
             kalshi_market,
             polymarket_market,
             polymarket_yes_token,
@@ -2177,6 +2205,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 rehearse_restart,
                 selection.nfl_paper_fills,
                 sportsbook_prior,
+                sample_sportsbook,
                 duration_minutes,
                 kalshi_poll_interval_ms,
                 initial_cash_usd,
@@ -2510,7 +2539,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             snapshot,
             bundle,
             holdout_start_ms,
-        }) => sportsbook_research::compare(&snapshot, &bundle, holdout_start_ms)
+            check_results,
+        }) => sportsbook_research::compare(&snapshot, &bundle, holdout_start_ms, check_results)
+            .await
             .map_err(|error| error.to_string()),
         Some(Command::BenchmarkNflModel { path }) => {
             nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
@@ -2942,6 +2973,39 @@ mod tests {
             "0",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn one_shot_sportsbook_research_is_distinct_from_strategy_polling() {
+        let cli = Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "all-paper",
+            "--leagues",
+            "nba,nhl",
+            "--sample-sportsbook",
+            "nba,nhl",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Shadow {
+            sportsbook_prior:false, sample_sportsbook, ..
+        }) if sample_sportsbook == vec![Sport::Nba,Sport::Nhl]));
+        assert!(Cli::try_parse_from([
+            "strathub",
+            "shadow",
+            "--mode",
+            "nfl-paper",
+            "--sportsbook-prior",
+            "--sample-sportsbook",
+            "nfl"
+        ])
+        .is_err());
+        assert!(sportsbook_research::Sampler::new(&[Sport::Nba], &[Sport::Nfl]).is_err());
+        assert!(sportsbook_research::Sampler::new(&[Sport::Mls], &[Sport::Mls]).is_err());
+        assert!(sportsbook_research::Sampler::new(&[], &[Sport::Nba])
+            .unwrap()
+            .is_none());
     }
 
     #[test]

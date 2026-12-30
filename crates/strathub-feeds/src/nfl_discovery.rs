@@ -122,30 +122,49 @@ fn default_settlement_semantics() -> SettlementSemantics {
     SettlementSemantics::GameWinnerIncludingOvertime
 }
 
+// Kalshi's ticker codes can differ from the codes used by the scoreboard.
+// Accept only exact, league-specific abbreviations inside ticker strings.
+fn kalshi_team_code(sport: Sport, raw: &str) -> Option<&'static str> {
+    let canonical = match (sport, raw) {
+        (Sport::Nba, "WAS") => "WSH",
+        (Sport::Nhl, "TB") => "TBL",
+        (Sport::Nhl, "LA") => "LAK",
+        (Sport::Nhl, "SJ") => "SJS",
+        (Sport::Nhl, "NJ") => "NJD",
+        _ => raw,
+    };
+    team_aliases(sport)
+        .iter()
+        .find_map(|&(code, _)| (code == canonical).then_some(code))
+}
+
 fn kalshi_event_teams(market_id: &str, sport: Sport) -> Option<(String, String, String, String)> {
     let rest = market_id.strip_prefix(&format!("{}-", sport.kalshi_game_series()))?;
     let (event, selected) = rest.rsplit_once('-')?;
     let date = event.get(..7)?;
     let team_codes = event.get(7..)?;
-    let aliases = team_aliases(sport);
-    let (away, home) = aliases.iter().find_map(|(away, _)| {
-        let home = team_codes.strip_prefix(away)?;
-        aliases
-            .iter()
-            .any(|(code, _)| *code == home)
-            .then_some((*away, home))
-    })?;
-    let selected = if sport == Sport::Mls && matches!(selected, "TIE" | "DRAW" | "X") {
-        "DRAW"
-    } else {
-        selected
-    };
-    if away == home
-        || (sport == Sport::Mls && selected != "DRAW" && ![away, home].contains(&selected))
-        || (sport != Sport::Mls && ![away, home].contains(&selected))
-    {
+    let mut splits = team_codes.char_indices().skip(1).filter_map(|(index, _)| {
+        let (a, h) = team_codes.split_at(index);
+        Some((
+            a,
+            h,
+            kalshi_team_code(sport, a)?,
+            kalshi_team_code(sport, h)?,
+        ))
+    });
+    let (a, h, away, home) = splits.next()?;
+    if splits.next().is_some() || away == home {
         return None;
     }
+    let selected = if sport == Sport::Mls && matches!(selected, "TIE" | "DRAW" | "X") {
+        "DRAW"
+    } else if selected == a {
+        away
+    } else if selected == h {
+        home
+    } else {
+        return None;
+    };
     Some((date.into(), away.into(), home.into(), selected.into()))
 }
 
@@ -483,6 +502,66 @@ mod tests {
             close_time_ms: None,
             settled_outcome: None,
         }
+    }
+
+    #[test]
+    fn joins_exact_kalshi_abbreviations_to_the_correct_league_and_token() {
+        for (sport, ticker, away, home, code) in [
+            (
+                Sport::Nba,
+                "KXNBAGAME-26DEC21WASTOR-WAS",
+                "Washington Wizards",
+                "Toronto Raptors",
+                "WSH",
+            ),
+            (
+                Sport::Nhl,
+                "KXNHLGAME-26DEC21TORLA-LA",
+                "Toronto Maple Leafs",
+                "Los Angeles Kings",
+                "LAK",
+            ),
+            (
+                Sport::Nhl,
+                "KXNHLGAME-26DEC21MTLTB-TB",
+                "Montreal Canadiens",
+                "Tampa Bay Lightning",
+                "TBL",
+            ),
+            (
+                Sport::Nhl,
+                "KXNHLGAME-26DEC21PHISJ-SJ",
+                "Philadelphia Flyers",
+                "San Jose Sharks",
+                "SJS",
+            ),
+            (
+                Sport::Nhl,
+                "KXNHLGAME-26DEC21NJANA-NJ",
+                "New Jersey Devils",
+                "Anaheim Ducks",
+                "NJD",
+            ),
+        ] {
+            let market = polymarket("g", away, home, vec![home, away]);
+            let pairs = pair_sports_markets(sport, &[kalshi(ticker)], &[market]);
+            assert_eq!(pairs.len(), 1, "{ticker}");
+            let game = &pairs[0];
+            assert_eq!(game.kalshi_yes_team, code);
+            assert_eq!(game.kalshi_market_id, ticker);
+            let token = if game.home_team == code {
+                "yes-home"
+            } else {
+                "no-home"
+            };
+            assert_eq!(
+                game.polymarket.as_ref().unwrap().polymarket_yes_token_id,
+                token
+            );
+        }
+        assert!(kalshi_event_teams("KXNHLGAME-26DEC21TORLA-LAK", Sport::Nhl).is_none());
+        assert!(kalshi_event_teams("KXNBAGAME-26DEC21TORLA-LA", Sport::Nba).is_none());
+        assert!(kalshi_event_teams("KXNHLGAME-26DEC21WASTOR-WAS", Sport::Nhl).is_none());
     }
 
     #[test]
