@@ -30,6 +30,10 @@ pub struct RiskLimits {
     pub max_order_notional_usd: f64,
     pub max_strategy_exposure_usd: f64,
     pub max_daily_loss_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_market_exposure_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_event_exposure_usd: Option<f64>,
     pub max_quote_age_ms: u64,
 }
 
@@ -39,6 +43,8 @@ impl Default for RiskLimits {
             max_order_notional_usd: 100.0,
             max_strategy_exposure_usd: 1_000.0,
             max_daily_loss_usd: 100.0,
+            max_market_exposure_usd: None,
+            max_event_exposure_usd: None,
             max_quote_age_ms: 5_000,
         }
     }

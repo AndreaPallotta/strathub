@@ -214,6 +214,8 @@ fn is_risk_rejection(reason: &str) -> bool {
         "worst-case order notional",
         "daily loss",
         "strategy exposure",
+        "market exposure",
+        "event exposure",
     ]
     .into_iter()
     .any(|prefix| reason.starts_with(prefix))
