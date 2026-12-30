@@ -1,5 +1,6 @@
-use crate::shadow_bundle::{
-    read_manifest, read_summary, recover_run, timeline, Event, Manifest, Markets,
+use crate::{
+    run_audit::recording_gap,
+    shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Event, Manifest, Markets},
 };
 use serde::Serialize;
 use std::{
@@ -34,6 +35,7 @@ pub(crate) struct Evidence {
     continuous_subscription_at_ms: Option<i64>,
     pub(crate) final_score_at_ms: Option<i64>,
     pub(crate) tracked_from_kickoff_to_final: bool,
+    recording_gaps_before_final: u64,
     pub(crate) home_won: Option<bool>,
     pub(crate) in_game_quotes: BTreeMap<Venue, u64>,
     pub(crate) synchronized_quote_samples: u64,
@@ -60,6 +62,7 @@ impl Evidence {
             continuous_subscription_at_ms: Some(now),
             final_score_at_ms: None,
             tracked_from_kickoff_to_final: false,
+            recording_gaps_before_final: 0,
             home_won: None,
             in_game_quotes: BTreeMap::new(),
             synchronized_quote_samples: 0,
@@ -84,6 +87,16 @@ impl Evidence {
     fn clear_quote_inputs(&mut self) {
         self.latest_yes_books.clear();
         self.in_game_score_at_ms = None;
+    }
+
+    fn note_recording_gap(&mut self, resumed_at_ms: i64) {
+        if self.continuous_subscription_at_ms.is_some()
+            && resumed_at_ms > self.pair.kickoff_ms
+            && self.final_score_at_ms.is_none()
+        {
+            self.recording_gaps_before_final += 1;
+            self.clear_quote_inputs();
+        }
     }
 
     fn observe_book(&mut self, book: &OrderBook, now: i64, delay_ms: u64, max_age_ms: u64) {
@@ -193,9 +206,16 @@ pub(crate) fn collect(
     };
     let mut games = BTreeMap::new();
     update_membership(&mut games, pairs, manifest.started_at_ms);
+    let mut last_received_at_ms = manifest.started_at_ms;
     for entry in timeline(path)? {
         let entry = entry?;
         let now = entry.received_at_ms;
+        if recording_gap(last_received_at_ms, now) {
+            for game in games.values_mut() {
+                game.note_recording_gap(now);
+            }
+        }
+        last_received_at_ms = now;
         match entry.event {
             Event::MarketsUpdated { pairs } => update_membership(&mut games, pairs, now),
             Event::Restart => {
@@ -243,7 +263,8 @@ pub(crate) fn collect(
                     game.tracked_from_kickoff_to_final |= game
                         .continuous_subscription_at_ms
                         .is_some_and(|subscribed| subscribed <= game.pair.kickoff_ms)
-                        && now >= game.pair.kickoff_ms;
+                        && now >= game.pair.kickoff_ms
+                        && game.recording_gaps_before_final == 0;
                     game.home_won = state
                         .home_score
                         .zip(state.away_score)
@@ -353,6 +374,14 @@ mod tests {
         }))
         .unwrap();
         let mut game = Evidence::subscribe(pair, 0);
+        game.note_recording_gap(999);
+        assert_eq!(game.recording_gaps_before_final, 0);
+        game.note_recording_gap(1_001);
+        assert_eq!(game.recording_gaps_before_final, 1);
+        game.final_score_at_ms = Some(3_000);
+        game.note_recording_gap(4_000);
+        assert_eq!(game.recording_gaps_before_final, 1);
+        game.final_score_at_ms = None;
         game.in_game_score_at_ms = Some(1_000);
         let book = |venue, ticker, timestamp, two_sided| {
             let level = |price| PriceLevel::new(Price::new(price).unwrap(), 1.0).unwrap();
