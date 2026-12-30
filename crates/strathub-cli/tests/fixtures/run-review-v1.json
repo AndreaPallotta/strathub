@@ -8,6 +8,10 @@
     "started_at_ms": 1000,
     "finished_at_ms": 3000,
     "status": "completed",
+    "last_recorded_at_ms": 2100,
+    "recording_coverage": "covered",
+    "market_data_coverage": "covered",
+    "completed_48h_with_restart": false,
     "activity": "no_quotes",
     "restarts": 0,
     "post_deadline_market_events": 0,
@@ -16,6 +20,7 @@
   "replay": {
     "status": "verified",
     "through_entry": 2,
+    "processing_error_recorded": false,
     "market_events_without_route_reports": 0
   },
   "strategies": {
@@ -34,6 +39,7 @@
       "last_fill": null
     }
   },
+  "by_event": [],
   "settlement_feed": {
     "kalshi": {
       "observations": 1,
@@ -42,6 +48,8 @@
     }
   },
   "accounting": {
+    "initial_cash_usd": 1000.0,
+    "cash_usd": 1000.0,
     "fills": 0,
     "fees_usd": 0.0,
     "total_pnl_usd": 0.0,

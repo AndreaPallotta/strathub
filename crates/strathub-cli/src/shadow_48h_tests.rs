@@ -138,7 +138,16 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
         }
     }
     assert!(crate::run_audit::audit_stopped(&bundle_path).is_err());
+    assert!(crate::run_review::export(&bundle_path, None, None, true).is_err());
     drop(writer);
+    assert!(crate::run_review::export(&bundle_path, None, None, false).is_err());
+    let partial: Value =
+        serde_json::from_str(&crate::run_review::export(&bundle_path, None, None, true)?)?;
+    assert_eq!(partial["replay"]["status"], "verified_prefix");
+    assert!(partial["run"]["finished_at_ms"].is_null());
+    assert_eq!(partial["by_event"][0]["game"]["event_key"], "first");
+    assert_eq!(partial["by_event"][0]["fills"], 1);
+    assert!(partial["by_event"][0]["net_pnl_if_held_to_settlement_usd"].is_null());
     assert!(crate::run_audit::audit(&bundle_path).is_err());
     let interrupted: Value = serde_json::from_str(&crate::run_audit::audit_stopped(&bundle_path)?)?;
     assert_eq!(interrupted["session_status"], "interrupted");

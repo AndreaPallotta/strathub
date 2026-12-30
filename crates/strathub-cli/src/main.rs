@@ -552,6 +552,9 @@ enum Command {
     /// Export a compact, offline review package from a verified paper run.
     ReviewRun {
         path: PathBuf,
+        /// Review the verified prefix of an interrupted recording after the writer stops.
+        #[arg(long, conflicts_with_all = ["compare_run", "scorecard"])]
+        allow_interrupted: bool,
         /// Optional verified comparison run bundle.
         #[arg(long)]
         compare_run: Option<PathBuf>,
@@ -2199,8 +2202,14 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             path,
             compare_run,
             scorecard,
-        }) => run_review::export(&path, compare_run.as_deref(), scorecard.as_deref())
-            .map_err(|e| e.to_string()),
+            allow_interrupted,
+        }) => run_review::export(
+            &path,
+            compare_run.as_deref(),
+            scorecard.as_deref(),
+            allow_interrupted,
+        )
+        .map_err(|e| e.to_string()),
         Some(Command::AuditRun {
             path,
             allow_interrupted,

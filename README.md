@@ -507,11 +507,12 @@ After an unclean stop, audit the existing recording without restarting it.
 
 ```sh
 strathub audit-run --allow-interrupted PATH_TO_BUNDLE
+strathub review-run --allow-interrupted PATH_TO_BUNDLE
 strathub compare-quote-history PATH_TO_BUNDLE
 strathub review-settlements PATH_TO_BUNDLE
 ```
 
-The first two commands work offline. An interrupted audit verifies the saved
+The first three commands work offline. An interrupted audit verifies the saved
 entries and cannot qualify a 48-hour run. The comparison replays the same
 subscriptions, books and recorded settlements with both mean-reversion
 policies. New runs reset price history on restart and when the mapping between
@@ -524,6 +525,14 @@ the later results stay separate. It checks the Polymarket tokens held since
 the most recent entry from flat. A conflicting mapping during a holding or
 an unconfirmed result leaves the total unknown. None of these commands
 change the recording.
+
+The `by_event` rows in both review commands combine every traded market for
+one game across venues and include closed positions. Each row shows fills,
+fees, gross and net P&L. Realized P&L already includes the fees. The offline
+review keeps the settlement estimate null for games with open positions.
+The settlement review fills in that estimate when all remaining outcomes
+are verified. A market with missing or conflicting game mappings gets a
+separate row with `game: null`.
 
 New shadow sessions cap deployed capital at $100 per venue market and $200 per
 verified event in sports discovery. Use `--max-market-exposure-usd` and
@@ -846,6 +855,11 @@ bundle. Run comparisons describe the observed differences between verified
 runs. A supplied scorecard assessment uses the rows in that file, with replay
 verification scoped to the review command's run arguments. See the
 [version 1 review fixture](crates/strathub-cli/tests/fixtures/run-review-v1.json).
+
+After a recorder crash, use `--allow-interrupted` without comparison or
+scorecard arguments. The review checks the writer has stopped and marks an
+unfinished recording as `verified_prefix` with no finish time. Check the
+recording and market coverage before drawing conclusions from the results.
 
 Use the freeze command to save the exact reference configuration before kickoff.
 Set the holdout start and acceptance thresholds before observing evaluation

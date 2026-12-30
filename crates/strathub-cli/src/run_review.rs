@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path};
 use strathub_core::{Position, Venue};
 use strathub_feeds::FeedEvent;
 
+pub(crate) mod events;
+
 type ReviewResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, Serialize)]
@@ -110,11 +112,13 @@ pub(crate) fn export(
     path: &Path,
     compare_run: Option<&Path>,
     scorecard_path: Option<&Path>,
+    allow_interrupted: bool,
 ) -> ReviewResult<String> {
     Ok(serde_json::to_string_pretty(&build(
         path,
         compare_run,
         scorecard_path,
+        allow_interrupted,
     )?)?)
 }
 
@@ -122,16 +126,25 @@ fn build(
     path: &Path,
     compare_run: Option<&Path>,
     scorecard_path: Option<&Path>,
+    allow_interrupted: bool,
 ) -> ReviewResult<Value> {
+    let _lock = allow_interrupted
+        .then(|| crate::shadow_bundle::stopped_recording(path))
+        .transpose()?;
     let manifest = read_manifest(path)?;
-    let summary = read_summary(path)?.ok_or("review-run requires a completed bundle summary")?;
+    let summary = read_summary(path)?;
+    let mut events = events::Events::new(&manifest.markets);
     let mut review = Review::default();
     for strategy in manifest.engine()?.strategies() {
         review.strategies.entry(strategy.id).or_default();
     }
-    let audit = run_audit::report(path, |entry| review.observe(entry))?;
+    let audit = run_audit::audit_entries(path, allow_interrupted, |entry| {
+        review.observe(entry);
+        events.observe(&entry.event);
+    })?;
     let accounting = &audit["reconstructed_account"];
     let positions: Vec<Position> = serde_json::from_value(accounting["positions"].clone())?;
+    let by_event = events.report(&positions, |_| None);
     let mut open_positions = Vec::new();
     for position in positions {
         let strategy = review
@@ -152,6 +165,9 @@ fn build(
         .ok_or("missing replay exposure")?;
     let position_exposure: f64 = open_positions.iter().map(|p| p.cost_basis_usd).sum();
     let comparison = if let Some(prior) = compare_run {
+        let summary = summary
+            .as_ref()
+            .ok_or("Cannot compare an unfinished capture")?;
         let prior_manifest = read_manifest(prior)?;
         if prior_manifest.run_id == manifest.run_id {
             return Err("comparison must reference a different run ID".into());
@@ -202,26 +218,34 @@ fn build(
             "git_revision": manifest.git_revision,
             "bundle_schema_version": manifest.schema_version,
             "started_at_ms": manifest.started_at_ms,
-            "finished_at_ms": summary.finished_at_ms,
-            "status": summary.status,
+            "finished_at_ms": summary.as_ref().map(|s| s.finished_at_ms),
+            "status": audit["session_status"],
+            "last_recorded_at_ms": accounting["last_received_at_ms"],
+            "recording_coverage": audit["recording_coverage"]["status"],
+            "market_data_coverage": audit["market_data_coverage"]["status"],
+            "completed_48h_with_restart": audit["completed_48h_with_restart"],
             "activity": audit["activity"],
             "restarts": audit["restart_count"],
             "post_deadline_market_events": audit["post_deadline_market_events"],
             "timeline": "timeline.jsonl",
         },
         "replay": {
-            "status": "verified",
+            "status": if summary.is_some() { "verified" } else { "verified_prefix" },
             "through_entry": accounting["verified_through_entry"],
+            "processing_error_recorded": accounting["processing_error_recorded"],
             "market_events_without_route_reports": audit["events_without_routing_reports"],
         },
         "strategies": review.strategies,
+        "by_event": by_event,
         "settlement_feed": review.settlement_feed,
         "accounting": {
-            "fills": summary.fills,
-            "fees_usd": summary.fees_usd,
-            "total_pnl_usd": summary.total_pnl_usd,
-            "realized_pnl_usd": summary.realized_pnl_usd,
-            "unrealized_pnl_usd": summary.unrealized_pnl_usd,
+            "initial_cash_usd": manifest.initial_cash_usd,
+            "cash_usd": accounting["cash_usd"],
+            "fills": accounting["fills"],
+            "fees_usd": accounting["fees_usd"],
+            "total_pnl_usd": accounting["total_pnl_usd"],
+            "realized_pnl_usd": accounting["realized_pnl_usd"],
+            "unrealized_pnl_usd": accounting["unrealized_pnl_usd"],
             "ledger_exposure_usd": ledger_exposure,
             "position_cost_basis_usd": position_exposure,
             "unexplained_exposure_usd": ledger_exposure - position_exposure,
@@ -293,12 +317,12 @@ mod tests {
         )?;
         engine.finish_shadow_session_at("completed", 3_000);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, 0)?)?;
-        let actual = build(&path, None, None)?;
+        let actual = build(&path, None, None, false)?;
         let mut fixture: Value =
             serde_json::from_str(include_str!("../tests/fixtures/run-review-v1.json"))?;
         fixture["run"]["id"] = json!(manifest.run_id);
         assert_eq!(actual, fixture);
-        assert!(build(&path, Some(&path), None).is_err());
+        assert!(build(&path, Some(&path), None, false).is_err());
         std::fs::remove_dir_all(temp)?;
         Ok(())
     }

@@ -75,7 +75,7 @@ pub(crate) fn report(
     audit_entries(path, false, observe)
 }
 
-fn audit_entries(
+pub(crate) fn audit_entries(
     path: &Path,
     allow_interrupted: bool,
     mut observe: impl FnMut(&Entry),

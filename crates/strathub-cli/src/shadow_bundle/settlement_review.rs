@@ -108,6 +108,7 @@ pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
     if recovered.had_processing_error {
         return Err("processing errors prevent reliable settlement review".into());
     }
+    let mut events = crate::run_review::events::Events::new(&manifest.markets);
     let mut tokens = Tokens::new();
     match &manifest.markets {
         Markets::Sports { pairs, .. } | Markets::Nfl { pairs, .. } => {
@@ -130,7 +131,9 @@ pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
         ..Default::default()
     };
     for entry in timeline(path)? {
-        match entry?.event {
+        let event = entry?.event;
+        events.observe(&event);
+        match event {
             Event::MarketsUpdated { pairs } => {
                 let mut current = Tokens::new();
                 include_pairs(&mut current, &pairs);
@@ -186,6 +189,12 @@ pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
             },
         );
     }
+    let by_event = events.report(&snapshot.positions, |position| {
+        outcomes
+            .get(&(position.key.venue, position.key.market_id.clone()))
+            .copied()?
+            .ok()
+    });
     Ok(serde_json::to_string_pretty(&json!({
         "schema_version": 1,
         "mode": "paper", "source": "public_venue_results_after_capture",
@@ -194,6 +203,7 @@ pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
         "checked_at_ms": chrono::Utc::now().timestamp_millis(),
         "last_recorded_pnl_usd": snapshot.total_pnl_usd,
         "fees_already_paid_usd": snapshot.total_fees_usd,
+        "by_event": by_event,
         "hold_to_settlement": projection(&snapshot.positions, &outcomes, snapshot.cash_usd, manifest.initial_cash_usd)
     }))?)
 }
