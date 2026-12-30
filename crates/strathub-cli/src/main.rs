@@ -534,6 +534,8 @@ enum Command {
     InspectRun { path: PathBuf },
     /// Reproduce paper fills and PnL from a completed shadow run bundle.
     ReplayRun { path: PathBuf },
+    /// Export verified performance, exposure and execution metrics from a paper bundle.
+    AnalyzeRun { path: PathBuf },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals {
         path: PathBuf,
@@ -2101,6 +2103,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         }
         Some(Command::ReplayRun { path }) => {
             shadow_bundle::replay(&path).map_err(|e| e.to_string())
+        }
+        Some(Command::AnalyzeRun { path }) => {
+            shadow_bundle::analytics(&path).map_err(|error| error.to_string())
         }
         Some(Command::CompareSignals {
             path,
