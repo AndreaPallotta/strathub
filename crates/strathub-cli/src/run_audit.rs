@@ -4,6 +4,42 @@ use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 use strathub_feeds::FeedEvent;
 
+pub(crate) const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
+// Allow scheduler jitter and a missed heartbeat without declaring a recording gap.
+const RECORDING_GAP_MS: i64 = 3 * HEARTBEAT_INTERVAL_MS as i64;
+
+pub(crate) fn recording_gap(last_ms: i64, until_ms: i64) -> bool {
+    until_ms.saturating_sub(last_ms) > RECORDING_GAP_MS
+}
+
+struct RecordingCoverage {
+    started_at_ms: i64,
+    last_recorded_at_ms: Option<i64>,
+    longest_gap_ms: i64,
+    long_gap_count: u64,
+}
+
+impl RecordingCoverage {
+    fn new(started_at_ms: i64) -> Self {
+        Self {
+            started_at_ms,
+            last_recorded_at_ms: None,
+            longest_gap_ms: 0,
+            long_gap_count: 0,
+        }
+    }
+
+    fn observe(&mut self, now: i64) {
+        let previous = self.last_recorded_at_ms.unwrap_or(self.started_at_ms);
+        if now < previous {
+            return;
+        }
+        self.longest_gap_ms = self.longest_gap_ms.max(now.saturating_sub(previous));
+        self.long_gap_count += u64::from(recording_gap(previous, now));
+        self.last_recorded_at_ms = Some(now);
+    }
+}
+
 #[derive(Default, Serialize)]
 struct QuoteActivity {
     quotes: u64,
@@ -44,9 +80,14 @@ pub(crate) fn report(
         .started_at_ms
         .saturating_add(i64::try_from(manifest.duration_ms).unwrap_or(i64::MAX));
     let mut post_deadline_market_events = 0_u64;
+    let coverage_end_ms = deadline_ms.min(summary.finished_at_ms);
+    let mut coverage = RecordingCoverage::new(manifest.started_at_ms);
     for entry in timeline(path)? {
         let entry = entry?;
         observe(&entry);
+        if entry.received_at_ms <= coverage_end_ms {
+            coverage.observe(entry.received_at_ms);
+        }
         match entry.event {
             Event::Gap { source } => *gaps.entry(source).or_default() += 1,
             Event::Restart => *gaps.entry("process_restart".into()).or_default() += 1,
@@ -128,6 +169,21 @@ pub(crate) fn report(
         .saturating_sub(manifest.started_at_ms)
         .max(0);
     let restart_count = gaps.get("process_restart").copied().unwrap_or_default();
+    let last_clock = coverage
+        .last_recorded_at_ms
+        .unwrap_or(manifest.started_at_ms);
+    let trailing_gap_ms = coverage_end_ms.saturating_sub(last_clock).max(0);
+    let recording_gap_count =
+        coverage.long_gap_count + u64::from(recording_gap(last_clock, coverage_end_ms));
+    let coverage_status = if recording_gap_count > 0 {
+        "recording_gaps"
+    } else if coverage.last_recorded_at_ms.is_none() {
+        "no_recorded_observations"
+    } else if summary.finished_at_ms < deadline_ms {
+        "ended_before_deadline"
+    } else {
+        "covered"
+    };
     Ok(serde_json::json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
@@ -144,11 +200,21 @@ pub(crate) fn report(
         "activity_windows_by_strategy": strategy_windows,
         "last_activity": last_activity,
         "elapsed_ms": elapsed_ms,
+        "recording_coverage": {
+            "status": coverage_status,
+            "scheduled_deadline_at_ms": deadline_ms,
+            "last_recorded_at_ms": coverage.last_recorded_at_ms,
+            "longest_gap_ms": coverage.longest_gap_ms.max(trailing_gap_ms),
+            "trailing_gap_ms": trailing_gap_ms,
+            "gap_count": recording_gap_count,
+            "gap_threshold_ms": RECORDING_GAP_MS,
+        },
         "restart_count": restart_count,
         "post_deadline_market_events": post_deadline_market_events,
         "completed_48h_with_restart": summary.status == "completed"
             && post_deadline_market_events == 0
-            && elapsed_ms >= 48 * 60 * 60 * 1_000
+            && manifest.duration_ms >= 48 * 60 * 60 * 1_000
+            && coverage_status == "covered"
             && restart_count > 0,
         "reconstructed_account": accounting,
     }))

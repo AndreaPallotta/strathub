@@ -350,6 +350,10 @@ impl BundleWriter {
         self.entries
     }
 
+    pub(crate) fn latest_receipt_ms(&self) -> Option<i64> {
+        self.latest_receipt_ms
+    }
+
     pub(crate) fn record_restart(&mut self, now_ms: i64) -> BundleResult<()> {
         if self.latest_receipt_ms.is_some_and(|latest| now_ms < latest) {
             return Err(

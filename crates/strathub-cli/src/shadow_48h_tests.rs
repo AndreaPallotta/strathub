@@ -114,6 +114,10 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
 
     writer.append(start + 302, Event::SportsbookQuotaExhausted)?;
     engine.stop_sportsbook_for_quota();
+    for now in (start + 10_000..midnight).step_by(10_000) {
+        writer.append(now, Event::FeedHealth)?;
+        engine.check_shadow_feed_health_at(now);
+    }
     drop(writer);
     let (mut writer, _, engine, fill_count) = BundleWriter::resume(&bundle_path)?;
     assert!(engine.sportsbook_quota_exhausted());
@@ -137,10 +141,16 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
         },
     )?;
     engine.replace_shadow_games(next);
+    for now in (midnight + 10_000..end).step_by(10_000) {
+        writer.append(now, Event::FeedHealth)?;
+        engine.check_shadow_feed_health_at(now);
+    }
     engine.finish_shadow_session_at("completed", end);
     let bundle = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
     let audit: Value = serde_json::from_str(&crate::run_audit::audit(&bundle)?)?;
     assert_eq!(audit["completed_48h_with_restart"], true);
+    assert_eq!(audit["recording_coverage"]["status"], "covered");
+    assert_eq!(audit["recording_coverage"]["trailing_gap_ms"], 10_000);
     assert_eq!(audit["post_deadline_market_events"], 0);
     assert_eq!(audit["restart_count"], 1);
     assert_eq!(audit["sportsbook_quota_exhausted"], true);

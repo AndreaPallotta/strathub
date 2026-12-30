@@ -514,8 +514,10 @@ cargo run -p strathub-cli -- shadow --mode all-paper --headless --duration-minut
 Resume the unfinished bundle after a process interruption using `resume-shadow`
 and its original bundle path. Let the session reach its original deadline, then
 run `audit-run` and `replay-run` on the bundle. The audit reports elapsed time and
-restart count. Inspect feed gaps and quote coverage before drawing conclusions
-about the trial.
+restart count. The recording coverage fields show silent periods in the
+timeline and how long recording stopped before the deadline. A run can
+verify on replay even when its recording has a gap. Inspect feed gaps and
+quote coverage before drawing conclusions about the trial.
 
 
 Use `--sportsbook-prior` with `--mode nfl-paper` to opt in to an NFL
