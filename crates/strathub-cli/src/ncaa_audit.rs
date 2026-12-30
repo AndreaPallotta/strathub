@@ -1,15 +1,15 @@
 use crate::rolling_games::CollegeScan;
 use crate::{
     run_audit,
-    shadow_bundle::{read_manifest, Entry, Event, Markets},
+    shadow_bundle::{read_manifest, Entry, Event, Markets, SettlementReview},
 };
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use strathub_core::{Fill, OrderSide, Outcome, SettlementEvent, Venue};
+use strathub_core::{Fill, OrderSide, Outcome, Position, SettlementEvent, Venue};
 use strathub_feeds::{FeedEvent, Sport, SportsMarketPair};
 
 const NCAA: [Sport; 6] = [
@@ -207,10 +207,11 @@ impl Coverage {
             "no_paper_fills"
         } else if !markets.clone().any(|market| market.settlement_events > 0) {
             "no_settlement_observations"
-        } else if !markets
-            .clone()
-            .any(|market| market.paper_position_settlement_events > 0)
-        {
+        } else if !markets.clone().any(|market| {
+            market.fresh_two_sided_quotes > 0
+                && market.fills > 0
+                && market.paper_position_settlement_events > 0
+        }) {
             "settlements_without_matching_open_paper_position"
         } else {
             "fill_and_settlement_observations"
@@ -235,10 +236,11 @@ impl Coverage {
             } => {
                 match event {
                     FeedEvent::OrderBookSnapshot(book) => {
-                        let fresh =
-                            u64::try_from(now.saturating_sub(book.timestamp_ms)).is_ok_and(|age| {
-                                age.saturating_add(self.delay_ms) <= self.max_quote_age_ms
-                            }) && book
+                        let fresh = processing_error.is_none()
+                            && u64::try_from(now.saturating_sub(book.timestamp_ms)).is_ok_and(
+                                |age| age.saturating_add(self.delay_ms) <= self.max_quote_age_ms,
+                            )
+                            && book
                                 .best_bid()
                                 .zip(book.best_ask())
                                 .is_some_and(|(bid, ask)| bid.price.value() < ask.price.value());
@@ -273,10 +275,23 @@ impl Coverage {
 }
 
 pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    Ok(serde_json::to_string_pretty(&audit_value(path)?)?)
+    Ok(serde_json::to_string_pretty(
+        &audit_value(path, false)?.report,
+    )?)
 }
 
-fn audit_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+struct Audit {
+    report: Value,
+    follow_up: Option<FollowUp>,
+}
+
+struct FollowUp {
+    review: SettlementReview,
+    positions: Vec<Position>,
+    excluded: BTreeMap<Sport, usize>,
+}
+
+fn audit_value(path: &Path, check_results: bool) -> Result<Audit, Box<dyn std::error::Error>> {
     let manifest = read_manifest(path)?;
     let (pairs, rolling) = match &manifest.markets {
         Markets::Sports { pairs, rolling, .. } => (pairs.as_slice(), rolling.as_ref()),
@@ -299,7 +314,44 @@ fn audit_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Err
         return Err("Bundle did not select an NCAA league".into());
     }
     coverage.register(pairs, manifest.started_at_ms);
-    let audit = run_audit::report(path, |entry| coverage.observe(entry))?;
+    let mut review = check_results.then(|| SettlementReview::new(&manifest.markets));
+    let audit = run_audit::report(path, |entry| {
+        coverage.observe(entry);
+        if let Some(review) = &mut review {
+            review.observe(&entry.event);
+        }
+    })?;
+    let accounting = &audit["reconstructed_account"];
+    let follow_up = if let Some(review) = review {
+        if accounting["processing_error_recorded"] != false {
+            return Err("Processing errors prevent reliable settlement review".into());
+        }
+        let mut positions: Vec<Position> = serde_json::from_value(accounting["positions"].clone())?;
+        let mut excluded: BTreeMap<_, _> = coverage.leagues.keys().map(|&s| (s, 0)).collect();
+        positions.retain(|position| {
+            if let Some(sport) = review.events.sport(position) {
+                return coverage.leagues.contains_key(&sport);
+            }
+            let market = (position.key.venue, position.key.market_id.clone());
+            for (sport, count) in &mut excluded {
+                if coverage
+                    .identities
+                    .get(&market)
+                    .is_none_or(|ids| ids.iter().any(|(s, _)| s == sport))
+                {
+                    *count += 1;
+                }
+            }
+            false
+        });
+        Some(FollowUp {
+            review,
+            positions,
+            excluded,
+        })
+    } else {
+        None
+    };
     let ambiguous: Vec<_> = coverage.identities.iter().filter(|(_, fixtures)| fixtures.len() > 1)
         .map(|((venue, market), fixtures)| json!({"venue": venue, "market_id": market, "fixtures": fixtures}))
         .collect();
@@ -308,7 +360,7 @@ fn audit_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Err
         .iter()
         .map(|(&sport, league)| (sport, coverage.league_status(sport, league)))
         .collect();
-    Ok(json!({
+    let report = json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
         "started_at_ms": manifest.started_at_ms,
@@ -316,23 +368,55 @@ fn audit_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Err
         "recording_coverage": audit["recording_coverage"]["status"],
         "market_data_coverage": audit["market_data_coverage"]["status"],
         "replay_verified": true,
+        "processing_error_recorded": accounting["processing_error_recorded"],
         "activity": audit["activity"],
         "quotes_exclude_markets_never_subscribed": true,
         "ambiguous_market_identities": ambiguous,
         "league_summary": scores,
         "coverage": coverage.leagues,
-    }))
+    });
+    Ok(Audit { report, follow_up })
 }
 
-pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Error>> {
+fn later_results(rows: &[Value], league: &str, checked_at_ms: i64, excluded: usize) -> Value {
+    let games: Vec<_> = rows
+        .iter()
+        .filter(|row| row["game"]["sport"] == league)
+        .collect();
+    let count = |key: &str| {
+        games
+            .iter()
+            .filter_map(|row| row[key].as_u64())
+            .sum::<u64>()
+    };
+    let net = games
+        .iter()
+        .map(|row| row["net_pnl_if_held_to_settlement_usd"].as_f64())
+        .sum::<Option<f64>>();
+    json!({
+        "source": "public_venue_results_after_capture",
+        "checked_at_ms": checked_at_ms,
+        "open_positions_at_stop": count("open_positions"),
+        "unresolved_positions": count("unresolved_positions"),
+        "excluded_ambiguous_positions": excluded,
+        "traded_games": games.len(),
+        "net_pnl_if_held_to_settlement_usd": net.filter(|_| !games.is_empty() && excluded == 0),
+        "by_event": games,
+    })
+}
+
+pub(crate) async fn cohort(
+    paths: &[PathBuf],
+    check_results: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     let mut seen = BTreeSet::new();
     let mut audits = Vec::new();
     for path in paths {
-        let audit = audit_value(path)?;
-        let run_id = audit["run_id"]
+        let audit = audit_value(path, check_results)?;
+        let run_id = audit.report["run_id"]
             .as_str()
             .ok_or("missing audited NCAA run ID")?;
-        let started_at = audit["started_at_ms"]
+        let started_at = audit.report["started_at_ms"]
             .as_i64()
             .ok_or("missing NCAA session start")?;
         if !seen.insert((run_id.to_owned(), started_at)) {
@@ -340,12 +424,30 @@ pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Er
         }
         audits.push(audit);
     }
+    // Validate every bundle and detect duplicates before any public requests.
+    let mut reports = Vec::new();
+    for audit in audits {
+        let mut report = audit.report;
+        if let Some(follow_up) = audit.follow_up {
+            let rows = follow_up.review.check_games(&follow_up.positions).await?;
+            let checked_at_ms = chrono::Utc::now().timestamp_millis();
+            for (sport, excluded) in follow_up.excluded {
+                let key = sport.league_key();
+                report["after_capture"][key] = later_results(&rows, key, checked_at_ms, excluded);
+            }
+        }
+        reports.push(report);
+    }
+    Ok(serde_json::to_string_pretty(&summarize(&reports)?)?)
+}
+
+fn summarize(reports: &[Value]) -> Result<Value, Box<dyn std::error::Error>> {
     let mut per_league = BTreeMap::new();
     let mut missing = Vec::new();
     for sport in NCAA {
         let key = serde_json::to_value(sport)?;
         let key = key.as_str().ok_or("invalid NCAA league key")?;
-        let observations: Vec<_> = audits
+        let observations: Vec<_> = reports
             .iter()
             .filter_map(|audit| {
                 let result = audit["league_summary"][key].as_str()?;
@@ -355,6 +457,8 @@ pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Er
                     "session_status": audit["status"],
                     "recording_coverage": audit["recording_coverage"],
                     "market_data_coverage": audit["market_data_coverage"],
+                    "processing_error_recorded": audit["processing_error_recorded"],
+                    "after_capture": audit["after_capture"][key],
                     "result": result,
                 }))
             })
@@ -363,6 +467,7 @@ pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Er
             row["session_status"] == "completed"
                 && row["recording_coverage"] == "covered"
                 && row["market_data_coverage"] == "covered"
+                && row["processing_error_recorded"] == false
                 && row["result"] == "fill_and_settlement_observations"
         });
         if !position_settlement_observed {
@@ -376,18 +481,63 @@ pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Er
             }),
         );
     }
-    Ok(serde_json::to_string_pretty(&json!({
+    Ok(json!({
         "schema_version": 1,
-        "replay_verified_runs": seen.len(),
+        "replay_verified_runs": reports.len(),
         "leagues_missing_complete_position_settlement_recording": missing,
         "leagues": per_league,
-    }))?)
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use strathub_core::{OrderBook, Price, PriceLevel};
+
+    #[test]
+    fn post_capture_research_never_substitutes_for_a_recorded_settlement() {
+        let mut run = json!({
+            "status":"completed", "recording_coverage":"covered", "market_data_coverage":"covered",
+            "processing_error_recorded":false,
+            "league_summary":{"ncaa_football":"no_settlement_observations"},
+            "after_capture":{"ncaa_football":{"open_positions_at_stop":1,
+                "unresolved_positions":0, "net_pnl_if_held_to_settlement_usd":0.5}}
+        });
+        let score = |run: &Value| {
+            summarize(std::slice::from_ref(run)).unwrap()["leagues"]["ncaa_football"]
+                ["position_settlement_in_complete_recording"]
+                .clone()
+        };
+        assert_eq!(score(&run), false);
+        run["league_summary"]["ncaa_football"] = json!("fill_and_settlement_observations");
+        assert_eq!(score(&run), true);
+        run["processing_error_recorded"] = json!(true);
+        assert_eq!(score(&run), false);
+        run["processing_error_recorded"] = json!(false);
+        run["market_data_coverage"] = json!("outage");
+        assert_eq!(score(&run), false);
+    }
+
+    #[test]
+    fn league_totals_exclude_other_sports_and_require_all_results() {
+        let rows = vec![
+            json!({"game":{"sport":"ncaa_hockey"}, "open_positions":1,
+                "unresolved_positions":0, "net_pnl_if_held_to_settlement_usd":0.25}),
+            json!({"game":{"sport":"ncaa_football"}, "open_positions":1,
+                "unresolved_positions":1, "net_pnl_if_held_to_settlement_usd":null}),
+            json!({"game":{"sport":"ncaa_football"}, "open_positions":0,
+                "unresolved_positions":0, "net_pnl_if_held_to_settlement_usd":0.75}),
+        ];
+        let football = later_results(&rows, "ncaa_football", 50, 0);
+        assert_eq!(football["open_positions_at_stop"], 1);
+        assert_eq!(football["unresolved_positions"], 1);
+        assert_eq!(football["traded_games"], 2);
+        let key = "net_pnl_if_held_to_settlement_usd";
+        assert!(football[key].is_null());
+        assert_eq!(later_results(&rows, "ncaa_hockey", 50, 0)[key], 0.25);
+        assert!(later_results(&rows, "ncaa_hockey", 50, 1)[key].is_null());
+        assert!(later_results(&rows, "ncaa_soccer", 50, 0)[key].is_null());
+    }
 
     #[test]
     fn distinguishes_discovery_outages_and_unsubscribed_candidates() {

@@ -548,6 +548,9 @@ enum Command {
     AuditNcaaCohort {
         #[arg(long, required = true)]
         bundle: Vec<PathBuf>,
+        /// Read public venue results for NCAA positions still open at the end of each run.
+        #[arg(long)]
+        check_results: bool,
     },
     /// Export a compact, offline review package from a verified paper run.
     ReviewRun {
@@ -2192,9 +2195,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             min_top_depth,
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
-        Some(Command::AuditNcaaCohort { bundle }) => {
-            ncaa_audit::cohort(&bundle).map_err(|error| error.to_string())
-        }
+        Some(Command::AuditNcaaCohort {
+            bundle,
+            check_results,
+        }) => ncaa_audit::cohort(&bundle, check_results)
+            .await
+            .map_err(|error| error.to_string()),
         Some(Command::AuditNcaaRun { path }) => {
             ncaa_audit::report(&path).map_err(|e| e.to_string())
         }

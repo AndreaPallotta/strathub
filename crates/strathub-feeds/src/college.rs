@@ -98,7 +98,7 @@ pub(crate) fn parse_college_game(
         let team = &sides
             .iter()
             .find(|entry| entry["homeAway"].as_str() == Some(side))?["team"];
-        let names: BTreeSet<_> = [
+        let mut names: BTreeSet<_> = [
             "abbreviation",
             "location",
             "shortDisplayName",
@@ -109,6 +109,20 @@ pub(crate) fn parse_college_game(
         .map(normalize)
         .filter(|name| !name.is_empty())
         .collect();
+        // These football markets use names absent from the ESPN scoreboard.
+        // Require the school's identity as well as its label. In particular,
+        // "Miami (FL)" must never match Miami University in Ohio.
+        if league == Sport::NcaaFootball {
+            match (team["id"].as_str(), team["abbreviation"].as_str()) {
+                (Some("213"), Some("PSU")) if names.contains("penn state") => {
+                    names.insert(normalize("Penn St."));
+                }
+                (Some("2390"), Some("MIA")) if names.contains("miami hurricanes") => {
+                    names.insert(normalize("Miami (FL)"));
+                }
+                _ => {}
+            }
+        }
         (!names.is_empty()).then_some(names)
     };
     Some(CollegeGame {
@@ -560,6 +574,34 @@ mod tests {
             serde_json::from_value::<SportsMarketPair>(encoded).unwrap(),
             result[0]
         );
+    }
+
+    #[test]
+    fn football_aliases_require_the_correct_school_and_sport() {
+        let fixture = |id: &str, code: &str, name: &str, league| {
+            parse_college_game(&json!({
+                "id":"test","date":"2026-12-30T20:00Z",
+                "competitions":[{"status":{"type":{"name":"STATUS_IN_PROGRESS"}},
+                    "competitors":[
+                        {"homeAway":"home","team":{"abbreviation":"UK","location":"Kentucky"}},
+                        {"homeAway":"away","team":{"id":id,"abbreviation":code,"displayName":name}}
+                    ]}]
+            }), 1, league).unwrap()
+        };
+        let football = Sport::NcaaFootball;
+        let penn = fixture("213", "PSU", "Penn State", football);
+        assert_eq!(penn.side("Penn St."), Some(false));
+        assert_eq!(penn.side("Penn"), None);
+        let miami = fixture("2390", "MIA", "Miami Hurricanes", football);
+        assert_eq!(miami.side("Miami (FL)"), Some(false));
+        assert_eq!(miami.side("Miami (OH)"), None);
+        for other in [
+            fixture("other", "MIA", "Miami Hurricanes", football),
+            fixture("2390", "MIA", "Miami RedHawks", football),
+            fixture("2390", "MIA", "Miami Hurricanes", Sport::NcaaBasketball),
+        ] {
+            assert_eq!(other.side("Miami (FL)"), None);
+        }
     }
 
     #[test]

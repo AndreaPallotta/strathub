@@ -102,42 +102,48 @@ fn projection(
     })
 }
 
-pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
-    let lock = stopped_recording(path)?;
-    let (manifest, recovered, summary) = verified_recovery(path)?;
-    if recovered.had_processing_error {
-        return Err("processing errors prevent reliable settlement review".into());
-    }
-    let mut events = crate::run_review::events::Events::new(&manifest.markets);
-    let mut tokens = Tokens::new();
-    match &manifest.markets {
-        Markets::Sports { pairs, .. } | Markets::Nfl { pairs, .. } => {
-            include_pairs(&mut tokens, pairs)
+pub(crate) struct SettlementReview {
+    pub(crate) events: crate::run_review::events::Events,
+    mapping: HeldMappings,
+}
+
+impl SettlementReview {
+    pub(crate) fn new(markets: &Markets) -> Self {
+        let mut tokens = Tokens::new();
+        match markets {
+            Markets::Sports { pairs, .. } | Markets::Nfl { pairs, .. } => {
+                include_pairs(&mut tokens, pairs)
+            }
+            Markets::Manual {
+                polymarket,
+                yes_token,
+                no_token,
+                ..
+            } => {
+                tokens.insert(
+                    polymarket.clone(),
+                    BTreeSet::from([(yes_token.clone(), no_token.clone())]),
+                );
+            }
         }
-        Markets::Manual {
-            polymarket,
-            yes_token,
-            no_token,
-            ..
-        } => {
-            tokens.insert(
-                polymarket.clone(),
-                BTreeSet::from([(yes_token.clone(), no_token.clone())]),
-            );
+        let mapping = HeldMappings {
+            active: tokens,
+            ..Default::default()
+        };
+
+        Self {
+            events: crate::run_review::events::Events::new(markets),
+            mapping,
         }
     }
-    let mut mapping = HeldMappings {
-        active: tokens,
-        ..Default::default()
-    };
-    for entry in timeline(path)? {
-        let event = entry?.event;
-        events.observe(&event);
+
+    pub(crate) fn observe(&mut self, event: &Event) {
+        self.events.observe(event);
         match event {
             Event::MarketsUpdated { pairs } => {
                 let mut current = Tokens::new();
-                include_pairs(&mut current, &pairs);
-                mapping.rotate(current);
+                include_pairs(&mut current, pairs);
+                self.mapping.rotate(current);
             }
             Event::Market { event, fills, .. } => {
                 for fill in fills.iter().filter(|fill| fill.venue == Venue::Polymarket) {
@@ -146,59 +152,87 @@ pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
                     } else {
                         -1.0
                     };
-                    mapping.fill(&fill.market_id, sign * fill.filled_quantity);
+                    self.mapping
+                        .fill(&fill.market_id, sign * fill.filled_quantity);
                 }
                 if let FeedEvent::Settlement(settlement) = event {
                     if settlement.venue == Venue::Polymarket {
-                        mapping.held.remove(&settlement.market_id);
-                        mapping.quantity.remove(&settlement.market_id);
+                        self.mapping.held.remove(&settlement.market_id);
+                        self.mapping.quantity.remove(&settlement.market_id);
                     }
                 }
             }
             _ => {}
         }
     }
+
+    async fn resolve(&self, positions: &[Position]) -> BundleResult<Resolutions> {
+        let markets: BTreeSet<_> = positions
+            .iter()
+            .filter(|p| p.quantity > 1e-9)
+            .map(|p| (p.key.venue, p.key.market_id.clone()))
+            .collect();
+        let kalshi = KalshiClient::new()?;
+        let poly = PolymarketClient::new()?;
+        let mut outcomes = Resolutions::new();
+        for (venue, id) in markets {
+            let result = match venue {
+                Venue::Kalshi => kalshi.fetch_final_outcome(&id).await,
+                Venue::Polymarket => {
+                    let Some((yes, no)) = token_ids(&self.mapping.held, &id) else {
+                        outcomes.insert((venue, id), Err("missing_or_ambiguous_token_mapping"));
+                        continue;
+                    };
+                    poly.fetch_final_outcome(&id, yes, no).await
+                }
+            };
+            outcomes.insert(
+                (venue, id),
+                match result {
+                    Ok(Some(winner)) => Ok(winner),
+                    Ok(None) => Err("final_binary_outcome_unconfirmed"),
+                    Err(_) => Err("venue_lookup_failed"),
+                },
+            );
+        }
+
+        Ok(outcomes)
+    }
+
+    fn rows(&self, positions: &[Position], outcomes: &Resolutions) -> Vec<Value> {
+        self.events.report(positions, |position| {
+            outcomes
+                .get(&(position.key.venue, position.key.market_id.clone()))
+                .copied()?
+                .ok()
+        })
+    }
+
+    pub(crate) async fn check_games(&self, positions: &[Position]) -> BundleResult<Vec<Value>> {
+        let outcomes = self.resolve(positions).await?;
+        Ok(self.rows(positions, &outcomes))
+    }
+}
+
+pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
+    let lock = stopped_recording(path)?;
+    let (manifest, recovered, summary) = verified_recovery(path)?;
+    if recovered.had_processing_error {
+        return Err("processing errors prevent reliable settlement review".into());
+    }
+    let mut review = SettlementReview::new(&manifest.markets);
+    for entry in timeline(path)? {
+        review.observe(&entry?.event);
+    }
     let snapshot = recovered.engine.snapshot();
     drop(lock);
-    let markets: BTreeSet<_> = snapshot
-        .positions
-        .iter()
-        .filter(|p| p.quantity > 1e-9)
-        .map(|p| (p.key.venue, p.key.market_id.clone()))
-        .collect();
-    let kalshi = KalshiClient::new()?;
-    let poly = PolymarketClient::new()?;
-    let mut outcomes = Resolutions::new();
-    for (venue, id) in markets {
-        let result = match venue {
-            Venue::Kalshi => kalshi.fetch_final_outcome(&id).await,
-            Venue::Polymarket => {
-                let Some((yes, no)) = token_ids(&mapping.held, &id) else {
-                    outcomes.insert((venue, id), Err("missing_or_ambiguous_token_mapping"));
-                    continue;
-                };
-                poly.fetch_final_outcome(&id, yes, no).await
-            }
-        };
-        outcomes.insert(
-            (venue, id),
-            match result {
-                Ok(Some(winner)) => Ok(winner),
-                Ok(None) => Err("final_binary_outcome_unconfirmed"),
-                Err(_) => Err("venue_lookup_failed"),
-            },
-        );
-    }
-    let by_event = events.report(&snapshot.positions, |position| {
-        outcomes
-            .get(&(position.key.venue, position.key.market_id.clone()))
-            .copied()?
-            .ok()
-    });
+    let outcomes = review.resolve(&snapshot.positions).await?;
+    let by_event = review.rows(&snapshot.positions, &outcomes);
     Ok(serde_json::to_string_pretty(&json!({
         "schema_version": 1,
         "mode": "paper", "source": "public_venue_results_after_capture",
-        "run_id": manifest.run_id, "verified_through_entry": recovered.entries,
+        "run_id": manifest.run_id, "started_at_ms": manifest.started_at_ms, "replay_verified": true,
+        "session_status": summary.as_ref().map_or("interrupted", |s| s.status.as_str()), "verified_through_entry": recovered.entries,
         "final_summary_present": summary.is_some(), "last_recorded_at_ms": recovered.latest_receipt_ms,
         "checked_at_ms": chrono::Utc::now().timestamp_millis(),
         "last_recorded_pnl_usd": snapshot.total_pnl_usd,

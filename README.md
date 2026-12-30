@@ -573,6 +573,14 @@ strathub audit-ncaa-cohort --bundle PATH_A.bundle --bundle PATH_B.bundle
 It preserves quiet runs and reports which leagues still lack a position
 settlement in a complete recording.
 
+For shorter sessions, add `--check-results` after the games finish. This
+reads public results for the remaining NCAA positions and adds a separate
+`after_capture` section to each league and run. It reports the last marks,
+fees and net P&L if held to settlement per game. An unresolved result, an
+ambiguous position or no traded games leaves the league total null. Later
+lookups never count as settlements witnessed by the running simulator.
+The original bundles stay unchanged. Without the flag the audit is offline.
+
 ### Supervise a paper run on Linux
 
 For a 48-hour trial on a Linux desktop with systemd, prepare a new snapshot

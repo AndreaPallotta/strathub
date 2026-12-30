@@ -30,6 +30,8 @@ struct Totals {
     realized: f64,
     unrealized: f64,
     remaining: f64,
+    open_positions: usize,
+    open_contracts: f64,
     payout: f64,
     unresolved: usize,
 }
@@ -81,6 +83,14 @@ impl Events {
         }
     }
 
+    pub(crate) fn sport(&self, position: &Position) -> Option<Sport> {
+        let key = &position.key;
+        self.games
+            .get(&(key.venue, key.market_id.clone()))?
+            .as_ref()
+            .map(|game| game.sport)
+    }
+
     pub(crate) fn report(
         &self,
         positions: &[Position],
@@ -98,6 +108,8 @@ impl Events {
             totals.realized += position.realized_pnl_usd;
             totals.unrealized += position.unrealized_pnl();
             if position.quantity > 1e-9 {
+                totals.open_positions += 1;
+                totals.open_contracts += position.quantity;
                 totals.remaining += position.cost_basis_usd;
                 match winner(position) {
                     Some(result) => {
@@ -121,7 +133,8 @@ impl Events {
                 "fees_usd": t.fees, "realized_pnl_usd": t.realized,
                 "unrealized_pnl_usd": t.unrealized, "open_cost_basis_usd": t.remaining,
                 "gross_mark_to_market_pnl_usd": marked + t.fees, "net_mark_to_market_pnl_usd": marked,
-                "unresolved_positions": t.unresolved,
+                "open_positions": t.open_positions, "open_contracts": t.open_contracts,
+                "unresolved_positions": t.unresolved, "confirmed_payout_usd": t.payout,
                 "gross_pnl_if_held_to_settlement_usd": held.map(|net| net + t.fees),
                 "net_pnl_if_held_to_settlement_usd": held,
             })
@@ -166,9 +179,12 @@ mod tests {
         let partial = events.report(&positions, |_| None);
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0]["unresolved_positions"], 2);
+        assert_eq!(partial[0]["open_positions"], 2);
+        assert_eq!(partial[0]["open_contracts"], 2.0);
         assert!(partial[0]["net_pnl_if_held_to_settlement_usd"].is_null());
         let resolved = events.report(&positions, |_| Some(Outcome::Yes));
         assert_eq!(resolved[0]["fills"], 4);
+        assert_eq!(resolved[0]["confirmed_payout_usd"], 2.0);
         assert!(
             (resolved[0]["net_pnl_if_held_to_settlement_usd"]
                 .as_f64()
@@ -186,6 +202,8 @@ mod tests {
                 < 1e-9
         );
         events.register(&[pair("A", "other")]);
+        assert_eq!(events.sport(&positions[0]), None);
+        assert_eq!(events.sport(&positions[1]), Some(Sport::Nba));
         let ambiguous = events.report(&positions, |_| None);
         assert_eq!(ambiguous.len(), 3);
         assert_eq!(

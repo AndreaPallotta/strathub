@@ -13,7 +13,7 @@ use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMark
 
 mod analytics;
 mod settlement_review;
-pub(crate) use settlement_review::review_settlements;
+pub(crate) use settlement_review::{review_settlements, SettlementReview};
 
 pub(crate) fn analytics(path: &Path) -> BundleResult<String> {
     analytics::export(path)
