@@ -80,6 +80,8 @@ class _Supervisor:
 
     def launch(self, lock, log):
         view = ["--headless", "--port", str(self.args.port)]
+        if self.args.dashboard_dir:
+            view += ["--dashboard-dir", str(self.args.dashboard_dir)]
         if (self.bundle / "manifest.json").is_file():
             command = ["resume-shadow", str(self.bundle)]
         elif self.bundle.exists() or self.capture.exists():
@@ -89,6 +91,8 @@ class _Supervisor:
                 "shadow", "--mode", "all-paper", "--duration-minutes",
                 str(self.args.duration_minutes), "--record-to", str(self.capture),
             ]
+            if self.args.rehearse_restart:
+                command.append("--rehearse-restart")
         return subprocess.Popen(
             [self.args.binary, *command, *view], stdin=subprocess.DEVNULL,
             stdout=log, stderr=log, start_new_session=True, pass_fds=(lock.fileno(),),
@@ -130,6 +134,8 @@ class _Supervisor:
                 _save_json(path, report)
                 if name == "audit":
                     self.state["recording_coverage"] = report.get("recording_coverage")
+                    self.state["restart_count"] = report.get("restart_count")
+                    self.state["completed_48h_with_restart"] = report.get("completed_48h_with_restart")
             self.state[name] = {
                 "exit_code": result.returncode,
                 "passed": passed,
@@ -141,6 +147,12 @@ class _Supervisor:
             coverage = self.state.get("recording_coverage")
             if not isinstance(coverage, dict) or coverage.get("status") != "covered":
                 self.publish("coverage_failed", error="Capture replayed but missed recording coverage")
+                return 1
+        if valid and self.args.rehearse_restart:
+            if (not self.state.get("restart_count")
+                    or (self.args.duration_minutes >= 2880
+                        and self.state.get("completed_48h_with_restart") is not True)):
+                self.publish("restart_failed", error="The audit did not verify the requested restart trial")
                 return 1
         self.publish("finished" if valid else "failed")
         return 0 if valid else 1
@@ -171,6 +183,9 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True, help="Dedicated local recording directory")
     parser.add_argument("--duration-minutes", type=int, default=2880)
     parser.add_argument("--port", type=int, default=18766)
+    parser.add_argument("--dashboard-dir", type=Path, help="Serve this prebuilt dashboard during capture")
+    parser.add_argument("--rehearse-restart", action="store_true",
+                        help="Checkpoint once after 30 seconds and require a verified resume")
     parser.add_argument("--max-restarts", type=int, default=3)
     parser.add_argument("--require-complete-coverage", action="store_true",
                         help="Fail validation when the finalized capture contains recording gaps")
@@ -178,6 +193,12 @@ def main():
     if args.duration_minutes < 1 or not 1 <= args.port <= 65535 or not 0 <= args.max_restarts <= 10:
         parser.error("duration must be positive, port 1–65535, and max restarts 0–10")
     args.binary = args.binary.resolve()
+    if args.dashboard_dir:
+        args.dashboard_dir = args.dashboard_dir.resolve()
+        if not (args.dashboard_dir / "index.html").is_file():
+            parser.error("--dashboard-dir must contain index.html")
+    if args.rehearse_restart and not args.max_restarts:
+        parser.error("--rehearse-restart requires at least one restart")
     args.run_dir = args.run_dir.resolve()
     args.run_dir.mkdir(parents=True, exist_ok=True)
     with (args.run_dir / "supervisor.lock").open("a") as lock:

@@ -382,9 +382,11 @@ enum Command {
         /// Select which strategies can evaluate and submit paper orders.
         #[arg(long, value_enum, value_delimiter = ',', requires = "nfl_source", conflicts_with_all = ["nfl_fair_value", "nfl_paper_fills"])]
         strategies: Vec<ShadowStrategy>,
-        /// Serve the loopback API without building or opening the dashboard.
-        #[arg(long)]
-        headless: bool,
+        #[command(flatten)]
+        view: ShadowView,
+        /// Flush a resumable paper checkpoint and exit after 30 seconds for supervised restart testing.
+        #[arg(long, requires_all = ["headless", "record_to"])]
+        rehearse_restart: bool,
         /// Rank NFL contracts using the scoreboard and a simple fair-value model.
         #[arg(long, requires = "nfl_source")]
         nfl_fair_value: bool,
@@ -420,10 +422,6 @@ enum Command {
         max_event_exposure_usd: Option<f64>,
         #[arg(long)]
         record_to: Option<PathBuf>,
-        #[arg(long, default_value_t = 8765)]
-        port: u16,
-        #[arg(long)]
-        no_open: bool,
         #[arg(long, default_value_t = 250)]
         execution_delay_ms: u64,
         #[arg(long, default_value_t = 5_000)]
@@ -584,12 +582,8 @@ enum Command {
     /// Continue an interrupted paper session from its verified bundle.
     ResumeShadow {
         path: PathBuf,
-        #[arg(long, default_value_t = 8765)]
-        port: u16,
-        #[arg(long)]
-        headless: bool,
-        #[arg(long)]
-        no_open: bool,
+        #[command(flatten)]
+        view: ShadowView,
     },
     /// Reconstruct offline paper positions from an interrupted run bundle.
     RecoverRun { path: PathBuf },
@@ -879,7 +873,8 @@ async fn run_shadow(
     nfl_fair_value: bool,
     nfl_in_game: bool,
     mean_reversion: Option<bool>,
-    headless: bool,
+    view: ShadowView,
+    rehearse_restart: bool,
     nfl_paper_fills: bool,
     sportsbook_prior: bool,
     duration_minutes: u64,
@@ -889,8 +884,6 @@ async fn run_shadow(
     max_market_exposure_usd: f64,
     max_event_exposure_usd: Option<f64>,
     record_to: Option<PathBuf>,
-    port: u16,
-    no_open: bool,
     execution_delay_ms: u64,
     max_quote_age_ms: u64,
     slippage_bps: f64,
@@ -1002,12 +995,9 @@ async fn run_shadow(
             output,
             fills: 0,
             resuming: false,
+            rehearse_restart,
         },
-        ShadowView {
-            port,
-            headless,
-            no_open,
-        },
+        view,
     )
     .await
 }
@@ -1019,12 +1009,29 @@ struct ShadowCapture {
     output: PathBuf,
     fills: u64,
     resuming: bool,
+    rehearse_restart: bool,
 }
 
+#[derive(Debug, clap::Args)]
 struct ShadowView {
+    #[arg(long, default_value_t = 8765)]
     port: u16,
+    /// Serve the loopback API without building or opening a browser. Exit when capture ends.
+    #[arg(long)]
     headless: bool,
+    /// Also serve a prebuilt dashboard in headless mode.
+    #[arg(long, requires = "headless", value_parser = prebuilt_dashboard)]
+    dashboard_dir: Option<PathBuf>,
+    #[arg(long)]
     no_open: bool,
+}
+
+fn prebuilt_dashboard(path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    if !path.join("index.html").is_file() {
+        return Err("Prebuilt dashboard directory must contain index.html".into());
+    }
+    Ok(path)
 }
 
 async fn resume_shadow(path: PathBuf, view: ShadowView) -> Result<String, String> {
@@ -1039,6 +1046,7 @@ async fn resume_shadow(path: PathBuf, view: ShadowView) -> Result<String, String
             output,
             fills,
             resuming: true,
+            rehearse_restart: false,
         },
         view,
     )
@@ -1081,10 +1089,12 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         output,
         fills,
         resuming,
+        rehearse_restart,
     } = capture;
     let ShadowView {
         port,
         headless,
+        dashboard_dir,
         no_open,
     } = view;
     let deadline_ms = manifest
@@ -1150,16 +1160,12 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
     let (control_sender, mut controls) = tokio::sync::mpsc::channel(16);
     let server_engine = engine.clone().with_shadow_controls(control_sender);
+    let dashboard_dir = dashboard_dir.or_else(|| (!headless).then(|| PathBuf::from("ui/dist")));
     let server_task = tokio::spawn(async move {
-        if headless {
-            strathub_engine::serve_on_listener(listener, server_engine).await
+        if let Some(dir) = dashboard_dir {
+            strathub_engine::serve_on_listener_with_static(listener, server_engine, dir).await
         } else {
-            strathub_engine::serve_on_listener_with_static(
-                listener,
-                server_engine,
-                PathBuf::from("ui/dist"),
-            )
-            .await
+            strathub_engine::serve_on_listener(listener, server_engine).await
         }
     });
 
@@ -1220,6 +1226,14 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 if let Some(sample) = engine.sample_shadow_exit_at(received_at_ms) {
                     bundle.append(received_at_ms, BundleEvent::Exit { sample }).map_err(|e| e.to_string())?;
                     bundle.flush().map_err(|e| e.to_string())?;
+                }
+                // Exit between complete events. Leave the bundle open for a fresh process
+                // to reconstruct, without finalizing the account or resetting its deadline.
+                if rehearse_restart && received_at_ms.saturating_sub(manifest.started_at_ms) >= 30_000 {
+                    bundle.flush().map_err(|e| e.to_string())?;
+                    writer.finish().map_err(|e| e.to_string())?;
+                    server_task.abort();
+                    return Ok("Paper checkpoint saved. Continue with resume-shadow.".into());
                 }
             }
             Some(mut update) = discovery_rx.recv(), if rolling.is_some() => {
@@ -2063,7 +2077,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_games,
             nfl_fair_value,
             strategies,
-            headless,
+            view,
+            rehearse_restart,
             nfl_paper_fills,
             sportsbook_prior,
             kalshi_market,
@@ -2077,8 +2092,6 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_market_exposure_usd,
             max_event_exposure_usd,
             record_to,
-            port,
-            no_open,
             execution_delay_ms,
             max_quote_age_ms,
             slippage_bps,
@@ -2103,7 +2116,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 selection.nfl_fair_value,
                 selection.nfl_in_game,
                 selection.mean_reversion,
-                headless,
+                view,
+                rehearse_restart,
                 selection.nfl_paper_fills,
                 sportsbook_prior,
                 duration_minutes,
@@ -2113,8 +2127,6 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 max_market_exposure_usd,
                 max_event_exposure_usd,
                 record_to,
-                port,
-                no_open,
                 execution_delay_ms,
                 max_quote_age_ms,
                 slippage_bps,
@@ -2179,22 +2191,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             .and_then(|report| {
                 serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
             }),
-        Some(Command::ResumeShadow {
-            path,
-            port,
-            headless,
-            no_open,
-        }) => {
-            resume_shadow(
-                path,
-                ShadowView {
-                    port,
-                    headless,
-                    no_open,
-                },
-            )
-            .await
-        }
+        Some(Command::ResumeShadow { path, view }) => resume_shadow(path, view).await,
         Some(Command::RecoverRun { path }) => {
             shadow_bundle::recover_run(&path).map_err(|error| error.to_string())
         }
@@ -2531,6 +2528,45 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn supervised_shadow_requires_a_recording_and_resumes_without_another_checkpoint() {
+        let start = [
+            "strathub",
+            "shadow",
+            "--mode",
+            "all-paper",
+            "--rehearse-restart",
+        ];
+        assert!(Cli::try_parse_from(start.into_iter().chain(["--headless"])).is_err());
+        assert!(Cli::try_parse_from(start.into_iter().chain(["--record-to", "paper.gz"])).is_err());
+        let start = Cli::try_parse_from(start.into_iter().chain([
+            "--record-to",
+            "paper.gz",
+            "--headless",
+            "--port",
+            "18766",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            start.command,
+            Some(Command::Shadow {
+                rehearse_restart: true,
+                view: ShadowView {
+                    headless: true,
+                    port: 18766,
+                    ..
+                },
+                ..
+            })
+        ));
+        let resume = ["strathub", "resume-shadow", "paper.gz.bundle", "--headless"];
+        assert!(Cli::try_parse_from(resume.into_iter().chain(["--rehearse-restart"])).is_err());
+        assert!(
+            Cli::try_parse_from(resume.into_iter().chain(["--dashboard-dir", "missing-ui"]))
+                .is_err()
+        );
+    }
 
     #[test]
     fn kalshi_demo_strategy_arming_requires_an_explicit_price_cap() {

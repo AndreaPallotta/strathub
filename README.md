@@ -524,6 +524,40 @@ settlement in a complete recording.
 
 ### Supervise a paper run on Linux
 
+For a 48-hour trial on a Linux desktop with systemd, prepare a new snapshot
+from a clean revision with the UI dependencies installed. Only the second
+command starts recording.
+
+```sh
+./scripts/prepare-paper-trial.sh data/shadow/all-paper-48h
+./data/shadow/all-paper-48h/start
+```
+
+The launcher verifies a private copy of the release CLI, dashboard and
+supervisor. It runs `all-paper` in a transient user service, with no trading
+credentials or sportsbook polling. You can close the terminal, switch branches,
+rebuild, and use port 8765 for development. Leave the trial directory in place.
+Keep the machine plugged in, online, logged in and the lid open. The service
+requests an idle and sleep inhibitor for its lifetime. It cannot prevent a
+shutdown, forced suspend, or loss of power.
+
+Watch [the trial dashboard](http://127.0.0.1:18766) and
+`data/shadow/all-paper-48h/run/status.json`. The recorder checkpoints after
+30 seconds, exits, and resumes in a new process on the original deadline.
+The dashboard briefly disconnects during that restart. The supervisor checks
+coverage, restart evidence and replay when the run ends. Look for
+`phase: finished` and `completed_48h_with_restart: true`. Reports are in
+`run/audit.json` and `run/replay.json`. After an unexpected supervisor exit,
+invoke the same launcher to resume an unfinished recording. To end early,
+use `systemctl --user stop strathub-paper-18766`. An early stop finalizes a
+short recording and cannot count as a completed trial.
+
+For a separate one-minute smoke test, prepare a different directory and call
+its launcher with `start 1 18767` (minutes and port). Use a fresh directory
+for each new run.
+
+#### Standalone supervisor
+
 Build `strathub` first, then use an exclusive local run directory. The
 supervisor starts a headless all-paper session, resumes the same bundle after
 an unexpected child exit, and runs the audit and replay once it finalizes.
