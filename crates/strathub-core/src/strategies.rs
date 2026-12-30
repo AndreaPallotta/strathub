@@ -283,6 +283,7 @@ pub struct MeanReversionMmStrategy {
     id: String,
     params: StrategyParams,
     ema_by_market: BTreeMap<(Venue, String, Outcome), f64>,
+    legacy_quote_history: bool,
     fills_seen: u64,
     settlements_seen: u64,
 }
@@ -293,11 +294,18 @@ impl MeanReversionMmStrategy {
             id: id.into(),
             params,
             ema_by_market: BTreeMap::new(),
+            legacy_quote_history: false,
             fills_seen: 0,
             settlements_seen: 0,
         };
         strategy.params.validate_against(&strategy.param_schema())?;
         Ok(strategy)
+    }
+
+    /// Preserve the original pricing decisions only when replaying older captures.
+    pub fn with_legacy_quote_history(mut self) -> Self {
+        self.legacy_quote_history = true;
+        self
     }
 
     pub fn ema_for(&self, venue: Venue, market_id: &str, outcome: Outcome) -> Option<f64> {
@@ -487,6 +495,19 @@ impl Strategy for MeanReversionMmStrategy {
         params.validate_against(&self.param_schema())?;
         self.params = params;
         Ok(())
+    }
+
+    fn on_feed_reset(&mut self) {
+        if !self.legacy_quote_history {
+            self.ema_by_market.clear();
+        }
+    }
+
+    fn on_market_rotation(&mut self, retained: &[(Venue, &str)]) {
+        if !self.legacy_quote_history {
+            self.ema_by_market
+                .retain(|(venue, market, _), _| retained.contains(&(*venue, market.as_str())));
+        }
     }
 
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, book: &OrderBook) -> Vec<OrderIntent> {

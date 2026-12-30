@@ -12,6 +12,8 @@ use strathub_feeds::sportsbook::{SportsbookQuota, SportsbookQuote};
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
 mod analytics;
+mod settlement_review;
+pub(crate) use settlement_review::review_settlements;
 
 pub(crate) fn analytics(path: &Path) -> BundleResult<String> {
     analytics::export(path)
@@ -40,6 +42,8 @@ pub(crate) enum Markets {
         paper_fills: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mean_reversion: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        isolate_quote_history: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         nfl_require_pregame_prior: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -102,6 +106,17 @@ impl Markets {
                 if mean_reversion_override.unwrap_or(!fair_value) {
                     let strategy =
                         MeanReversionMmStrategy::new("mean_reversion_mm", Default::default())?;
+                    let strategy = if matches!(
+                        self,
+                        Self::Sports {
+                            isolate_quote_history: true,
+                            ..
+                        }
+                    ) {
+                        strategy
+                    } else {
+                        strategy.with_legacy_quote_history()
+                    };
                     engine.register_strategy(Box::new(strategy), true);
                 }
                 engine.track_sports_games(pairs.clone());
@@ -582,9 +597,12 @@ pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> Bun
     let holdout = holdout_start_ms.unwrap_or(manifest.started_at_ms);
     let mut with_calibration = Calibration::default();
     let mut base_calibration = Calibration::default();
-    let recorded = replay_observed(path, &manifest, true, |engine, id, clock, keys| {
-        with_calibration.observe(engine, id, clock, keys, holdout, None)
-    })?;
+    let recorded = replay_observed(
+        path,
+        &manifest,
+        ReplayMode::Verify,
+        |engine, id, clock, keys| with_calibration.observe(engine, id, clock, keys, holdout, None),
+    )?;
     let with_prior = recorded.final_summary(&expected)?;
     if with_prior != expected {
         return Err("replay summary differs from recording".into());
@@ -606,9 +624,14 @@ pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> Bun
             "delta_mark_to_market_pnl_usd": null,
         }))?);
     }
-    let baseline = replay_observed(path, &manifest, false, |engine, id, clock, keys| {
-        base_calibration.observe(engine, id, clock, keys, holdout, Some(&with_calibration))
-    })?
+    let baseline = replay_observed(
+        path,
+        &manifest,
+        ReplayMode::WithoutSportsbook,
+        |engine, id, clock, keys| {
+            base_calibration.observe(engine, id, clock, keys, holdout, Some(&with_calibration))
+        },
+    )?
     .final_summary(&expected)?;
     let calibration = prior_calibration(&with_calibration, &base_calibration, Some(holdout));
     let paired_games = calibration["paired_completed_games"]
@@ -653,6 +676,63 @@ fn completed_summary(path: &Path) -> BundleResult<Summary> {
     Ok(expected)
 }
 
+/// Reprice a fixed input timeline, including the original discovery choices
+/// and venue results. The alternative run cannot invent missing settlements.
+pub(crate) fn compare_quote_history(path: &Path) -> BundleResult<String> {
+    let _lock = stopped_recording(path)?;
+    let (mut manifest, recorded, summary) = verified_recovery(path)?;
+    if recorded.had_processing_error {
+        return Err("cannot compare a capture with processing errors".into());
+    }
+    let Markets::Sports {
+        isolate_quote_history,
+        mean_reversion,
+        fair_value,
+        ..
+    } = &mut manifest.markets
+    else {
+        return Err("quote history comparison requires a sports capture".into());
+    };
+    if !mean_reversion.unwrap_or(!*fair_value) {
+        return Err("mean reversion was not enabled".into());
+    }
+    let original = *isolate_quote_history;
+    *isolate_quote_history = !original;
+    let alternative = replay_observed(
+        path,
+        &manifest,
+        ReplayMode::CompareQuoteHistory,
+        |_, _, _, _| {},
+    )?;
+    if let Some(summary) = &summary {
+        alternative.final_summary(summary)?;
+    }
+    let metrics = |run: &RecoveredRun| {
+        let snapshot = run.engine.snapshot();
+        serde_json::json!({
+            "fills": run.total_fills,
+            "net_pnl_usd": snapshot.total_pnl_usd,
+            "realized_pnl_usd": snapshot.realized_pnl_usd,
+            "unrealized_pnl_usd": snapshot.unrealized_pnl_usd,
+            "fees_usd": snapshot.total_fees_usd,
+            "open_positions": snapshot.positions.iter().filter(|p| p.quantity > 1e-9).count(),
+            "exposure_usd": snapshot.total_exposure_usd,
+        })
+    };
+    let (legacy, isolated) = if original {
+        (&alternative, &recorded)
+    } else {
+        (&recorded, &alternative)
+    };
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": 1, "run_id": manifest.run_id, "recorded_quote_isolation": original,
+        "verified_through_entry": recorded.entries, "final_summary_present": summary.is_some(),
+        "scope": "fixed_recorded_subscriptions_and_marks", "legacy": metrics(legacy),
+        "isolated": metrics(isolated),
+        "delta_mark_to_market_pnl_usd": isolated.engine.total_pnl_usd() - legacy.engine.total_pnl_usd()
+    }))?)
+}
+
 fn simulate(
     path: &Path,
     manifest: &Manifest,
@@ -685,7 +765,14 @@ impl RecoveredRun {
     }
 }
 
-pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
+pub(crate) fn stopped_recording(path: &Path) -> BundleResult<File> {
+    let lock = File::open(path.join("writer.lock"))?;
+    lock.try_lock_shared()
+        .map_err(|_| "the recorder is still active or its lock is unavailable")?;
+    Ok(lock)
+}
+
+fn verified_recovery(path: &Path) -> BundleResult<(Manifest, RecoveredRun, Option<Summary>)> {
     let manifest = read_manifest(path)?;
     let summary = read_summary(path)?;
     if summary
@@ -702,6 +789,11 @@ pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
             return Err("replay summary differs from recording".into());
         }
     }
+    Ok((manifest, recovered, summary))
+}
+
+pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
+    let (manifest, recovered, summary) = verified_recovery(path)?;
     let snapshot = recovered.engine.snapshot();
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "schema_version": 1,
@@ -710,6 +802,8 @@ pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
         "automatic_routing_resume": false,
         "final_summary_present": summary.is_some(),
         "verified_through_entry": recovered.entries,
+        "last_received_at_ms": recovered.latest_receipt_ms,
+        "processing_error_recorded": recovered.had_processing_error,
         "market_events": snapshot.events_processed,
         "fills": recovered.total_fills,
         "cash_usd": snapshot.cash_usd,
@@ -731,7 +825,7 @@ pub(crate) fn replay_with_game_updates(
     if expected.status != "completed" {
         return Err(format!("bundle session ended with status {:?}", expected.status).into());
     }
-    let run = replay_observed(path, manifest, true, observe)?;
+    let run = replay_observed(path, manifest, ReplayMode::Verify, observe)?;
     if run.had_processing_error || run.final_summary(&expected)? != expected {
         return Err("bundle has processing errors or differs from recorded accounting".into());
     }
@@ -743,15 +837,28 @@ fn replay_timeline(
     manifest: &Manifest,
     verify_recorded: bool,
 ) -> BundleResult<RecoveredRun> {
-    replay_observed(path, manifest, verify_recorded, |_, _, _, _| {})
+    let mode = if verify_recorded {
+        ReplayMode::Verify
+    } else {
+        ReplayMode::WithoutSportsbook
+    };
+    replay_observed(path, manifest, mode, |_, _, _, _| {})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayMode {
+    Verify,
+    WithoutSportsbook,
+    CompareQuoteHistory,
 }
 
 fn replay_observed(
     path: &Path,
     manifest: &Manifest,
-    verify_recorded: bool,
+    mode: ReplayMode,
     mut observe: impl FnMut(&EngineHandle, u64, i64, &[String]),
 ) -> BundleResult<RecoveredRun> {
+    let verify_recorded = mode == ReplayMode::Verify;
     let engine = manifest.engine()?;
     let mut entries = 0;
     let mut total_fills = 0;
@@ -840,7 +947,7 @@ fn replay_observed(
                         .latest_source_at_ms
                         .max(Some(quote.source_at_ms));
                 }
-                if verify_recorded {
+                if mode != ReplayMode::WithoutSportsbook {
                     engine.update_sportsbook_quotes(&quotes);
                     let matches = engine.usable_sportsbook_matches_at(received_at_ms);
                     prior_coverage.usable_matches += matches;

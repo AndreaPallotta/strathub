@@ -50,9 +50,17 @@ fn parse_string_or_array(value: Option<&Value>) -> Vec<String> {
 }
 
 fn final_binary_outcome(market: &Value, yes_token: &str, no_token: &str) -> Option<Outcome> {
+    if market["umaResolutionStatus"].as_str() != Some("resolved") {
+        return None;
+    }
+    closed_binary_prices(market, yes_token, no_token)
+}
+
+fn closed_binary_prices(market: &Value, yes_token: &str, no_token: &str) -> Option<Outcome> {
     if market["closed"].as_bool() != Some(true)
-        || market["umaResolutionStatus"].as_str() != Some("resolved")
         || yes_token == no_token
+        || yes_token.is_empty()
+        || no_token.is_empty()
     {
         return None;
     }
@@ -80,6 +88,56 @@ fn final_binary_outcome(market: &Value, yes_token: &str, no_token: &str) -> Opti
     } else {
         Outcome::No
     })
+}
+
+// Some sports results have no UMA status. Require an exact binary close in
+// Gamma and independent winner flags for both recorded tokens on the CLOB.
+fn corroborate_winner(
+    book: &Value,
+    condition: &str,
+    yes_token: &str,
+    no_token: &str,
+    expected: Outcome,
+) -> Option<Outcome> {
+    if book["condition_id"].as_str() != Some(condition)
+        || book["closed"].as_bool() != Some(true)
+        || book["accepting_orders"].as_bool() != Some(false)
+        || yes_token == no_token
+    {
+        return None;
+    }
+    let tokens = book["tokens"].as_array()?;
+    if tokens.len() != 2 {
+        return None;
+    }
+    let won =
+        |id: &str| tokens.iter().find(|t| t["token_id"].as_str() == Some(id))?["winner"].as_bool();
+    (won(yes_token)? == (expected == Outcome::Yes) && won(no_token)? == (expected == Outcome::No))
+        .then_some(expected)
+}
+
+#[test]
+fn sports_result_requires_closed_matching_condition_and_unambiguous_winner() {
+    let valid = serde_json::json!({"condition_id":"condition","closed":true,"accepting_orders":false,
+        "tokens":[{"token_id":"away","winner":true},{"token_id":"home","winner":false}]});
+    let check = |book: &Value| corroborate_winner(book, "condition", "home", "away", Outcome::No);
+    assert_eq!(check(&valid), Some(Outcome::No));
+    assert_eq!(
+        corroborate_winner(&valid, "condition", "home", "away", Outcome::Yes),
+        None
+    );
+    for (path, value) in [
+        ("/condition_id", serde_json::json!("different")),
+        ("/closed", serde_json::json!(false)),
+        ("/accepting_orders", serde_json::json!(true)),
+        ("/tokens/0/token_id", serde_json::json!("wrong")),
+        ("/tokens/1/winner", serde_json::json!(true)),
+        ("/tokens/0/winner", serde_json::json!(null)),
+    ] {
+        let mut invalid = valid.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert_eq!(check(&invalid), None, "{path}");
+    }
 }
 
 #[cfg(test)]
@@ -608,7 +666,26 @@ impl PolymarketClient {
                 "Polymarket settlement market mismatch".into(),
             ));
         }
-        Ok(final_binary_outcome(&market, yes_token, no_token))
+        if !market["umaResolutionStatus"].is_null() {
+            return Ok(final_binary_outcome(&market, yes_token, no_token));
+        }
+        let Some(expected) = closed_binary_prices(&market, yes_token, no_token) else {
+            return Ok(None);
+        };
+        let Some(condition) = market["conditionId"].as_str().filter(|condition| {
+            condition.len() == 66
+                && condition.starts_with("0x")
+                && condition[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        }) else {
+            return Ok(None);
+        };
+        let url = format!("{}/markets/{condition}", self.clob_url);
+        let body = get_text_with_retry(&self.http, Venue::Polymarket, &url, &self.retry).await?;
+        let book: Value =
+            serde_json::from_str(&body).map_err(|error| FeedError::Json(error.to_string()))?;
+        Ok(corroborate_winner(
+            &book, condition, yes_token, no_token, expected,
+        ))
     }
 
     pub async fn fetch_orderbook(

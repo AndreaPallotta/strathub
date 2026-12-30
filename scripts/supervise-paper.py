@@ -26,6 +26,10 @@ class _Timeline:
         self.offset = 0
         self.gaps = Counter()
         self.last_at_ms = None
+        self.last_book_at_ms = None
+        self.subscribed_since_ms = None
+        self.subscribed_games = 0
+        self.activity = None
 
     def refresh(self):
         try:
@@ -42,6 +46,27 @@ class _Timeline:
                 self.last_at_ms = row["received_at_ms"]
                 if row["type"] == "gap":
                     self.gaps[row["source"]] += 1
+                elif row["type"] == "markets_updated":
+                    if row["pairs"] and not self.subscribed_games:
+                        self.subscribed_since_ms = self.last_at_ms
+                    self.subscribed_games = len(row["pairs"])
+                elif row["type"] == "activity":
+                    self.activity = row["sample"]["status"]
+                elif row["type"] == "market" and row["event"]["kind"] == "order_book_snapshot":
+                    self.last_book_at_ms = max(self.last_book_at_ms or 0, self.last_at_ms)
+
+    def feed_status(self, now_ms):
+        silence = None
+        if self.subscribed_games:
+            since = max(self.last_book_at_ms or 0, self.subscribed_since_ms)
+            silence = max(0, now_ms - since)
+        return {
+            "subscribed_games": self.subscribed_games,
+            "latest_activity": self.activity,
+            "last_book_at_ms": self.last_book_at_ms,
+            "book_silence_ms": silence,
+            "book_outage": silence is not None and silence > 125_000,
+        }
 
 
 class _Supervisor:
@@ -72,6 +97,7 @@ class _Supervisor:
         self.state.update(
             phase=phase, heartbeat_at=datetime.now(timezone.utc).isoformat(),
             last_timeline_at_ms=self.timeline.last_at_ms,
+            market_data=self.timeline.feed_status(time.time_ns() // 1_000_000),
             feed_gaps=dict(self.timeline.gaps), timeline_bytes=self.timeline.offset,
             disk_bytes={"total": disk.total, "used": disk.used, "free": disk.free},
             **updates,
@@ -134,6 +160,7 @@ class _Supervisor:
                 _save_json(path, report)
                 if name == "audit":
                     self.state["recording_coverage"] = report.get("recording_coverage")
+                    self.state["market_data_coverage"] = report.get("market_data_coverage")
                     self.state["restart_count"] = report.get("restart_count")
                     self.state["completed_48h_with_restart"] = report.get("completed_48h_with_restart")
             self.state[name] = {
@@ -144,10 +171,11 @@ class _Supervisor:
             self.publish("validating")
             valid &= passed
         if valid and self.args.require_complete_coverage:
-            coverage = self.state.get("recording_coverage")
-            if not isinstance(coverage, dict) or coverage.get("status") != "covered":
-                self.publish("coverage_failed", error="Capture replayed but missed recording coverage")
-                return 1
+            for field in ("recording_coverage", "market_data_coverage"):
+                coverage = self.state.get(field)
+                if not isinstance(coverage, dict) or coverage.get("status") != "covered":
+                    self.publish("coverage_failed", error=f"Capture replayed but missed {field}")
+                    return 1
         if valid and self.args.rehearse_restart:
             if (not self.state.get("restart_count")
                     or (self.args.duration_minutes >= 2880

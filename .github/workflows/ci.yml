@@ -29,6 +29,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      - name: Test paper supervision and release checks
+        run: python3 -m unittest discover -s scripts/tests
+
   frontend-ui:
     name: Test & Build Frontend UI
     runs-on: ubuntu-latest

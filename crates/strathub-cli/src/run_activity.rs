@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use strathub_core::Venue;
 use strathub_engine::{EngineSnapshot, ExecutionReport};
 use strathub_feeds::{FeedEvent, Sport, SportsMarketPair};
@@ -36,7 +36,31 @@ impl Activity {
 pub(crate) struct ActivitySample {
     pub status: Activity,
     pub subscribed_games: usize,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unavailable_leagues: BTreeSet<Sport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_checked_at_ms: Option<i64>,
     pub strategies: BTreeMap<String, StrategyActivity>,
+}
+
+impl ActivitySample {
+    pub(crate) fn dashboard_label(&self) -> &'static str {
+        let has = |status| self.strategies.values().any(|s| s.status == status);
+        match self.status {
+            Activity::NoSignal if !self.unavailable_leagues.is_empty() => {
+                "No orders signaled · some leagues unavailable"
+            }
+            Activity::Routing
+                if !self.unavailable_leagues.is_empty() || has(Activity::FeedIssue) =>
+            {
+                "Paper order attempts recorded · some feeds unavailable"
+            }
+            Activity::FeedIssue if has(Activity::NoSignal) => {
+                "Some feeds unavailable · other strategies active"
+            }
+            _ => self.status.dashboard_label(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,12 +82,26 @@ pub(crate) struct StrategyActivity {
 pub(crate) struct RunActivity {
     quotes: BTreeMap<Venue, i64>,
     orders: BTreeMap<String, OrderActivity>,
-    discovery: Option<bool>,
+    unavailable_leagues: Option<BTreeSet<Sport>>,
+    discovery_checked_at_ms: Option<i64>,
 }
 
 impl RunActivity {
-    pub fn observe_discovery(&mut self, successful: bool) {
-        self.discovery = Some(successful);
+    pub fn observe_discovery(&mut self, unavailable: &BTreeSet<Sport>, now_ms: i64) {
+        self.unavailable_leagues = Some(unavailable.clone());
+        self.discovery_checked_at_ms = Some(now_ms);
+    }
+
+    fn no_game_status(&self, nfl_only: bool) -> Activity {
+        let Some(unavailable) = &self.unavailable_leagues else {
+            return Activity::Discovering;
+        };
+        // A failed scan leaves eligibility unknown only for strategies that use that league.
+        if unavailable.contains(&Sport::Nfl) || (!nfl_only && !unavailable.is_empty()) {
+            Activity::FeedIssue
+        } else {
+            Activity::NoEligibleGames
+        }
     }
 
     pub fn reset_quotes(&mut self) {
@@ -138,11 +176,6 @@ impl RunActivity {
                         })
                     })
         });
-        let no_game_status = match self.discovery {
-            Some(false) => Activity::FeedIssue,
-            Some(true) => Activity::NoEligibleGames,
-            None => Activity::Discovering,
-        };
         let strategies: BTreeMap<_, _> = snapshot
             .strategies
             .iter()
@@ -162,9 +195,11 @@ impl RunActivity {
                     || orders.manual_blocks > 0
                 {
                     Activity::ObserveOnly
+                } else if orders.feed_blocks > 0 {
+                    Activity::FeedIssue
                 } else if !has_games {
-                    no_game_status
-                } else if !healthy || strategy.routing_hold.is_some() || orders.feed_blocks > 0 {
+                    self.no_game_status(nfl)
+                } else if !healthy || strategy.routing_hold.is_some() {
                     Activity::FeedIssue
                 } else if orders.attempts > 0 {
                     Activity::Routing
@@ -204,6 +239,8 @@ impl RunActivity {
         ActivitySample {
             status,
             subscribed_games: games.len(),
+            unavailable_leagues: self.unavailable_leagues.clone().unwrap_or_default(),
+            discovery_checked_at_ms: self.discovery_checked_at_ms,
             strategies,
         }
     }
@@ -219,4 +256,34 @@ fn is_risk_rejection(reason: &str) -> bool {
     ]
     .into_iter()
     .any(|prefix| reason.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_college_scan_does_not_mark_idle_nfl_strategies_unhealthy() {
+        let mut activity = RunActivity::default();
+        assert_eq!(activity.no_game_status(true), Activity::Discovering);
+        activity.observe_discovery(&[Sport::NcaaBaseball].into(), 1);
+        assert_eq!(activity.no_game_status(true), Activity::NoEligibleGames);
+        assert_eq!(activity.no_game_status(false), Activity::FeedIssue);
+        activity.observe_discovery(&[Sport::Nfl].into(), 2);
+        assert_eq!(activity.no_game_status(true), Activity::FeedIssue);
+        activity.observe_discovery(&BTreeSet::new(), 3);
+        assert_eq!(activity.no_game_status(false), Activity::NoEligibleGames);
+    }
+
+    #[test]
+    fn old_samples_round_trip_and_partial_health_is_visible() {
+        let legacy = serde_json::json!({
+            "status":"feed_issue","subscribed_games":1,
+            "strategies":{"mm":{"status":"no_signal","hold_reason":null,
+            "orders":{"attempts":0,"feed_blocks":0,"manual_blocks":0,"risk_blocks":0}}}
+        });
+        let sample: ActivitySample = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(sample.dashboard_label().contains("other strategies active"));
+        assert_eq!(serde_json::to_value(sample).unwrap(), legacy);
+    }
 }

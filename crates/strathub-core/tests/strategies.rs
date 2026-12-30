@@ -157,6 +157,36 @@ fn cross_venue_arb_respects_fees_slippage_caps_expiry_and_kill_switch() {
 }
 
 #[test]
+fn quote_history_only_survives_continuous_subscriptions_to_the_same_outcome() {
+    let ledger = AccountLedger::new(1_000.0, 500.0).unwrap();
+    let c = ctx(&ledger, 0, false, FeeSchedule::Zero, FeeSchedule::Zero);
+    let mut strategy = MeanReversionMmStrategy::new("mm", Default::default()).unwrap();
+    let initial = ob(Venue::Polymarket, "swapped", 85, 87, 5.0);
+    let opposite = ob(Venue::Polymarket, "swapped", 13, 15, 5.0);
+    let steady = ob(Venue::Kalshi, "retained", 50, 52, 5.0);
+    strategy.on_tick(&c, &initial);
+    strategy.on_tick(&c, &steady);
+    let mut original = strategy.clone().with_legacy_quote_history();
+    for model in [&mut strategy, &mut original] {
+        model.on_market_rotation(&[(Venue::Kalshi, "retained")]);
+        assert!(model
+            .ema_for(Venue::Kalshi, "retained", Outcome::Yes)
+            .is_some());
+    }
+    assert!(strategy.on_tick(&c, &opposite).is_empty());
+    assert_eq!(original.on_tick(&c, &opposite).len(), 1);
+    strategy.on_feed_reset();
+    assert_eq!(
+        strategy.ema_for(Venue::Kalshi, "retained", Outcome::Yes),
+        None
+    );
+    assert_eq!(
+        strategy.ema_for(Venue::Polymarket, "swapped", Outcome::Yes),
+        None
+    );
+}
+
+#[test]
 fn mean_reversion_mm_handles_skew_spread_limit_and_kill_switch_exits() {
     let params = StrategyParams::new()
         .with_param("ema_alpha", 0.5)

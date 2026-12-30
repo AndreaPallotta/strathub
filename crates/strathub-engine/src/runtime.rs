@@ -530,8 +530,15 @@ impl EngineHandle {
         for strategy in inner.nfl_strategies.values_mut() {
             strategy.clear_pending();
         }
+        // The same Polymarket ID can represent the opposite YES team after
+        // matching a different Kalshi listing. Compare the full pair first.
+        let retained: Vec<_> = pairs
+            .iter()
+            .filter(|pair| old_games.iter().any(|game| &game.pair == *pair))
+            .flat_map(|pair| pair.venue_markets())
+            .collect();
         for registration in inner.strategies.values_mut() {
-            registration.strategy.on_feed_reset();
+            registration.strategy.on_market_rotation(&retained);
         }
         inner.tracked_games = pairs
             .into_iter()

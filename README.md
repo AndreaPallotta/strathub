@@ -483,6 +483,28 @@ activity, including discovery with no eligible games, feed holds, risk blocks,
 and fresh data with no order attempts. Individual order attempts and outcomes
 are recorded in the bundle timeline.
 
+After an unclean stop, audit the existing recording without restarting it.
+
+```sh
+strathub audit-run --allow-interrupted PATH_TO_BUNDLE
+strathub compare-quote-history PATH_TO_BUNDLE
+strathub review-settlements PATH_TO_BUNDLE
+```
+
+The first two commands work offline. An interrupted audit verifies the saved
+entries and cannot qualify a 48-hour run. The comparison replays the same
+subscriptions, books and recorded settlements with both mean-reversion
+policies. New runs reset price history on restart and when the mapping between
+the venue and team changes. The comparison cannot reconstruct unsubscribed
+quotes or trades that might have occurred during a feed outage.
+
+`review-settlements` uses public venue reads to project what holding the open
+paper positions through resolution would have paid. The original marks and
+the later results stay separate. It checks the Polymarket tokens held since
+the most recent entry from flat. A conflicting mapping during a holding or
+an unconfirmed result leaves the total unknown. None of these commands
+change the recording.
+
 New shadow sessions cap deployed capital at $100 per venue market and $200 per
 verified event in sports discovery. Use `--max-market-exposure-usd` and
 `--max-event-exposure-usd` to set tighter caps. These budgets use gross open cost
@@ -567,8 +589,14 @@ python3 scripts/supervise-paper.py --binary ./target/debug/strathub \
   --run-dir data/shadow/runner-20261223 --duration-minutes 2880
 ```
 
-Add `--require-complete-coverage` to fail the supervisor's final status when a
-bundle replays successfully but the audit finds a recording gap.
+Add `--require-complete-coverage` to fail the final check for gaps in the
+recording or a sustained market-data outage. `status.json` includes the last
+book receipt and current silence in `market_data`. The final audit tracks
+recording gaps over 15 seconds separately from periods over 125 seconds
+without any fresh book while subscribed, or without a successful discovery
+scan while idle. The latter threshold allows one missed minute-long scan
+and five seconds of jitter. Individual venue and league errors remain visible
+even when other feeds stay healthy. These cutoffs do not relax trading limits.
 
 For a persistent systemd user service, enable lingering for the runner account
 with `loginctl enable-linger`. Save the following as

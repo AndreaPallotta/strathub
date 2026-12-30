@@ -125,6 +125,10 @@ pub trait Strategy: Send {
     fn on_start(&mut self) {}
     /// Discards transient quote caches when a paper session reconnects.
     fn on_feed_reset(&mut self) {}
+    /// Only markets with an unchanged event and outcome mapping are retained.
+    fn on_market_rotation(&mut self, _retained: &[(Venue, &str)]) {
+        self.on_feed_reset();
+    }
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, book: &OrderBook) -> Vec<OrderIntent>;
     fn on_fill(&mut self, _fill: &Fill) {}
     fn on_settle(&mut self, _record: &SettlementRecord) {}

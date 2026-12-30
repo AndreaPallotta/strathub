@@ -3,6 +3,7 @@ use crate::shadow_bundle::{read_manifest, read_summary, recover_run, timeline, E
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 use strathub_feeds::FeedEvent;
+mod input_coverage;
 
 pub(crate) const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 // Allow scheduler jitter and a missed heartbeat without declaring a recording gap.
@@ -58,13 +59,45 @@ pub(crate) fn audit(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     Ok(serde_json::to_string_pretty(&report(path, |_| {})?)?)
 }
 
+pub(crate) fn audit_stopped(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let _lock = crate::shadow_bundle::stopped_recording(path)?;
+    Ok(serde_json::to_string_pretty(&audit_entries(
+        path,
+        true,
+        |_| {},
+    )?)?)
+}
+
 pub(crate) fn report(
     path: &Path,
+    observe: impl FnMut(&Entry),
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    audit_entries(path, false, observe)
+}
+
+fn audit_entries(
+    path: &Path,
+    allow_interrupted: bool,
     mut observe: impl FnMut(&Entry),
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let manifest = read_manifest(path)?;
-    let summary = read_summary(path)?.ok_or("audit-run requires a completed bundle")?;
+    let summary = read_summary(path)?;
+    if summary.is_none() && !allow_interrupted {
+        return Err(
+            "audit-run requires a final summary. Use --allow-interrupted on a stopped capture."
+                .into(),
+        );
+    }
     let accounting: serde_json::Value = serde_json::from_str(&recover_run(path)?)?;
+    let (session_status, end_ms) = match &summary {
+        Some(summary) => (summary.status.as_str(), summary.finished_at_ms),
+        None => (
+            "interrupted",
+            accounting["last_received_at_ms"]
+                .as_i64()
+                .unwrap_or(manifest.started_at_ms),
+        ),
+    };
     let mut quotes = BTreeMap::<_, (QuoteActivity, std::collections::BTreeSet<_>)>::new();
     let mut routes = BTreeMap::<String, RoutingActivity>::new();
     let mut gaps = BTreeMap::<String, u64>::new();
@@ -80,13 +113,15 @@ pub(crate) fn report(
         .started_at_ms
         .saturating_add(i64::try_from(manifest.duration_ms).unwrap_or(i64::MAX));
     let mut post_deadline_market_events = 0_u64;
-    let coverage_end_ms = deadline_ms.min(summary.finished_at_ms);
+    let coverage_end_ms = deadline_ms.min(end_ms);
     let mut coverage = RecordingCoverage::new(manifest.started_at_ms);
+    let mut inputs = input_coverage::InputCoverage::new(&manifest);
     for entry in timeline(path)? {
         let entry = entry?;
         observe(&entry);
         if entry.received_at_ms <= coverage_end_ms {
             coverage.observe(entry.received_at_ms);
+            inputs.observe(&entry);
         }
         match entry.event {
             Event::Gap { source } => *gaps.entry(source).or_default() += 1,
@@ -143,7 +178,7 @@ pub(crate) fn report(
             activity.instruments = instruments.len();
             activity.age_at_end_ms = activity
                 .last_received_at_ms
-                .map(|last| summary.finished_at_ms.saturating_sub(last).max(0));
+                .map(|last| end_ms.saturating_sub(last).max(0));
             (venue, activity)
         })
         .collect();
@@ -164,10 +199,7 @@ pub(crate) fn report(
     } else {
         "quotes_received_no_order_attempts"
     };
-    let elapsed_ms = summary
-        .finished_at_ms
-        .saturating_sub(manifest.started_at_ms)
-        .max(0);
+    let elapsed_ms = end_ms.saturating_sub(manifest.started_at_ms).max(0);
     let restart_count = gaps.get("process_restart").copied().unwrap_or_default();
     let last_clock = coverage
         .last_recorded_at_ms
@@ -179,15 +211,20 @@ pub(crate) fn report(
         "recording_gaps"
     } else if coverage.last_recorded_at_ms.is_none() {
         "no_recorded_observations"
-    } else if summary.finished_at_ms < deadline_ms {
+    } else if summary.is_none() {
+        "not_finalized"
+    } else if end_ms < deadline_ms {
         "ended_before_deadline"
     } else {
         "covered"
     };
+    let input_coverage = inputs.finish(coverage_end_ms);
     Ok(serde_json::json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
-        "session_status": summary.status,
+        "session_status": session_status,
+        "final_summary_present": summary.is_some(),
+        "market_data_coverage": input_coverage,
         "activity": activity,
         "quotes_by_venue": quotes,
         "feed_gap_events_by_source": gaps,
@@ -211,10 +248,12 @@ pub(crate) fn report(
         },
         "restart_count": restart_count,
         "post_deadline_market_events": post_deadline_market_events,
-        "completed_48h_with_restart": summary.status == "completed"
+        "completed_48h_with_restart": session_status == "completed"
             && post_deadline_market_events == 0
             && manifest.duration_ms >= 48 * 60 * 60 * 1_000
             && coverage_status == "covered"
+            && input_coverage["status"] == "covered"
+            && accounting["processing_error_recorded"] == false
             && restart_count > 0,
         "reconstructed_account": accounting,
     }))

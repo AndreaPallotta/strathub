@@ -516,8 +516,13 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Verify a completed bundle and summarize market, routing, and accounting evidence.
-    AuditRun { path: PathBuf },
+    /// Verify a bundle and summarize market, routing, and accounting evidence.
+    AuditRun {
+        path: PathBuf,
+        /// Audit recorded entries of an unfinished, stopped session. Never certify completion.
+        #[arg(long)]
+        allow_interrupted: bool,
+    },
     /// Audit verified NCAA subscriptions, quote health, fills and settlement observations.
     AuditNcaaRun { path: PathBuf },
     /// Summarize coverage across replay-verified NCAA paper bundles.
@@ -587,6 +592,10 @@ enum Command {
     },
     /// Reconstruct offline paper positions from an interrupted run bundle.
     RecoverRun { path: PathBuf },
+    /// Check open paper positions against public venue results without changing the recording.
+    ReviewSettlements { path: PathBuf },
+    /// Compare mean-reversion price history across subscription changes on a fixed paper timeline.
+    CompareQuoteHistory { path: PathBuf },
     /// Inspect a legacy market-data recording.
     InspectDataset {
         /// Path to recorded dataset file
@@ -944,6 +953,7 @@ async fn run_shadow(
                 max_games,
             }),
             nfl_venue_local_exits: true,
+            isolate_quote_history: true,
             fair_value: nfl_fair_value,
             paper_fills: nfl_paper_fills,
             mean_reversion,
@@ -1186,7 +1196,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     let manual_pair = matches!(manifest.markets, Markets::Manual { .. });
     let mut activity = run_activity::RunActivity::default();
     if rolling.is_none() {
-        activity.observe_discovery(true);
+        activity.observe_discovery(&BTreeSet::new(), now_ms);
     }
     let mut stop_reason = "completed";
     let mut simulated_fills = fills;
@@ -1220,7 +1230,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 bundle.append(received_at_ms, BundleEvent::FeedHealth).map_err(|e| e.to_string())?;
                 engine.check_shadow_feed_health_at(received_at_ms);
                 let sample = activity.sample(&engine.snapshot(), &active, manual_pair, received_at_ms);
-                let label = sample.status.dashboard_label();
+                let label = sample.dashboard_label();
                 bundle.append(received_at_ms, BundleEvent::Activity { sample }).map_err(|e| e.to_string())?;
                 engine.publish_shadow_activity(label);
                 if let Some(sample) = engine.sample_shadow_exit_at(received_at_ms) {
@@ -1239,7 +1249,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
             Some(mut update) = discovery_rx.recv(), if rolling.is_some() => {
                 if deadline.elapsed() { break; }
                 let now = chrono::Utc::now().timestamp_millis();
-                activity.observe_discovery(update.unavailable.is_empty());
+                activity.observe_discovery(&update.unavailable, now);
                 for sport in &update.unavailable {
                     bundle.append(now, BundleEvent::Gap { source: format!("discovery_{sport:?}").to_ascii_lowercase() })
                         .map_err(|error| error.to_string())?;
@@ -2150,7 +2160,15 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             scorecard,
         }) => run_review::export(&path, compare_run.as_deref(), scorecard.as_deref())
             .map_err(|e| e.to_string()),
-        Some(Command::AuditRun { path }) => run_audit::audit(&path).map_err(|e| e.to_string()),
+        Some(Command::AuditRun {
+            path,
+            allow_interrupted,
+        }) => if allow_interrupted {
+            run_audit::audit_stopped(&path)
+        } else {
+            run_audit::audit(&path)
+        }
+        .map_err(|e| e.to_string()),
         Some(Command::BenchmarkCrossVenue {
             path,
             compare_run,
@@ -2194,6 +2212,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::ResumeShadow { path, view }) => resume_shadow(path, view).await,
         Some(Command::RecoverRun { path }) => {
             shadow_bundle::recover_run(&path).map_err(|error| error.to_string())
+        }
+        Some(Command::ReviewSettlements { path }) => shadow_bundle::review_settlements(&path)
+            .await
+            .map_err(|err| err.to_string()),
+        Some(Command::CompareQuoteHistory { path }) => {
+            shadow_bundle::compare_quote_history(&path).map_err(|err| err.to_string())
         }
         Some(Command::InspectDataset { path }) => format_dataset_summary(&path),
         Some(Command::Fetch {

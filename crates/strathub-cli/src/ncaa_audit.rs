@@ -314,6 +314,7 @@ fn audit_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Err
         "started_at_ms": manifest.started_at_ms,
         "status": audit["session_status"],
         "recording_coverage": audit["recording_coverage"]["status"],
+        "market_data_coverage": audit["market_data_coverage"]["status"],
         "replay_verified": true,
         "activity": audit["activity"],
         "quotes_exclude_markets_never_subscribed": true,
@@ -353,6 +354,7 @@ pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Er
                     "started_at_ms": audit["started_at_ms"],
                     "session_status": audit["status"],
                     "recording_coverage": audit["recording_coverage"],
+                    "market_data_coverage": audit["market_data_coverage"],
                     "result": result,
                 }))
             })
@@ -360,6 +362,7 @@ pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Er
         let position_settlement_observed = observations.iter().any(|row| {
             row["session_status"] == "completed"
                 && row["recording_coverage"] == "covered"
+                && row["market_data_coverage"] == "covered"
                 && row["result"] == "fill_and_settlement_observations"
         });
         if !position_settlement_observed {

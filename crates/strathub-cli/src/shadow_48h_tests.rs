@@ -71,7 +71,7 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
     let first = pair("first", start + 30_000)?;
     let active = vec![first.clone()];
     let mut activity = RunActivity::default();
-    activity.observe_discovery(true);
+    activity.observe_discovery(&Default::default(), start);
     writer.append(start, Event::FeedHealth)?;
     engine.check_shadow_feed_health_at(start);
     let sample = activity.sample(&engine.snapshot(), &[], false, start);
@@ -114,11 +114,37 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
 
     writer.append(start + 302, Event::SportsbookQuotaExhausted)?;
     engine.stop_sportsbook_for_quota();
+    let fresh_book = |market: &str, now| -> BundleResult<_> {
+        Ok(FeedEvent::OrderBookSnapshot(OrderBook::new(
+            Venue::Kalshi,
+            market,
+            Outcome::Yes,
+            now,
+            vec![PriceLevel::new(Price::new(0.48)?, 20.0)?],
+            vec![PriceLevel::new(Price::new(0.52)?, 20.0)?],
+        )?))
+    };
     for now in (start + 10_000..midnight).step_by(10_000) {
         writer.append(now, Event::FeedHealth)?;
         engine.check_shadow_feed_health_at(now);
+        if (now - start) % 60_000 == 0 {
+            append_market(
+                &mut writer,
+                &engine,
+                fresh_book("first", now)?,
+                now,
+                &mut activity,
+            )?;
+        }
     }
+    assert!(crate::run_audit::audit_stopped(&bundle_path).is_err());
     drop(writer);
+    assert!(crate::run_audit::audit(&bundle_path).is_err());
+    let interrupted: Value = serde_json::from_str(&crate::run_audit::audit_stopped(&bundle_path)?)?;
+    assert_eq!(interrupted["session_status"], "interrupted");
+    assert_eq!(interrupted["completed_48h_with_restart"], false);
+    assert_eq!(interrupted["recording_coverage"]["status"], "not_finalized");
+    assert!(!bundle_path.join("summary.json").exists());
     let (mut writer, _, engine, fill_count) = BundleWriter::resume(&bundle_path)?;
     assert!(engine.sportsbook_quota_exhausted());
     assert_eq!(fill_count, 1);
@@ -144,12 +170,22 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
     for now in (midnight + 10_000..end).step_by(10_000) {
         writer.append(now, Event::FeedHealth)?;
         engine.check_shadow_feed_health_at(now);
+        if (now - midnight) % 60_000 == 0 {
+            append_market(
+                &mut writer,
+                &engine,
+                fresh_book("second", now)?,
+                now,
+                &mut activity,
+            )?;
+        }
     }
     engine.finish_shadow_session_at("completed", end);
     let bundle = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
     let audit: Value = serde_json::from_str(&crate::run_audit::audit(&bundle)?)?;
     assert_eq!(audit["completed_48h_with_restart"], true);
     assert_eq!(audit["recording_coverage"]["status"], "covered");
+    assert_eq!(audit["market_data_coverage"]["status"], "covered");
     assert_eq!(audit["recording_coverage"]["trailing_gap_ms"], 10_000);
     assert_eq!(audit["post_deadline_market_events"], 0);
     assert_eq!(audit["restart_count"], 1);
