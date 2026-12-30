@@ -176,7 +176,7 @@ fn exposures(ledger: &AccountLedger) -> (BTreeMap<MarketKey, Exposure>, BTreeMap
 }
 
 fn ratio(value: f64, base: f64) -> Option<f64> {
-    (base > 1e-9).then(|| value / base)
+    (base > 1e-9).then_some(value / base)
 }
 
 pub(super) fn export(path: &Path) -> BundleResult<String> {
