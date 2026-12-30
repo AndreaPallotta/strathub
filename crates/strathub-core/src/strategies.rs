@@ -2,7 +2,7 @@ use crate::error::CoreError;
 use crate::fees::LiquidityRole;
 use crate::ledger::SettlementRecord;
 use crate::strategy::{ParamSpec, Strategy, StrategyContext, StrategyParams};
-use crate::types::{Fill, OrderBook, OrderIntent, OrderSide, Outcome, Venue};
+use crate::types::{Fill, OrderBook, OrderIntent, OrderSide, Outcome, Price, Venue};
 use std::collections::BTreeMap;
 
 /// Cross-venue binary arbitrage strategy matching YES on one venue with NO on the other.
@@ -313,6 +313,108 @@ impl MeanReversionMmStrategy {
     pub fn settlements_seen(&self) -> u64 {
         self.settlements_seen
     }
+
+    /// Evaluates the same reservation price at the limit of a post-only entry.
+    /// The caller must enforce post-only routing and recheck the executable book.
+    pub fn on_passive_entry_tick(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        book: &OrderBook,
+        limit: Price,
+    ) -> Vec<OrderIntent> {
+        self.evaluate_tick(ctx, book, Some(limit))
+    }
+
+    fn evaluate_tick(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        book: &OrderBook,
+        passive_limit: Option<Price>,
+    ) -> Vec<OrderIntent> {
+        let (Some(best_bid), Some(best_ask), Some(mid), Some(spread)) = (
+            book.best_bid(),
+            book.best_ask(),
+            book.mid_price(),
+            book.spread(),
+        ) else {
+            return Vec::new();
+        };
+
+        let alpha = self.params.get("ema_alpha", 0.25);
+        let min_edge = self.params.get("min_edge", 0.02);
+        let skew = self.params.get("inventory_skew", 0.002);
+        let max_inv = self.params.get("max_inventory", 30.0);
+        let max_spread = self.params.get("max_spread", 0.10);
+        let order_size = self.params.get("order_size", 5.0);
+
+        let key = (book.venue, book.market_id.clone(), book.outcome);
+        let mid_v = mid.value();
+        let Some(&prior_ema) = self.ema_by_market.get(&key) else {
+            self.ema_by_market.insert(key, mid_v);
+            return Vec::new();
+        };
+
+        let mut intents = Vec::new();
+        if spread <= max_spread + 1e-12 {
+            let held = ctx.held_quantity(&self.id, book.venue, &book.market_id, book.outcome);
+            let reservation = (prior_ema - held * skew).clamp(0.01, 0.99);
+            let fee_sched = ctx.fee_for(book.venue);
+
+            if held > 1e-9 && passive_limit.is_none() {
+                let sell_qty = order_size.min(held).min(best_bid.size);
+                if sell_qty > 1e-9 {
+                    let fee_per_u =
+                        fee_sched.calculate_fee(LiquidityRole::Taker, best_bid.price, sell_qty)
+                            / sell_qty;
+                    let edge = best_bid.price.value() - reservation - fee_per_u;
+                    if edge >= min_edge {
+                        if let Ok(intent) = OrderIntent::new(
+                            &self.id,
+                            book.venue,
+                            &book.market_id,
+                            book.outcome,
+                            OrderSide::Sell,
+                            sell_qty,
+                            Some(best_bid.price),
+                            format!("mm sell edge={edge:.4} res={reservation:.4}"),
+                        ) {
+                            intents.push(intent);
+                        }
+                    }
+                }
+            }
+
+            if !ctx.kill_switch_triggered && held + 1e-9 < max_inv {
+                let (price, depth, role) = match passive_limit {
+                    Some(limit) => (limit, best_bid.size, LiquidityRole::Maker),
+                    None => (best_ask.price, best_ask.size, LiquidityRole::Taker),
+                };
+                let buy_qty = order_size.min(max_inv - held).min(depth);
+                if buy_qty > 1e-9 && (passive_limit.is_none() || price < best_ask.price) {
+                    let fee_per_u = fee_sched.calculate_fee(role, price, buy_qty) / buy_qty;
+                    let edge = reservation - price.value() - fee_per_u;
+                    if edge >= min_edge {
+                        if let Ok(intent) = OrderIntent::new(
+                            &self.id,
+                            book.venue,
+                            &book.market_id,
+                            book.outcome,
+                            OrderSide::Buy,
+                            buy_qty,
+                            Some(price),
+                            format!("mm buy edge={edge:.4} res={reservation:.4}"),
+                        ) {
+                            intents.push(intent);
+                        }
+                    }
+                }
+            }
+        }
+
+        let next_ema = alpha * mid_v + (1.0 - alpha) * prior_ema;
+        self.ema_by_market.insert(key, next_ema);
+        intents
+    }
 }
 
 impl Strategy for MeanReversionMmStrategy {
@@ -388,87 +490,7 @@ impl Strategy for MeanReversionMmStrategy {
     }
 
     fn on_tick(&mut self, ctx: &StrategyContext<'_>, book: &OrderBook) -> Vec<OrderIntent> {
-        let (Some(best_bid), Some(best_ask), Some(mid), Some(spread)) = (
-            book.best_bid(),
-            book.best_ask(),
-            book.mid_price(),
-            book.spread(),
-        ) else {
-            return Vec::new();
-        };
-
-        let alpha = self.params.get("ema_alpha", 0.25);
-        let min_edge = self.params.get("min_edge", 0.02);
-        let skew = self.params.get("inventory_skew", 0.002);
-        let max_inv = self.params.get("max_inventory", 30.0);
-        let max_spread = self.params.get("max_spread", 0.10);
-        let order_size = self.params.get("order_size", 5.0);
-
-        let key = (book.venue, book.market_id.clone(), book.outcome);
-        let mid_v = mid.value();
-        let Some(&prior_ema) = self.ema_by_market.get(&key) else {
-            self.ema_by_market.insert(key, mid_v);
-            return Vec::new();
-        };
-
-        let mut intents = Vec::new();
-        if spread <= max_spread + 1e-12 {
-            let held = ctx.held_quantity(&self.id, book.venue, &book.market_id, book.outcome);
-            let reservation = (prior_ema - held * skew).clamp(0.01, 0.99);
-            let fee_sched = ctx.fee_for(book.venue);
-
-            if held > 1e-9 {
-                let sell_qty = order_size.min(held).min(best_bid.size);
-                if sell_qty > 1e-9 {
-                    let fee_per_u =
-                        fee_sched.calculate_fee(LiquidityRole::Taker, best_bid.price, sell_qty)
-                            / sell_qty;
-                    let edge = best_bid.price.value() - reservation - fee_per_u;
-                    if edge >= min_edge {
-                        if let Ok(intent) = OrderIntent::new(
-                            &self.id,
-                            book.venue,
-                            &book.market_id,
-                            book.outcome,
-                            OrderSide::Sell,
-                            sell_qty,
-                            Some(best_bid.price),
-                            format!("mm sell edge={edge:.4} res={reservation:.4}"),
-                        ) {
-                            intents.push(intent);
-                        }
-                    }
-                }
-            }
-
-            if !ctx.kill_switch_triggered && held + 1e-9 < max_inv {
-                let buy_qty = order_size.min(max_inv - held).min(best_ask.size);
-                if buy_qty > 1e-9 {
-                    let fee_per_u =
-                        fee_sched.calculate_fee(LiquidityRole::Taker, best_ask.price, buy_qty)
-                            / buy_qty;
-                    let edge = reservation - best_ask.price.value() - fee_per_u;
-                    if edge >= min_edge {
-                        if let Ok(intent) = OrderIntent::new(
-                            &self.id,
-                            book.venue,
-                            &book.market_id,
-                            book.outcome,
-                            OrderSide::Buy,
-                            buy_qty,
-                            Some(best_ask.price),
-                            format!("mm buy edge={edge:.4} res={reservation:.4}"),
-                        ) {
-                            intents.push(intent);
-                        }
-                    }
-                }
-            }
-        }
-
-        let next_ema = alpha * mid_v + (1.0 - alpha) * prior_ema;
-        self.ema_by_market.insert(key, next_ema);
-        intents
+        self.evaluate_tick(ctx, book, None)
     }
 
     fn on_fill(&mut self, _fill: &Fill) {
