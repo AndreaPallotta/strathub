@@ -303,8 +303,8 @@ enum Command {
         ticker: String,
         #[arg(long)]
         journal: PathBuf,
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(2..=60))]
-        samples: u8,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(2..=900))]
+        samples: u16,
         /// Allow one guarded demo submission if the strategy produces an eligible signal.
         #[arg(long, requires = "max_bid_cents")]
         confirm_demo: bool,
