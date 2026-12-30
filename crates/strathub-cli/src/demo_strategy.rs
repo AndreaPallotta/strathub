@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 use strathub_core::{
     AccountLedger, FeeSchedule, MeanReversionMmStrategy, OrderBook, OrderIntent, OrderSide,
-    Outcome, Strategy, StrategyContext, StrategyParams, Venue,
+    Outcome, Price, Strategy, StrategyContext, StrategyParams, Venue,
 };
 use strathub_feeds::{
     kalshi_demo::{DemoMarketIdentity, KalshiDemoMarketData},
@@ -13,6 +13,7 @@ use strathub_feeds::{
 
 const STRATEGY: &str = "mean_reversion_mm";
 const MAX_QUOTE_AGE_MS: i64 = 5_000;
+const PASSIVE_JOURNAL_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -44,18 +45,20 @@ struct Decision {
 }
 
 struct Evaluation {
+    version: u32,
     strategy: MeanReversionMmStrategy,
     ledger: AccountLedger,
     max_bid_cents: Option<u8>,
 }
 
 impl Evaluation {
-    fn new(max_bid_cents: Option<u8>) -> Result<Self, String> {
+    fn new(version: u32, max_bid_cents: Option<u8>) -> Result<Self, String> {
         if max_bid_cents.is_some_and(|cap| !(1..=99).contains(&cap)) {
             return Err("Demo approval cap must be between 1 and 99 cents".into());
         }
         let params = StrategyParams::new().with_param("order_size", 1.0);
         Ok(Self {
+            version,
             strategy: MeanReversionMmStrategy::new(STRATEGY, params)
                 .map_err(|error| error.to_string())?,
             // This runner only handles one entry from a flat account. All
@@ -97,10 +100,19 @@ impl Evaluation {
             fee_kalshi: FeeSchedule::kalshi_default(),
             fee_polymarket: FeeSchedule::polymarket_default(),
         };
-        let Some(intent) = self.strategy.on_tick(&context, book).into_iter().next() else {
+        let passive_cents = (bid.price.value() * 100.0 + 1e-8).floor() as u8;
+        let intents = if self.version == 1 {
+            self.strategy.on_tick(&context, book)
+        } else {
+            if !(1..=99).contains(&passive_cents) {
+                return reject("invalid passive YES price");
+            }
+            let limit = Price::from_cents(passive_cents).expect("validated whole-cent price");
+            self.strategy.on_passive_entry_tick(&context, book, limit)
+        };
+        let Some(intent) = intents.into_iter().next() else {
             return reject("strategy produced no signal");
         };
-        let passive_cents = (bid.price.value() * 100.0 + 1e-8).floor() as u8;
         let supported = intent.strategy_id == STRATEGY
             && intent.venue == Venue::Kalshi
             && intent.market_id == ticker
@@ -148,11 +160,11 @@ fn league_for(ticker: &str) -> Result<Sport, String> {
 pub(crate) async fn run(
     ticker: &str,
     path: &Path,
-    count: u8,
+    count: u16,
     max_bid_cents: Option<u8>,
 ) -> Result<String, String> {
     let league = league_for(ticker)?;
-    let mut evaluator = Evaluation::new(max_bid_cents)?;
+    let mut evaluator = Evaluation::new(PASSIVE_JOURNAL_VERSION, max_bid_cents)?;
     if path.try_exists().map_err(|error| error.to_string())? {
         return Err("Demo signal journal already exists. Use replay to inspect it.".into());
     }
@@ -180,7 +192,7 @@ pub(crate) async fn run(
         std::process::id()
     );
     let mut journal = Journal {
-        version: 1,
+        version: PASSIVE_JOURNAL_VERSION,
         session_id,
         strategy: STRATEGY.into(),
         league,
@@ -260,7 +272,7 @@ fn summary(journal: &Journal) -> Result<String, String> {
 pub(crate) fn replay(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let journal: Journal = serde_json::from_reader(file).map_err(|error| error.to_string())?;
-    if journal.version != 1
+    if !matches!(journal.version, 1 | PASSIVE_JOURNAL_VERSION)
         || journal.strategy != STRATEGY
         || league_for(&journal.ticker)? != journal.league
     {
@@ -273,7 +285,7 @@ pub(crate) fn replay(path: &Path) -> Result<String, String> {
     {
         return Err("Demo journal market identity does not match the recorded winner".into());
     }
-    let mut evaluator = Evaluation::new(journal.max_bid_cents)?;
+    let mut evaluator = Evaluation::new(journal.version, journal.max_bid_cents)?;
     for (index, sample) in journal.samples.iter().enumerate() {
         let actual = evaluator.evaluate(
             &sample.book,
@@ -327,8 +339,36 @@ mod tests {
     }
 
     #[test]
+    fn passive_price_uses_maker_edge_while_legacy_replay_uses_taker_edge() {
+        let mut passive = Evaluation::new(PASSIVE_JOURNAL_VERSION, Some(50)).unwrap();
+        let mut legacy = Evaluation::new(1, Some(50)).unwrap();
+        for evaluator in [&mut passive, &mut legacy] {
+            let seed = evaluator.evaluate(&book(0.54, 0.56, 100), TICKER, 100, "seed".into());
+            assert_eq!(seed.bid_cents, None);
+        }
+        let quote = book(0.51, 0.54, 101);
+        let decision = passive.evaluate(&quote, TICKER, 101, "candidate".into());
+        assert!(decision.intent.is_some());
+        assert_eq!(decision.bid_cents, None);
+        assert_eq!(decision.reason, "passive demo bid exceeds approved cap");
+        passive.max_bid_cents = Some(51);
+        let decision = passive.evaluate(&book(0.50, 0.54, 102), TICKER, 102, "next".into());
+        assert_eq!(decision.bid_cents, Some(50));
+        assert_eq!(
+            decision.intent.unwrap().limit_price,
+            Some(Price::from_cents(50).unwrap())
+        );
+        assert_eq!(
+            legacy
+                .evaluate(&quote, TICKER, 101, "candidate".into())
+                .intent,
+            None
+        );
+    }
+
+    #[test]
     fn fresh_mean_reversion_signal_uses_passive_bid_and_replays() {
-        let mut evaluator = Evaluation::new(None).unwrap();
+        let mut evaluator = Evaluation::new(1, None).unwrap();
         let mut journal = Journal {
             version: 1,
             session_id: "fixture".into(),
@@ -372,7 +412,7 @@ mod tests {
         assert!(write_new_json(&path, &journal).is_ok());
         assert!(replay(&path).unwrap_err().contains("differs at sample 3"));
         std::fs::remove_file(&path).unwrap();
-        let mut evaluator = Evaluation::new(journal.max_bid_cents).unwrap();
+        let mut evaluator = Evaluation::new(journal.version, journal.max_bid_cents).unwrap();
         for (index, sample) in journal.samples.iter_mut().enumerate() {
             sample.decision = evaluator.evaluate(
                 &sample.book,

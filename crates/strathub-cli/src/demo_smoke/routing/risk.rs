@@ -1,6 +1,7 @@
 use super::{Evidence, Intent, RouteMeta, Terminal};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::BTreeMap;
+use strathub_core::{OrderBook, Outcome, Price, Venue};
 use strathub_feeds::kalshi_demo::DemoCheckpoint;
 
 const ORDER_QUANTITY: i64 = 100; // hundredths of a contract
@@ -50,6 +51,25 @@ pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), 
     let ask = best_ask.ok_or("No executable YES ask in the demo book")?;
     if i64::from(bid) * 100 >= ask {
         return Err("Strategy bid would cross the fresh demo book".into());
+    }
+    Ok(())
+}
+
+pub(super) fn passive_entry(book: &OrderBook, ticker: &str, cents: u8) -> Result<(), String> {
+    let limit = Price::from_cents(cents).map_err(|error| error.to_string())?;
+    let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) else {
+        return Err("Strategy entry requires a fresh two-sided demo quote".into());
+    };
+    if book.venue != Venue::Kalshi
+        || book.outcome != Outcome::Yes
+        || book.market_id != ticker
+        || bid.size < 1.0
+        || ask.size < 1.0
+        || bid.price >= ask.price
+        || limit >= ask.price
+        || f64::from(cents) > bid.price.value() * 100.0 + 1e-8
+    {
+        return Err("The current demo quote no longer supports the passive strategy bid".into());
     }
     Ok(())
 }

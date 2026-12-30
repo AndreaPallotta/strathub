@@ -176,15 +176,25 @@ async fn route_once(
         }
     }
     let quote_started = std::time::Instant::now();
-    let book = match client.demo_no_bids(ticker).await {
-        Ok(book) => book,
-        Err(error) => return halt_error(&safety, error),
-    };
-    if entry == Entry::Lifecycle {
-        risk::executable_entry(&book, bid_cents)?;
+    if entry == Entry::Strategy {
+        let market_data = KalshiDemoMarketData::new().map_err(safety_error)?;
+        let book = match market_data.orderbook(ticker).await {
+            Ok(book) => book,
+            Err(error) => return halt_error(&safety, error),
+        };
+        risk::passive_entry(&book, ticker, bid_cents)?;
     } else {
-        risk::non_crossing(&book, bid_cents)?;
+        let book = match client.demo_no_bids(ticker).await {
+            Ok(book) => book,
+            Err(error) => return halt_error(&safety, error),
+        };
+        if entry == Entry::Lifecycle {
+            risk::executable_entry(&book, bid_cents)?;
+        } else {
+            risk::non_crossing(&book, bid_cents)?;
+        }
     }
+    risk::fresh_book(quote_started)?;
     let now = Utc::now();
     risk::fresh(observed_at, now)?;
     if safety.smoke_reserved(now).map_err(safety_error)? {

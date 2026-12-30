@@ -19,6 +19,27 @@ fn now() -> DateTime<Utc> {
 }
 
 #[test]
+fn passive_entry_requires_the_live_bid_and_safe_book_depth() {
+    use strathub_core::PriceLevel;
+    let book = |bid, ask, size| {
+        OrderBook::new(
+            Venue::Kalshi,
+            "A",
+            Outcome::Yes,
+            0,
+            vec![PriceLevel::new(Price::from_cents(bid).unwrap(), size).unwrap()],
+            vec![PriceLevel::new(Price::from_cents(ask).unwrap(), 1.0).unwrap()],
+        )
+        .unwrap()
+    };
+    assert!(passive_entry(&book(45, 46, 1.0), "A", 45).is_ok());
+    assert!(passive_entry(&book(44, 46, 1.0), "A", 45).is_err());
+    assert!(passive_entry(&book(45, 45, 1.0), "A", 45).is_err());
+    assert!(passive_entry(&book(45, 46, 0.5), "A", 45).is_err());
+    assert!(passive_entry(&book(45, 46, 1.0), "B", 45).is_err());
+}
+
+#[test]
 fn enforce_exposure_daily_budget_and_freshness() {
     let flat = account(10_000, &[]);
     let date = now();
