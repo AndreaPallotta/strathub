@@ -1,6 +1,8 @@
 //! Production preflight with a fixed read origin and no write interface.
 
-use super::{DemoBalance, DemoCheckpoint, FeedError, KalshiDemoClient, Signer};
+use super::{
+    orders::read_orderbook, DemoBalance, DemoCheckpoint, FeedError, KalshiDemoClient, Signer,
+};
 use reqwest::header::HeaderValue;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::Path;
@@ -77,6 +79,20 @@ pub struct ProductionReadiness {
     primary_account_flat: bool,
     market_trading_active: bool,
     production_armed: bool,
+    #[serde(skip)]
+    available_cash_cents: i64,
+}
+
+#[derive(Serialize)]
+pub struct ProductionBidRehearsal {
+    preflight: ProductionReadiness,
+    bid_cents: u8,
+    max_cost_cents: i64,
+    modeled_fee_cents: i64,
+    modeled_cost_cents: i64,
+    contracts: u8,
+    book_requested_at_ms: i64,
+    order_submitted: bool,
 }
 
 impl KalshiProductionReadClient {
@@ -176,6 +192,61 @@ impl KalshiProductionReadClient {
             primary_account_flat,
             market_trading_active,
             production_armed: false,
+            available_cash_cents: balance.balance,
+        })
+    }
+
+    /// Rehearse an explicitly bounded bid with GET requests on the read-only origin.
+    pub async fn rehearse_bid(
+        &self,
+        expected_key_name: &str,
+        ticker: &str,
+        cents: u8,
+        max_cost_cents: i64,
+    ) -> Result<ProductionBidRehearsal, FeedError> {
+        use strathub_core::{FeeSchedule, LiquidityRole, Price};
+        if !(1..=99).contains(&cents) {
+            return Err(invalid("production rehearsal bid must be 1 to 99 cents"));
+        }
+        let bid = Price::from_cents(cents).map_err(|_| invalid("invalid rehearsal price"))?;
+        let modeled_fee_cents =
+            (FeeSchedule::kalshi_default().calculate_fee(LiquidityRole::Maker, bid, 1.0) * 100.0)
+                .round() as i64;
+        let modeled_cost_cents = i64::from(cents) + modeled_fee_cents;
+        if modeled_cost_cents > max_cost_cents {
+            return Err(invalid("modeled cost exceeds the rehearsal cost cap"));
+        }
+        let preflight = self.check(expected_key_name, ticker).await?;
+        if !preflight.primary_account_flat
+            || !preflight.market_trading_active
+            || preflight.available_cash_cents < modeled_cost_cents
+        {
+            return Err(invalid("production rehearsal requires an active market and a flat account with sufficient cash"));
+        }
+        let requested = std::time::Instant::now();
+        let book = read_orderbook(&self.http, self.origin, ticker).await?;
+        let (Some(best_bid), Some(best_ask)) = (book.best_bid(), book.best_ask()) else {
+            return Err(invalid("production rehearsal requires a two-sided book"));
+        };
+        if requested.elapsed() > std::time::Duration::from_secs(5)
+            || bid > best_bid.price
+            || best_bid.price >= best_ask.price
+            || best_bid.size < 1.0
+            || best_ask.size < 1.0
+        {
+            return Err(invalid(
+                "production book cannot support the proposed passive bid",
+            ));
+        }
+        Ok(ProductionBidRehearsal {
+            preflight,
+            bid_cents: cents,
+            max_cost_cents,
+            modeled_fee_cents,
+            modeled_cost_cents,
+            contracts: 1,
+            book_requested_at_ms: book.timestamp_ms,
+            order_submitted: false,
         })
     }
 
@@ -246,21 +317,23 @@ mod tests {
         use ring::signature;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let key =
-            signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let signer = Signer::Ed25519(signature::Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap());
-        let local = KalshiDemoClient::new("fixture-read", signer).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fixture_origin =
-            Box::leak(format!("http://{}", listener.local_addr().unwrap()).into_boxed_str());
-        let client = KalshiProductionReadClient {
-            http: local.http,
-            key_id: local.key_id,
-            signer: local.signer,
-            origin: fixture_origin,
-        };
-        let server = tokio::spawn(async move {
-            for (path, reply) in [
+        for rehearse in [false, true] {
+            let key = signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .unwrap();
+            let signer =
+                Signer::Ed25519(signature::Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap());
+            let local = KalshiDemoClient::new("fixture-read", signer).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fixture_origin =
+                Box::leak(format!("http://{}", listener.local_addr().unwrap()).into_boxed_str());
+            let client = KalshiProductionReadClient {
+                http: local.http,
+                key_id: local.key_id,
+                signer: local.signer,
+                origin: fixture_origin,
+            };
+            let server = tokio::spawn(async move {
+                let mut replies = vec![
                 (
                     "/trade-api/v2/api_keys",
                     r#"{"api_keys":[{"api_key_id":"fixture-read","name":"fixture account","scopes":["read"],"subaccount":0}]}"#,
@@ -279,39 +352,71 @@ mod tests {
                 ),
                 (
                     "/trade-api/v2/portfolio/positions?subaccount=0&count_filter=position&limit=1",
-                    r#"{"market_positions":[],"cursor":"unread-page"}"#,
+                    if rehearse { r#"{"market_positions":[],"cursor":""}"# }
+                    else { r#"{"market_positions":[],"cursor":"unread-page"}"# },
                 ),
                 (
                     "/trade-api/v2/exchange/status",
-                    r#"{"exchange_active":true,"trading_active":true,"exchange_index_statuses":[{"exchange_index":0,"exchange_active":true,"trading_active":false}]}"#,
+                    if rehearse {
+                        r#"{"exchange_active":true,"trading_active":true,"exchange_index_statuses":[{"exchange_index":0,"exchange_active":true,"trading_active":true}]}"#
+                    } else {
+                        r#"{"exchange_active":true,"trading_active":true,"exchange_index_statuses":[{"exchange_index":0,"exchange_active":true,"trading_active":false}]}"#
+                    },
                 ),
-            ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                while !bytes.ends_with(b"\r\n\r\n") {
-                    bytes.push(stream.read_u8().await.unwrap());
+            ];
+                if rehearse {
+                    replies.push(("/trade-api/v2/markets/FIXTURE-A/orderbook",
+                    r#"{"orderbook_fp":{"yes_dollars":[["0.5000","2.00"]],"no_dollars":[["0.4800","2.00"]]}}"#));
                 }
-                let request = String::from_utf8(bytes).unwrap();
-                assert_eq!(
-                    request.lines().next(),
-                    Some(format!("GET {path} HTTP/1.1").as_str())
-                );
-                assert!(request
-                    .to_ascii_lowercase()
-                    .contains("kalshi-access-signature:"));
-                assert!(request
-                    .to_ascii_lowercase()
-                    .contains("kalshi-access-key: fixture-read"));
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
-                stream.write_all(response.as_bytes()).await.unwrap();
+                for (path, reply) in replies {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    while !bytes.ends_with(b"\r\n\r\n") {
+                        bytes.push(stream.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(bytes).unwrap();
+                    assert_eq!(
+                        request.lines().next(),
+                        Some(format!("GET {path} HTTP/1.1").as_str())
+                    );
+                    let authenticated = !path.ends_with("/orderbook");
+                    assert_eq!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("kalshi-access-signature:"),
+                        authenticated
+                    );
+                    assert_eq!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("kalshi-access-key: fixture-read"),
+                        authenticated
+                    );
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            if rehearse {
+                assert!(client
+                    .rehearse_bid("fixture account", "FIXTURE-A", 50, 50)
+                    .await
+                    .is_err());
+                let report = client
+                    .rehearse_bid("fixture account", "FIXTURE-A", 50, 51)
+                    .await
+                    .unwrap();
+                assert_eq!(report.modeled_cost_cents, 51);
+                assert!(!report.order_submitted);
+                assert!(!report.preflight.production_armed);
+            } else {
+                let report = client.check("fixture account", "FIXTURE-A").await.unwrap();
+                assert_eq!(report.market_ticker, "FIXTURE-A");
+                assert!(!report.primary_account_flat);
+                assert!(!report.market_trading_active);
+                assert!(!report.production_armed);
             }
-        });
-        let report = client.check("fixture account", "FIXTURE-A").await.unwrap();
-        assert_eq!(report.market_ticker, "FIXTURE-A");
-        assert!(!report.primary_account_flat);
-        assert!(!report.market_trading_active);
-        assert!(!report.production_armed);
-        server.await.unwrap();
+            server.await.unwrap();
+        }
     }
 
     #[test]

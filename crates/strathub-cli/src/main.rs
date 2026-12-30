@@ -40,6 +40,7 @@ mod polymarket_us_rehearsal;
 mod position_exit_compare;
 mod scorecard;
 mod scorecard_export;
+mod sportsbook_research;
 
 mod live_settlement;
 
@@ -321,6 +322,9 @@ enum Command {
     KalshiDemoAuditSettlement {
         #[arg(long)]
         ticker: String,
+        /// Append the verified checkpoint to the halted demo routing journal.
+        #[arg(long)]
+        reconcile: bool,
     },
     /// Persistently stop demo submissions and cancel the recorded smoke order.
     KalshiDemoHalt,
@@ -339,6 +343,12 @@ enum Command {
         ticker: String,
         #[arg(long, required = true)]
         confirm_production_read: bool,
+        /// Rehearse a one-contract passive bid using read-only production data.
+        #[arg(long, requires = "max_cost_cents", value_parser = clap::value_parser!(u8).range(1..=99))]
+        bid_cents: Option<u8>,
+        /// Cap the rehearsal's modeled cost, including the maker fee.
+        #[arg(long, requires = "bid_cents")]
+        max_cost_cents: Option<i64>,
     },
     /// Start the engine and the dashboard together.
     Up {
@@ -512,6 +522,11 @@ enum Command {
     AuditRun { path: PathBuf },
     /// Audit verified NCAA subscriptions, quote health, fills and settlement observations.
     AuditNcaaRun { path: PathBuf },
+    /// Summarize coverage across replay-verified NCAA paper bundles.
+    AuditNcaaCohort {
+        #[arg(long, required = true)]
+        bundle: Vec<PathBuf>,
+    },
     /// Export a compact, offline review package from a verified paper run.
     ReviewRun {
         path: PathBuf,
@@ -627,6 +642,20 @@ enum Command {
     },
     /// Export chronologically labeled NFL model inputs from verified game captures.
     ExportNflModel {
+        #[arg(long, required = true)]
+        bundle: Vec<PathBuf>,
+        #[arg(long)]
+        holdout_start_ms: i64,
+    },
+    /// Record one opted-in sportsbook research snapshot for NFL, NBA or NHL.
+    SportsbookSnapshot {
+        #[arg(long, value_parser = parse_league)]
+        league: Sport,
+    },
+    /// Compare pregame sportsbook and Kalshi forecasts against settled paper outcomes.
+    CompareSportsbookResearch {
+        #[arg(long, required = true)]
+        snapshot: Vec<PathBuf>,
         #[arg(long, required = true)]
         bundle: Vec<PathBuf>,
         #[arg(long)]
@@ -1235,7 +1264,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 }
                 match &scoreboard {
                     BundleEvent::GameStates { keys, states } => engine.update_game_states(keys, states),
-                    BundleEvent::Sportsbook { quotes } => engine.update_sportsbook_quotes(quotes),
+                    BundleEvent::Sportsbook { quotes, .. } => engine.update_sportsbook_quotes(quotes),
                     _ => {}
                 }
                 bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
@@ -1399,8 +1428,9 @@ async fn poll_sportsbook(
         if chrono::Utc::now().timestamp_millis() >= last_kickoff {
             break;
         }
-        let event = match client.nfl_moneylines().await {
-            Ok(mut quotes) => {
+        let event = match client.nfl_refresh().await {
+            Ok(refresh) => {
+                let mut quotes = refresh.quotes;
                 unavailable = false;
                 quotes.retain(|quote| {
                     games.iter().any(|game| {
@@ -1409,7 +1439,10 @@ async fn poll_sportsbook(
                             && game.away_team == quote.away_team
                     })
                 });
-                BundleEvent::Sportsbook { quotes }
+                BundleEvent::Sportsbook {
+                    quotes,
+                    quota: Some(refresh.quota),
+                }
             }
             Err(strathub_feeds::FeedError::SportsbookQuotaExhausted) => {
                 let _ = sender.send(BundleEvent::SportsbookQuotaExhausted).await;
@@ -1972,8 +2005,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_bid_cents,
         }) => demo_strategy::run(&ticker, &journal, samples, max_bid_cents).await,
         Some(Command::KalshiDemoStrategyReplay { journal }) => demo_strategy::replay(&journal),
-        Some(Command::KalshiDemoAuditSettlement { ticker }) => {
-            demo_smoke::audit_settlement(&ticker).await
+        Some(Command::KalshiDemoAuditSettlement { ticker, reconcile }) => {
+            demo_smoke::audit_settlement(&ticker, reconcile).await
         }
         Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
@@ -1984,6 +2017,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             expected_key_name,
             ticker,
             confirm_production_read: _,
+            bid_cents,
+            max_cost_cents,
         }) => {
             let key_id = std::env::var("KALSHI_PRODUCTION_READ_KEY_ID").map_err(|_| {
                 "Set KALSHI_PRODUCTION_READ_KEY_ID to a separate production read key"
@@ -1998,6 +2033,13 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 &key_id, &key_path, &demo,
             )
             .map_err(|err| err.to_string())?;
+            if let (Some(bid), Some(cap)) = (bid_cents, max_cost_cents) {
+                let report = client
+                    .rehearse_bid(&expected_key_name, &ticker, bid, cap)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return serde_json::to_string_pretty(&report).map_err(|error| error.to_string());
+            }
             let state = client
                 .check(&expected_key_name, &ticker)
                 .await
@@ -2084,6 +2126,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             min_top_depth,
             json,
         }) => run_nfl_scan(limit, min_top_depth, json).await,
+        Some(Command::AuditNcaaCohort { bundle }) => {
+            ncaa_audit::cohort(&bundle).map_err(|error| error.to_string())
+        }
         Some(Command::AuditNcaaRun { path }) => {
             ncaa_audit::report(&path).map_err(|e| e.to_string())
         }
@@ -2369,6 +2414,27 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             holdout_start_ms,
         }) => nfl_model_benchmark::export_bundles(&bundle, holdout_start_ms)
             .map_err(|err| err.to_string()),
+        Some(Command::SportsbookSnapshot { league }) => {
+            let key = std::env::var("ODDS_API_KEY")
+                .map_err(|_| "Set ODDS_API_KEY in the environment for sportsbook research")?;
+            let client = SportsbookClient::new(key).map_err(|error| error.to_string())?;
+            let refresh = client
+                .research_refresh(league)
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1, "league": league, "provider": "the_odds_api",
+                "recorded_at_ms": chrono::Utc::now().timestamp_millis(),
+                "quota": refresh.quota, "quotes": refresh.quotes,
+            }))
+            .map_err(|error| error.to_string())
+        }
+        Some(Command::CompareSportsbookResearch {
+            snapshot,
+            bundle,
+            holdout_start_ms,
+        }) => sportsbook_research::compare(&snapshot, &bundle, holdout_start_ms)
+            .map_err(|error| error.to_string()),
         Some(Command::BenchmarkNflModel { path }) => {
             nfl_model_benchmark::benchmark(&path).map_err(|error| error.to_string())
         }

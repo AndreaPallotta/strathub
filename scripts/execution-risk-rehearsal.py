@@ -23,6 +23,12 @@ CHECKS = (
      "demo_smoke::safety::tests::halt_persists_and_preserves_the_daily_reservation"),
     ("venue_rejection_cancel_and_ioc_wire_contract", "strathub-feeds",
      "kalshi_demo::tests::demo_requests_sign_without_query_or_exposing_secrets"),
+    ("cross_venue_event_exposure", "strathub-engine",
+     "runtime::routing_gate_tests::event_risk_includes_other_venues_and_survives_subscription_changes"),
+    ("demo_binary_settlement_and_risk_rollover", "strathub-cli",
+     "demo_smoke::routing::settlement::tests::accepts_only_the_journaled_position_and_exact_binary_payout"),
+    ("production_read_only_bid_rehearsal", "strathub-feeds",
+     "kalshi_demo::production::tests::production_preflight_sends_only_scoped_get_requests"),
     ("synthetic_restart_feed_rotation_and_settlement", "strathub-cli",
      "shadow_bundle::unattended_tests::audits_48_recorded_hours_across_restart_rotation_and_settlement"),
 )

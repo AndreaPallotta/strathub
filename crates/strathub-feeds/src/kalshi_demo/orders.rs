@@ -125,7 +125,7 @@ impl KalshiDemoMarketData {
     }
 }
 
-async fn read_orderbook(
+pub(super) async fn read_orderbook(
     http: &reqwest::Client,
     origin: &str,
     ticker: &str,

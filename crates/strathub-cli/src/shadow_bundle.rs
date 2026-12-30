@@ -8,7 +8,7 @@ use strathub_engine::shadow_control::ShadowControl;
 use strathub_engine::{
     types::ExecutionReport, EngineConfig, EngineHandle, RiskLimits, ShadowExitSample,
 };
-use strathub_feeds::sportsbook::SportsbookQuote;
+use strathub_feeds::sportsbook::{SportsbookQuota, SportsbookQuote};
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
 mod analytics;
@@ -178,6 +178,8 @@ pub(crate) enum Event {
     },
     Sportsbook {
         quotes: Vec<SportsbookQuote>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota: Option<SportsbookQuota>,
     },
     SportsbookQuotaExhausted,
     Gap {
@@ -474,6 +476,9 @@ struct PriorCoverage {
     received_quotes: usize,
     usable_matches: usize,
     quota_exhausted: bool,
+    credits_with_reported_cost: Option<u64>,
+    refreshes_with_reported_cost: usize,
+    last_reported_credits_remaining: Option<u64>,
     earliest_source_at_ms: Option<i64>,
     latest_source_at_ms: Option<i64>,
 }
@@ -804,7 +809,21 @@ fn replay_observed(
                 engine.update_game_states(&keys, &states);
                 observe(&engine, id, received_at_ms, &keys);
             }
-            Event::Sportsbook { quotes } => {
+            Event::Sportsbook { quotes, quota } => {
+                if let Some(quota) = quota {
+                    if let Some(cost) = quota.cost {
+                        prior_coverage.credits_with_reported_cost = Some(
+                            prior_coverage
+                                .credits_with_reported_cost
+                                .unwrap_or(0)
+                                .saturating_add(cost),
+                        );
+                        prior_coverage.refreshes_with_reported_cost += 1;
+                    }
+                    if quota.remaining.is_some() {
+                        prior_coverage.last_reported_credits_remaining = quota.remaining;
+                    }
+                }
                 observations += quotes.len();
                 prior_coverage.refresh_events += 1;
                 prior_coverage
@@ -960,7 +979,13 @@ mod tests {
             home_probability: 0.72,
         }];
         engine.update_sportsbook_quotes(&quotes);
-        writer.append(kickoff - 1_000, Event::Sportsbook { quotes })?;
+        writer.append(
+            kickoff - 1_000,
+            Event::Sportsbook {
+                quotes,
+                quota: None,
+            },
+        )?;
 
         let mut sides = Vec::new();
         for (offset, status, score, bid, ask) in [
@@ -1323,7 +1348,13 @@ mod tests {
             home_probability: 0.72,
         }];
         engine.update_sportsbook_quotes(&quotes);
-        writer.append(now, Event::Sportsbook { quotes })?;
+        writer.append(
+            now,
+            Event::Sportsbook {
+                quotes,
+                quota: None,
+            },
+        )?;
         let mut fills = 0;
         for received_at_ms in [now + 1, now + 2] {
             let event = FeedEvent::OrderBookSnapshot(OrderBook::new(

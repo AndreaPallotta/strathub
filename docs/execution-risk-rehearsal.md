@@ -29,6 +29,8 @@ strathub kalshi-demo-audit-settlement --ticker YOUR_DEMO_TICKER
 ```
 
 The audit checks the same demo account, the settlement clock and quantity, the
-binary payout, and the exact cash change with a flat account. The routing halt
-and journal stay in place for review. The command reads the
+binary payout, and the exact cash change with a flat account. To adopt the verified checkpoint, first halt demo routing and rerun the
+command with `--reconcile`. This appends the terminal account state and retains
+daily reservations, including risk carried overnight. Then resume through the
+usual account checks. The command reads the
 [Kalshi settlement endpoint](https://docs.kalshi.com/api-reference/portfolio/get-settlements).

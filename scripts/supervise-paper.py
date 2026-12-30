@@ -137,6 +137,11 @@ class _Supervisor:
             }
             self.publish("validating")
             valid &= passed
+        if valid and self.args.require_complete_coverage:
+            coverage = self.state.get("recording_coverage")
+            if not isinstance(coverage, dict) or coverage.get("status") != "covered":
+                self.publish("coverage_failed", error="Capture replayed but missed recording coverage")
+                return 1
         self.publish("finished" if valid else "failed")
         return 0 if valid else 1
 
@@ -167,6 +172,8 @@ def main():
     parser.add_argument("--duration-minutes", type=int, default=2880)
     parser.add_argument("--port", type=int, default=18766)
     parser.add_argument("--max-restarts", type=int, default=3)
+    parser.add_argument("--require-complete-coverage", action="store_true",
+                        help="Fail validation when the finalized capture contains recording gaps")
     args = parser.parse_args()
     if args.duration_minutes < 1 or not 1 <= args.port <= 65535 or not 0 <= args.max_restarts <= 10:
         parser.error("duration must be positive, port 1–65535, and max restarts 0–10")

@@ -11,7 +11,16 @@ pub const SPORTSBOOK_MAX_AGE_MS: i64 = 300_000;
 pub const SPORTSBOOK_POLL_MS: u64 = 60_000;
 const DRAFTKINGS: &str = "draftkings";
 const NFL: &str = "americanfootball_nfl";
-const NFL_ODDS_URL: &str = "https://api.the-odds-api.com/v4/sports/americanfootball_nfl/odds";
+const SPORTS_URL: &str = "https://api.the-odds-api.com/v4/sports";
+
+fn league_key(sport: Sport) -> Option<&'static str> {
+    match sport {
+        Sport::Nfl => Some(NFL),
+        Sport::Nba => Some("basketball_nba"),
+        Sport::Nhl => Some("icehockey_nhl"),
+        _ => None,
+    }
+}
 
 /// A complete, de-vigged DraftKings two-outcome NFL moneyline observation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +45,19 @@ impl SportsbookQuote {
             && self.home_probability > 0.0
             && self.home_probability < 1.0
     }
+}
+
+/// Usage counts reported by the provider for one successful refresh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SportsbookQuota {
+    pub remaining: Option<u64>,
+    pub cost: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SportsbookRefresh {
+    pub quotes: Vec<SportsbookQuote>,
+    pub quota: SportsbookQuota,
 }
 
 /// Public data client with an opt-in key supplied by the caller's environment.
@@ -70,10 +92,25 @@ impl SportsbookClient {
     }
 
     pub async fn nfl_moneylines(&self) -> Result<Vec<SportsbookQuote>, FeedError> {
-        self.nfl_moneylines_at(NFL_ODDS_URL).await
+        self.nfl_refresh().await.map(|refresh| refresh.quotes)
     }
 
-    async fn nfl_moneylines_at(&self, url: &str) -> Result<Vec<SportsbookQuote>, FeedError> {
+    pub async fn nfl_refresh(&self) -> Result<SportsbookRefresh, FeedError> {
+        self.research_refresh(Sport::Nfl).await
+    }
+
+    /// Capture two-outcome moneylines for one explicitly selected research league.
+    pub async fn research_refresh(&self, sport: Sport) -> Result<SportsbookRefresh, FeedError> {
+        let key = league_key(sport).ok_or_else(|| {
+            FeedError::InvalidPayload(
+                "sportsbook research supports NFL, NBA and NHL two-outcome moneylines".into(),
+            )
+        })?;
+        self.refresh_at(&format!("{SPORTS_URL}/{key}/odds"), sport)
+            .await
+    }
+
+    async fn refresh_at(&self, url: &str, sport: Sport) -> Result<SportsbookRefresh, FeedError> {
         if self.quota_exhausted() {
             return Err(FeedError::SportsbookQuotaExhausted);
         }
@@ -91,12 +128,18 @@ impl SportsbookClient {
             .await
             .map_err(|_| FeedError::Http("sportsbook request failed".into()))?;
         let status = response.status();
-        let remaining = response
-            .headers()
-            .get("x-requests-remaining")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        if remaining == Some(0) {
+        let usage = |header| {
+            response
+                .headers()
+                .get(header)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        };
+        let quota = SportsbookQuota {
+            remaining: usage("x-requests-remaining"),
+            cost: usage("x-requests-last"),
+        };
+        if quota.remaining == Some(0) {
             self.quota_exhausted.store(true, Ordering::Relaxed);
             return Err(FeedError::SportsbookQuotaExhausted);
         }
@@ -118,10 +161,13 @@ impl SportsbookClient {
             .await
             .map_err(|_| FeedError::Json("invalid sportsbook response".into()))?;
         let received_at = Utc::now().timestamp_millis();
-        Ok(events
-            .into_iter()
-            .filter_map(|event| event.normalize(received_at))
-            .collect())
+        Ok(SportsbookRefresh {
+            quotes: events
+                .into_iter()
+                .filter_map(|event| event.normalize_for(received_at, sport))
+                .collect(),
+            quota,
+        })
     }
 }
 
@@ -161,13 +207,13 @@ struct ApiOutcome {
 }
 
 impl ApiEvent {
-    fn normalize(self, received_at_ms: i64) -> Option<SportsbookQuote> {
-        if self.sport_key != NFL || self.id.is_empty() {
+    fn normalize_for(self, received_at_ms: i64, sport: Sport) -> Option<SportsbookQuote> {
+        if Some(self.sport_key.as_str()) != league_key(sport) || self.id.is_empty() {
             return None;
         }
         let kickoff_ms = self.commence_time.timestamp_millis();
-        let home_team = label_team(&self.home_team, Sport::Nfl)?;
-        let away_team = label_team(&self.away_team, Sport::Nfl)?;
+        let home_team = label_team(&self.home_team, sport)?;
+        let away_team = label_team(&self.away_team, sport)?;
         if home_team == away_team {
             return None;
         }
@@ -246,12 +292,12 @@ mod tests {
             let replacement = client.clone();
             let url = respond(status, header, body).await;
             assert_eq!(
-                client.nfl_moneylines_at(&url).await,
+                client.refresh_at(&url, Sport::Nfl).await,
                 Err(FeedError::SportsbookQuotaExhausted)
             );
             assert!(replacement.quota_exhausted());
             assert_eq!(
-                replacement.nfl_moneylines_at("unused").await,
+                replacement.refresh_at("unused", Sport::Nfl).await,
                 Err(FeedError::SportsbookQuotaExhausted)
             );
         }
@@ -264,12 +310,25 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            client.nfl_moneylines_at(&url).await,
+            client.refresh_at(&url, Sport::Nfl).await,
             Err(FeedError::Http(_))
         ));
         assert!(!client.quota_exhausted());
-        let url = respond("200 OK", "x-requests-remaining: 10\r\n", "[]").await;
-        assert!(client.nfl_moneylines_at(&url).await.unwrap().is_empty());
+        let url = respond(
+            "200 OK",
+            "x-requests-remaining: 8\r\nx-requests-last: 1\r\n",
+            "[]",
+        )
+        .await;
+        let refresh = client.refresh_at(&url, Sport::Nfl).await.unwrap();
+        assert!(refresh.quotes.is_empty());
+        assert_eq!(
+            refresh.quota,
+            SportsbookQuota {
+                remaining: Some(8),
+                cost: Some(1)
+            }
+        );
     }
 
     use super::*;
@@ -298,7 +357,7 @@ mod tests {
         let source_at = DateTime::parse_from_rfc3339("2026-12-21T19:50:00Z")
             .unwrap()
             .timestamp_millis();
-        let quote = parsed.normalize(source_at + 20).unwrap();
+        let quote = parsed.normalize_for(source_at + 20, Sport::Nfl).unwrap();
         assert_eq!(quote.home_team, "BUF");
         assert_eq!(quote.away_team, "NYJ");
         assert!((quote.home_probability - 0.6).abs() < 1e-12);
@@ -311,6 +370,6 @@ mod tests {
             .unwrap()
             .pop();
         let parsed: ApiEvent = serde_json::from_value(partial).unwrap();
-        assert!(parsed.normalize(source_at + 20).is_none());
+        assert!(parsed.normalize_for(source_at + 20, Sport::Nfl).is_none());
     }
 }

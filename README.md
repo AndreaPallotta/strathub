@@ -77,6 +77,11 @@ endpoints. It exposes no order route and always reports production
 arming as disabled. The funded gate requires separate demo and operator
 acceptance.
 
+Add `--bid-cents 40 --max-cost-cents 45` to rehearse one passive YES contract
+against the current production book. The check requires visible two-sided
+depth and compares modeled cost, including the maker fee, with the supplied
+cap. The report records a read-only rehearsal.
+
 ## Kalshi demo account check
 
 Generate a separate key in the [Kalshi demo environment](https://docs.kalshi.com/getting_started/demo_env)
@@ -508,6 +513,15 @@ and stale skips. Quote age and local processing time describe the simulation.
 Paper orders have no venue cancellation rate. Missing attempt reports in older
 bundles produce null execution rates.
 
+For NCAA evidence across finalized recordings, use the cohort audit:
+
+```sh
+strathub audit-ncaa-cohort --bundle PATH_A.bundle --bundle PATH_B.bundle
+```
+
+It preserves quiet runs and reports which leagues still lack a position
+settlement in a complete recording.
+
 ### Supervise a paper run on Linux
 
 Build `strathub` first, then use an exclusive local run directory. The
@@ -518,6 +532,9 @@ an unexpected child exit, and runs the audit and replay once it finalizes.
 python3 scripts/supervise-paper.py --binary ./target/debug/strathub \
   --run-dir data/shadow/runner-20261223 --duration-minutes 2880
 ```
+
+Add `--require-complete-coverage` to fail the supervisor's final status when a
+bundle replays successfully but the audit finds a recording gap.
 
 For a persistent systemd user service, enable lingering for the runner account
 with `loginctl enable-linger`. Save the following as
@@ -640,7 +657,8 @@ scoreboard inputs are fresh. Other venue feed holds still block new entries.
 Manual and accounting holds, restart warmup, and route limits apply to exits.
 
 To evaluate it, capture full games, then run `audit-run` and `replay-run` on the
-bundle. `compare-signals` includes a coverage report for bundles with missing
+bundle. Provider-reported credit costs and the remaining balance are recorded
+with successful refreshes where available. `compare-signals` includes a coverage report for bundles with missing
 or unmatched sportsbook data. Its top-level PnL difference covers the entire
 recording. A later holdout cutoff limits calibration, and the report withholds
 holdout economics when the recording includes earlier execution. For economic
@@ -650,6 +668,16 @@ prior and the scoreboard-only prediction at the same recorded timeline entry.
 It counts completed games with no prior-backed forecast separately. Use it to
 measure how that prior changes trades and PnL. Compare the results across
 held-out games and include fees, unresolved positions, and quote gaps.
+
+To collect an independent pregame research sample for NFL, NBA or NHL, use
+`sportsbook-snapshot --league nba` while a matching paper feed is already
+recording. Pass saved JSON files and the completed paper recording to
+`compare-sportsbook-research --snapshot SNAPSHOT.json --bundle RUN.bundle
+--holdout-start-ms CUTOFF`. It compares de-vigged moneylines with the fresh
+Kalshi midpoint available at observation time. Scoring requires a venue
+settlement corroborated by the final scoreboard. These samples support
+calibration research. The NFL `compare-signals` report separately compares
+paper execution outcomes.
 
 To replay a profit exit for each position in one strategy, run:
 

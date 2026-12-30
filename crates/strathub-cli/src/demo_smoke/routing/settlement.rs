@@ -1,12 +1,15 @@
-use super::{client_from_env, risk::fixed, safety_error, Journal, Safety};
+use super::{client_from_env, risk::fixed, safety_error, Journal, RouteMeta, Safety, Terminal};
 use chrono::Utc;
 use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoSettlement};
 
-pub(crate) async fn audit_settlement(ticker: &str) -> Result<String, String> {
+pub(crate) async fn audit_settlement(ticker: &str, reconcile: bool) -> Result<String, String> {
     let safety = Safety::local().map_err(safety_error)?;
     let _lock = safety.try_execution_lock().map_err(safety_error)?;
     if safety.active().map_err(safety_error)?.is_some() {
         return Err("Reconcile the unresolved demo intent before auditing settlement".into());
+    }
+    if reconcile && safety.halted().map_err(safety_error)?.is_none() {
+        return Err("Halt demo routing before reconciling a settlement".into());
     }
     let journal = Journal::open(&safety)?;
     let last = journal.entries.last().ok_or("No reconciled demo route")?;
@@ -43,7 +46,7 @@ pub(crate) async fn audit_settlement(ticker: &str) -> Result<String, String> {
         reserved_at_ms,
         Utc::now().timestamp_millis(),
     )?;
-    serde_json::to_string_pretty(&serde_json::json!({
+    let evidence = serde_json::json!({
         "environment": "kalshi_demo",
         "ticker": ticker,
         "settled_at": settlement.settled_time,
@@ -51,9 +54,46 @@ pub(crate) async fn audit_settlement(ticker: &str) -> Result<String, String> {
         "settled_quantity_hundredths": quantity,
         "payout_cents": payout_cents,
         "account_reconciled": true,
-        "routing_state_changed": false,
-    }))
-    .map_err(safety_error)
+        "settlement_checkpoint_recorded": reconcile,
+    });
+    if reconcile {
+        let route = settlement_route(&journal, &settlement, quantity)?;
+        journal.record(&Terminal {
+            client_order_id: format!("settlement-{}", route.sequence),
+            route,
+            state: current,
+            evidence: evidence.clone(),
+        })?;
+    }
+    serde_json::to_string_pretty(&evidence).map_err(safety_error)
+}
+
+fn settlement_route(
+    journal: &Journal,
+    settlement: &DemoSettlement,
+    quantity: i64,
+) -> Result<RouteMeta, String> {
+    let day = settlement.settled_time.date_naive();
+    if journal
+        .entries
+        .last()
+        .is_some_and(|entry| entry.route.day > day)
+    {
+        return Err("Settlement day predates the routing journal".into());
+    }
+    let opening_risk_cents = journal
+        .entries
+        .iter()
+        .find(|entry| entry.route.day == day)
+        .map_or(quantity, |entry| entry.route.opening_risk_cents);
+    Ok(RouteMeta {
+        sequence: journal.entries.len(),
+        day,
+        reserve_cents: 0,
+        opening_risk_cents,
+        reserved_at_ms: Some(settlement.settled_time.timestamp_millis()),
+        lifecycle_entry: false,
+    })
 }
 
 fn verify(
@@ -129,6 +169,31 @@ mod tests {
         assert!(verify(&before, &flat(10030, 1), &settlement, 50, 1000, 3000).is_err());
         assert!(verify(&before, &flat(10030, 0), &settlement, 50, 2500, 3000).is_err());
         assert!(verify(&before, &flat(10030, 0), &settlement, 99, 1000, 3000).is_err());
+        let date = settlement.settled_time.date_naive();
+        let mut journal = Journal {
+            path: std::path::PathBuf::new(),
+            entries: vec![Terminal {
+                client_order_id: "original".into(),
+                route: RouteMeta {
+                    sequence: 0,
+                    day: date,
+                    reserve_cents: 25,
+                    opening_risk_cents: 12,
+                    reserved_at_ms: Some(1000),
+                    lifecycle_entry: false,
+                },
+                state: before.clone(),
+                evidence: serde_json::Value::Null,
+            }],
+        };
+        let row = settlement_route(&journal, &settlement, 50).unwrap();
+        assert_eq!(
+            (row.sequence, row.reserve_cents, row.opening_risk_cents),
+            (1, 0, 12)
+        );
+        journal.entries[0].route.day = date.pred_opt().unwrap();
+        let row = settlement_route(&journal, &settlement, 50).unwrap();
+        assert_eq!((row.day, row.opening_risk_cents), (date, 50));
         settlement.market_result = "no".into();
         settlement.revenue_dollars = "0.00".into();
         assert_eq!(

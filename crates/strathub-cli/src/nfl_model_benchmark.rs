@@ -178,6 +178,41 @@ fn mean_game_brier(
     })
 }
 
+fn paired_brier_delta(
+    games: &BTreeMap<&str, Vec<&Observation>>,
+    baseline: impl Fn(&Observation) -> f64,
+    candidate: impl Fn(&Observation) -> f64,
+) -> serde_json::Value {
+    let differences: Vec<_> = games
+        .values()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let outcome = f64::from(row.home_won);
+                    (candidate(row) - outcome).powi(2) - (baseline(row) - outcome).powi(2)
+                })
+                .sum::<f64>()
+                / rows.len() as f64
+        })
+        .collect();
+    let n = differences.len();
+    let mean = (n > 0).then_some(differences.iter().sum::<f64>() / n as f64);
+    let interval = mean.filter(|_| n >= 30).map(|mean| {
+        let variance = differences
+            .iter()
+            .map(|delta| (delta - mean).powi(2))
+            .sum::<f64>()
+            / (n - 1) as f64;
+        let half_width = 1.96 * (variance / n as f64).sqrt();
+        [mean - half_width, mean + half_width]
+    });
+    serde_json::json!({
+        "games": n,
+        "mean_candidate_minus_baseline": mean,
+        "approximate_95_percent_interval": interval,
+    })
+}
+
 fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
     let mut labels = BTreeMap::new();
     let mut train = BTreeMap::<_, Vec<_>>::new();
@@ -261,6 +296,7 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             "play_context": mean_game_brier(&holdout, model),
             "play_context_without_pregame": mean_game_brier(&holdout, context_only),
         },
+        "paired_holdout_brier_delta": paired_brier_delta(&holdout, baseline, model),
         "matched_nflfastr_comparison": {
             "games": reference.len(),
             "score_clock": mean_game_brier(&reference, baseline),
@@ -296,7 +332,7 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
         for entry in timeline(path)? {
             let entry = entry?;
             match entry.event {
-                Event::Sportsbook { quotes } => {
+                Event::Sportsbook { quotes, .. } => {
                     for (key, game) in &games {
                         if entry.received_at_ms >= game.pair.kickoff_ms
                             || observed_live.contains(key)

@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use strathub_core::{Fill, OrderSide, Outcome, SettlementEvent, Venue};
 use strathub_feeds::{FeedEvent, Sport, SportsMarketPair};
@@ -273,6 +273,10 @@ impl Coverage {
 }
 
 pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(serde_json::to_string_pretty(&audit_value(path)?)?)
+}
+
+fn audit_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let manifest = read_manifest(path)?;
     let (pairs, rolling) = match &manifest.markets {
         Markets::Sports { pairs, rolling, .. } => (pairs.as_slice(), rolling.as_ref()),
@@ -304,16 +308,76 @@ pub(crate) fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> 
         .iter()
         .map(|(&sport, league)| (sport, coverage.league_status(sport, league)))
         .collect();
-    Ok(serde_json::to_string_pretty(&json!({
+    Ok(json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
+        "started_at_ms": manifest.started_at_ms,
         "status": audit["session_status"],
+        "recording_coverage": audit["recording_coverage"]["status"],
         "replay_verified": true,
         "activity": audit["activity"],
         "quotes_exclude_markets_never_subscribed": true,
         "ambiguous_market_identities": ambiguous,
         "league_summary": scores,
         "coverage": coverage.leagues,
+    }))
+}
+
+pub(crate) fn cohort(paths: &[PathBuf]) -> Result<String, Box<dyn std::error::Error>> {
+    let mut seen = BTreeSet::new();
+    let mut audits = Vec::new();
+    for path in paths {
+        let audit = audit_value(path)?;
+        let run_id = audit["run_id"]
+            .as_str()
+            .ok_or("missing audited NCAA run ID")?;
+        let started_at = audit["started_at_ms"]
+            .as_i64()
+            .ok_or("missing NCAA session start")?;
+        if !seen.insert((run_id.to_owned(), started_at)) {
+            return Err("Duplicate NCAA capture in the cohort".into());
+        }
+        audits.push(audit);
+    }
+    let mut per_league = BTreeMap::new();
+    let mut missing = Vec::new();
+    for sport in NCAA {
+        let key = serde_json::to_value(sport)?;
+        let key = key.as_str().ok_or("invalid NCAA league key")?;
+        let observations: Vec<_> = audits
+            .iter()
+            .filter_map(|audit| {
+                let result = audit["league_summary"][key].as_str()?;
+                Some(json!({
+                    "run_id": audit["run_id"],
+                    "started_at_ms": audit["started_at_ms"],
+                    "session_status": audit["status"],
+                    "recording_coverage": audit["recording_coverage"],
+                    "result": result,
+                }))
+            })
+            .collect();
+        let position_settlement_observed = observations.iter().any(|row| {
+            row["session_status"] == "completed"
+                && row["recording_coverage"] == "covered"
+                && row["result"] == "fill_and_settlement_observations"
+        });
+        if !position_settlement_observed {
+            missing.push(key.to_owned());
+        }
+        per_league.insert(
+            key.to_owned(),
+            json!({
+                "position_settlement_in_complete_recording": position_settlement_observed,
+                "runs": observations,
+            }),
+        );
+    }
+    Ok(serde_json::to_string_pretty(&json!({
+        "schema_version": 1,
+        "replay_verified_runs": seen.len(),
+        "leagues_missing_complete_position_settlement_recording": missing,
+        "leagues": per_league,
     }))?)
 }
 

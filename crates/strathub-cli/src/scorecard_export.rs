@@ -214,10 +214,11 @@ fn build(
                 .final_score_at_ms
                 .filter(|time| *time > decision_at_ms)
                 .map(|time| time.max(game.last_accounting_at_ms.unwrap_or(time)));
-            let routing_verified = game.tracked_from_kickoff_to_final
-                && game.synchronized_quote_samples > 0
-                && game.routing_reports_complete
-                && !unmatched;
+            let mut routing_blockers = game.routing_blockers();
+            if unmatched {
+                routing_blockers.push("unmapped_strategy_positions");
+            }
+            let routing_verified = routing_blockers.is_empty();
             let net_pnl = game
                 .paper_closed_pnl_usd
                 .filter(|_| completed_at_ms.is_some() && routing_verified);
@@ -250,6 +251,8 @@ fn build(
                 id,
                 json!({
                     "coverage": game,
+                    "routing_blockers": routing_blockers,
+                    "residual_exposure": game.matched_open_contracts > 1e-9,
                     "forecast_entry": forecast.map(|forecast| forecast.entry),
                 "reconstructed_home_probability": forecast.map(|forecast| forecast.probability),
                     "bundle_run_id": manifest.run_id,

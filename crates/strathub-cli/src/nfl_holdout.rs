@@ -84,6 +84,27 @@ impl Evidence {
         self.pair.market_id(venue) == Some(id)
     }
 
+    pub(crate) fn routing_blockers(&self) -> Vec<&'static str> {
+        [
+            (
+                !self.tracked_from_kickoff_to_final,
+                "incomplete_game_capture",
+            ),
+            (
+                self.recording_gaps_before_final > 0,
+                "recording_gap_before_final",
+            ),
+            (
+                self.synchronized_quote_samples == 0,
+                "no_synchronized_live_books",
+            ),
+            (!self.routing_reports_complete, "missing_routing_reports"),
+        ]
+        .into_iter()
+        .filter_map(|(blocked, reason)| blocked.then_some(reason))
+        .collect()
+    }
+
     fn clear_quote_inputs(&mut self) {
         self.latest_yes_books.clear();
         self.in_game_score_at_ms = None;
