@@ -473,6 +473,15 @@ activity, including discovery with no eligible games, feed holds, risk blocks,
 and fresh data with no order attempts. Individual order attempts and outcomes
 are recorded in the bundle timeline.
 
+New shadow sessions cap deployed capital at $100 per venue market and $200 per
+verified event in sports discovery. Use `--max-market-exposure-usd` and
+`--max-event-exposure-usd` to set tighter caps. These budgets use gross open cost
+basis across strategies and do not credit cross-market hedges. Risk checks
+reserve the full proposed order notional for the decision, retain exposure
+across subscription changes, and leave reductions available. Manual pairs use
+the market cap because they have no verified event mapping. Risk settings are
+recorded in the run manifest for replay and resume.
+
 ### Supervise a paper run on Linux
 
 Build `strathub` first, then use an exclusive local run directory. The

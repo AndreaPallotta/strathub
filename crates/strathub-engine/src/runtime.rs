@@ -36,6 +36,7 @@ struct EngineInner {
     events_processed: u64,
     pnl_timestamp_ms: Option<i64>,
     market_sports: BTreeMap<(Venue, String), strathub_feeds::Sport>,
+    market_events: BTreeMap<(Venue, String), Option<String>>,
     control_revision: u64,
     simulator: ExecutionSimulator,
     kill_switch: DrawdownKillSwitch,
@@ -138,6 +139,57 @@ impl EngineInner {
                 pnl_usd,
             })
             .collect()
+    }
+
+    fn track_market_event(&mut self, venue: Venue, market: &str, event: &str) {
+        self.market_events
+            .entry((venue, market.to_owned()))
+            .and_modify(|known| {
+                if known.as_deref() != Some(event) {
+                    *known = None;
+                }
+            })
+            .or_insert_with(|| Some(event.to_owned()));
+    }
+
+    fn scoped_risk_rejection(&self, intent: &strathub_core::OrderIntent) -> Option<String> {
+        let limits = &self.config.risk_limits;
+        if intent.side != strathub_core::OrderSide::Buy
+            || (limits.max_market_exposure_usd.is_none() && limits.max_event_exposure_usd.is_none())
+        {
+            return None;
+        }
+        let key = (intent.venue, intent.market_id.clone());
+        let event = self.market_events.get(&key).and_then(Option::as_ref);
+        let mut market_exposure = 0.0;
+        let mut event_exposure = event.map(|_| 0.0);
+        for position in self.simulator.ledger().all_positions() {
+            if position.cost_basis_usd <= 0.0 {
+                continue;
+            }
+            let venue = position.key.venue;
+            let market = &position.key.market_id;
+            if venue == intent.venue && market == &intent.market_id {
+                market_exposure += position.cost_basis_usd;
+            }
+            if let Some(exposure) = event_exposure.as_mut() {
+                match self
+                    .market_events
+                    .get(&(venue, market.clone()))
+                    .and_then(Option::as_ref)
+                {
+                    Some(position_event) if Some(position_event) == event => {
+                        *exposure += position.cost_basis_usd;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // An unmapped open position cannot safely be allocated to an event.
+                        event_exposure = None;
+                    }
+                }
+            }
+        }
+        risk::scoped_rejection(intent, limits, market_exposure, event_exposure)
     }
 
     fn push_execution_report(&mut self, report: &ExecutionReport) {
@@ -303,6 +355,7 @@ impl EngineHandle {
                 events_processed: 0,
                 pnl_timestamp_ms: None,
                 market_sports: BTreeMap::new(),
+                market_events: BTreeMap::new(),
                 control_revision: 0,
                 simulator,
                 kill_switch,
@@ -458,6 +511,7 @@ impl EngineHandle {
                 inner
                     .market_sports
                     .insert((venue, market.to_owned()), pair.sport);
+                inner.track_market_event(venue, market, &pair.event_key);
             }
         }
         inner.tracked_games = games.into_iter().map(TrackedGame::new).collect();
@@ -486,6 +540,7 @@ impl EngineHandle {
                     inner
                         .market_sports
                         .insert((venue, market.to_owned()), pair.sport);
+                    inner.track_market_event(venue, market, &pair.event_key);
                 }
                 match old_games.iter().position(|game| game.pair == pair) {
                     Some(index) => old_games.swap_remove(index),
@@ -1452,6 +1507,7 @@ impl EngineHandle {
                                         .ledger()
                                         .strategy_exposure_usd(&intent.strategy_id),
                                 )
+                                .or_else(|| inner.scoped_risk_rejection(&assumed_intent))
                             } else {
                                 None
                             };
@@ -1716,6 +1772,75 @@ mod routing_gate_tests {
             inner.required_shadow_venues().collect::<Vec<_>>(),
             [Venue::Kalshi]
         );
+    }
+
+    #[test]
+    fn event_risk_includes_other_venues_and_survives_subscription_changes() {
+        let engine = EngineHandle::new(EngineConfig {
+            risk_limits: crate::RiskLimits {
+                max_market_exposure_usd: Some(4.0),
+                max_event_exposure_usd: Some(5.0),
+                ..crate::RiskLimits::default()
+            },
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let game = serde_json::from_value(serde_json::json!({
+            "event_key": "game", "away_team": "A", "home_team": "H", "kickoff_ms": 0,
+            "kalshi_yes_team": "H", "kalshi_market_id": "kalshi",
+            "polymarket_market_id": "poly", "polymarket_yes_token_id": "1",
+            "polymarket_no_token_id": "2",
+        }))
+        .unwrap();
+        engine.track_sports_games(vec![game]);
+        engine.replace_shadow_games(vec![]);
+        let mut inner = engine.inner.lock().unwrap();
+        inner
+            .simulator
+            .apply_recorded_fill(&Fill {
+                strategy_id: "first".into(),
+                venue: Venue::Kalshi,
+                market_id: "kalshi".into(),
+                outcome: Outcome::Yes,
+                side: OrderSide::Buy,
+                requested_quantity: 6.0,
+                filled_quantity: 6.0,
+                vwap_price: strathub_core::Price::new(0.5).unwrap(),
+                fee_usd: 0.0,
+                slices: Vec::new(),
+                timestamp_ms: 0,
+            })
+            .unwrap();
+        let mut buy = strathub_core::OrderIntent::new(
+            "second",
+            Venue::Polymarket,
+            "poly",
+            Outcome::No,
+            OrderSide::Buy,
+            6.0,
+            Some(strathub_core::Price::new(0.5).unwrap()),
+            "fixture",
+        )
+        .unwrap();
+        assert!(inner
+            .scoped_risk_rejection(&buy)
+            .unwrap()
+            .starts_with("event exposure"));
+        buy.venue = Venue::Kalshi;
+        buy.market_id = "kalshi".into();
+        assert!(inner
+            .scoped_risk_rejection(&buy)
+            .unwrap()
+            .starts_with("market exposure"));
+        buy.side = OrderSide::Sell;
+        assert!(inner.scoped_risk_rejection(&buy).is_none());
+        buy.side = OrderSide::Buy;
+        buy.quantity = 1.0;
+        inner.track_market_event(Venue::Kalshi, "kalshi", "conflicting mapping");
+        assert!(inner
+            .scoped_risk_rejection(&buy)
+            .unwrap()
+            .contains("verified event mapping"));
     }
 
     #[test]

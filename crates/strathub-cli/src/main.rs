@@ -397,6 +397,12 @@ enum Command {
         initial_cash_usd: f64,
         #[arg(long, default_value_t = 5_000.0)]
         max_exposure_usd: f64,
+        /// Gross open cost basis cap for each venue market (default $100).
+        #[arg(long, default_value_t = 100.0)]
+        max_market_exposure_usd: f64,
+        /// Gross open cost basis cap across a discovered event (default $200 in discovery).
+        #[arg(long)]
+        max_event_exposure_usd: Option<f64>,
         #[arg(long)]
         record_to: Option<PathBuf>,
         #[arg(long, default_value_t = 8765)]
@@ -844,6 +850,8 @@ async fn run_shadow(
     kalshi_poll_interval_ms: u64,
     initial_cash_usd: f64,
     max_exposure_usd: f64,
+    max_market_exposure_usd: f64,
+    max_event_exposure_usd: Option<f64>,
     record_to: Option<PathBuf>,
     port: u16,
     no_open: bool,
@@ -873,6 +881,12 @@ async fn run_shadow(
             started_at.format("%Y%m%dT%H%M%SZ")
         ))
     });
+    if manual_pair.is_some() && max_event_exposure_usd.is_some() {
+        return Err("--max-event-exposure-usd requires verified sports discovery".into());
+    }
+    let event_limit = manual_pair
+        .is_none()
+        .then(|| max_event_exposure_usd.unwrap_or(200.0));
     let markets = if let Some((kalshi, polymarket, yes_token, no_token)) = manual_pair {
         if [&yes_token, &no_token].into_iter().any(|id| {
             id.is_empty() || id.len() > 78 || !id.bytes().all(|digit| digit.is_ascii_digit())
@@ -929,7 +943,11 @@ async fn run_shadow(
         initial_cash_usd,
         max_exposure_usd,
         max_drawdown_pct: defaults.max_drawdown_pct,
-        risk_limits: Some(defaults.risk_limits),
+        risk_limits: Some(strathub_engine::types::RiskLimits {
+            max_market_exposure_usd: Some(max_market_exposure_usd),
+            max_event_exposure_usd: event_limit,
+            ..defaults.risk_limits
+        }),
         delay_ms: execution_delay_ms,
         shared_execution_depth: true,
         max_quote_age_ms,
@@ -2004,6 +2022,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             kalshi_poll_interval_ms,
             initial_cash_usd,
             max_exposure_usd,
+            max_market_exposure_usd,
+            max_event_exposure_usd,
             record_to,
             port,
             no_open,
@@ -2038,6 +2058,8 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 kalshi_poll_interval_ms,
                 initial_cash_usd,
                 max_exposure_usd,
+                max_market_exposure_usd,
+                max_event_exposure_usd,
                 record_to,
                 port,
                 no_open,

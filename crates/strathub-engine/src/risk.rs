@@ -14,6 +14,14 @@ pub(crate) fn validate_limits(limits: &RiskLimits) -> Result<(), String> {
             return Err(format!("{name} must be finite and greater than zero"));
         }
     }
+    for (name, cap) in [
+        ("max_market_exposure_usd", limits.max_market_exposure_usd),
+        ("max_event_exposure_usd", limits.max_event_exposure_usd),
+    ] {
+        if cap.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+            return Err(format!("{name} must be finite and greater than zero"));
+        }
+    }
     if limits.max_quote_age_ms == 0 {
         return Err("max_quote_age_ms must be greater than zero".into());
     }
@@ -78,6 +86,33 @@ pub(crate) fn order_rejection(
             "strategy exposure would exceed ${:.2} limit",
             limits.max_strategy_exposure_usd
         ));
+    }
+    None
+}
+
+pub(crate) fn scoped_rejection(
+    intent: &OrderIntent,
+    limits: &RiskLimits,
+    market_exposure_usd: f64,
+    event_exposure_usd: Option<f64>,
+) -> Option<String> {
+    if intent.side != OrderSide::Buy {
+        return None;
+    }
+    let notional = intent.quantity * intent.limit_price.map_or(1.0, |price| price.value());
+    if let Some(limit) = limits.max_market_exposure_usd {
+        if market_exposure_usd + notional > limit {
+            return Some(format!("market exposure would exceed ${limit:.2} limit"));
+        }
+    }
+    if let Some(limit) = limits.max_event_exposure_usd {
+        match event_exposure_usd {
+            None => return Some("event exposure requires a verified event mapping".into()),
+            Some(exposure) if exposure + notional > limit => {
+                return Some(format!("event exposure would exceed ${limit:.2} limit"));
+            }
+            Some(_) => {}
+        }
     }
     None
 }
