@@ -11,6 +11,12 @@ use strathub_engine::{
 use strathub_feeds::sportsbook::SportsbookQuote;
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
+mod analytics;
+
+pub(crate) fn analytics(path: &Path) -> BundleResult<String> {
+    analytics::export(path)
+}
+
 pub(crate) const SCHEMA_VERSION: u32 = 2;
 type BundleResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1076,6 +1082,26 @@ mod tests {
         assert_eq!(audit["activity"], "order_attempts_recorded");
         assert_eq!(audit["reconstructed_account"]["fills"], fill_count);
         assert_eq!(audit["quotes_by_venue"]["kalshi"]["quotes"], 1);
+
+        let metrics: serde_json::Value = serde_json::from_str(&analytics(&path)?)?;
+        assert_eq!(metrics["replay_verified"], true);
+        assert_eq!(metrics["execution"]["attempt_coverage_complete"], true);
+        assert_eq!(
+            metrics["execution"]["recorded_counts"]["orders_with_fills"],
+            fill_count
+        );
+        assert!(metrics["risk"]["deployed_usd"].as_f64().unwrap() > 0.0);
+        assert!(
+            metrics["risk"]["unmapped_event_exposure_usd"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        let performance = &metrics["performance"];
+        let net = performance["net_pnl_usd"].as_f64().unwrap();
+        let gross = performance["gross_pnl_usd"].as_f64().unwrap();
+        let fees = performance["fees_usd"].as_f64().unwrap();
+        assert!((gross - fees - net).abs() < 1e-9);
 
         let comparison = serde_json::to_value(crate::exit_compare::compare(&path, 0.0, 0)?)?;
         assert_eq!(comparison["policies"].as_array().unwrap().len(), 3);

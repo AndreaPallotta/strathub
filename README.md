@@ -478,6 +478,26 @@ across subscription changes, and leave reductions available. Manual pairs use
 the market cap because they have no verified event mapping. Risk settings are
 recorded in the run manifest for replay and resume.
 
+A finalized paper bundle can also produce a versioned JSON metrics report.
+
+```sh
+cargo run -p strathub-cli -- analyze-run PATH_TO_RUN.bundle > paper-metrics.json
+```
+
+The report verifies replay, then reconstructs performance, drawdown, return on
+peak deployed capital, exposure by venue market, event and strategy, limit
+utilization, and execution outcomes from the recorded events. Closed-trade
+statistics allocate paid entry fees to sales and settlements. Event exposure
+aggregates verified market mappings, including contracts still held after rolling
+discovery. The settlement floor credits opposite outcomes within a single venue
+market and assumes the worst independently across different markets. Markets
+without verified mappings are reported separately.
+
+The fill-rate denominator includes rejected attempts and excludes observe-only
+and stale skips. Quote age and local processing time describe the simulation.
+Paper orders have no venue cancellation rate. Missing attempt reports in older
+bundles produce null execution rates.
+
 ### Supervise a paper run on Linux
 
 Build `strathub` first, then use an exclusive local run directory. The
