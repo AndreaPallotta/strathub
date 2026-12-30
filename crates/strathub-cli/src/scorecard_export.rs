@@ -267,6 +267,12 @@ fn build(
     scorecard["verified_bundle_run_ids"] = json!(runs);
     let mut output = serde_json::to_value(evaluation)?;
     output["source"] = json!({
+        "candidate": {
+            "strategy_id": STRATEGY,
+            "model_version": revision,
+            "venue": "kalshi_and_polymarket",
+            "execution_profile": "nfl_in_game_dual_venue_v1",
+        },
         "selection": SELECTION,
         "frozen_capture_configuration": capture,
         "configuration_run_id": reference.run_id,
@@ -381,6 +387,15 @@ mod tests {
         assert_eq!(output["games"][0]["outcome"], true);
         assert_eq!(output["games"][0]["model_net_pnl_usd"], 0.0);
         assert_eq!(output["games"][0]["routing"], "verified");
+        assert_eq!(output["source"]["candidate"]["strategy_id"], "nfl_in_game");
+        assert_eq!(
+            output["source"]["candidate"]["venue"],
+            "kalshi_and_polymarket"
+        );
+        assert_eq!(
+            output["source"]["candidate"]["model_version"],
+            "test-revision"
+        );
         assert_eq!(
             output["source"]["game_evidence"]["fixture"]["coverage"]["synchronized_quote_samples"],
             1

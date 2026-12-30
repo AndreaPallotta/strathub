@@ -41,6 +41,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A non-alpha release compares its source with the reviewed candidate.
+          fetch-depth: ${{ github.ref_type == 'tag' && !contains(github.ref_name, '-alpha') && '0' || '1' }}
+
+      - name: Validate release evidence before compiling
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: python scripts/release-readiness.py --tag "$GITHUB_REF_NAME" --repository "$GITHUB_REPOSITORY"
 
       - uses: actions/setup-node@v4
         with:

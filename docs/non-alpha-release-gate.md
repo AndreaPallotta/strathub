@@ -1,38 +1,68 @@
 # Non-alpha release evidence
 
-The tagged release packager validates a candidate before it uploads release
-assets. Alpha tags retain their existing path. Manual branch builds remain
-available for testing packages without publishing a release.
+Alpha tags and manual branch builds remain available for testing. Before a
+non-alpha build, the release workflow validates the evidence on each target.
+The packager repeats the check before collecting installers. The checker
+runs offline. It cannot place orders, validate an operator's identity or
+independently authenticate a saved venue response. Human review of the
+source records and separate explicit authorization are required.
 
-For a non-alpha tag, add a reviewed, credential-free
-`docs/release-evidence/<tag>.json` on the candidate branch. The version in
-Tauri's app manifest must match the tag. Use schema version 1 and include the
-exact tag. Each evidence section has a passing `status` and a
-`review_url` pointing to the corresponding StratHub issue, PR, or Actions run.
+## Before a funded trial
 
-| Section | Additional fields and required evidence |
+Keep the reviewed plan and redacted reports under `docs/release-evidence/`.
+Never commit private checkpoints, credentials, raw order IDs or key names.
+Use UTF-8 JSON with LF endings. References are checkout-relative paths
+and lowercase SHA-256 digests of the reviewed files. For example, record
+the output of `sha256sum docs/release-evidence/holdout.json` as
+`holdout.report_sha256` alongside `holdout.report_path`.
+
+The plan has `schema_version` 2, the intended non-alpha `tag` and the sections
+below. Each section needs `status` set to `pass` and a `review_url` for a
+StratHub issue, pull request or Actions run. Review the independent 48-hour
+infrastructure trial separately from the strategy's held-out games.
+
+| Plan section | Required observations |
 | --- | --- |
-| `holdout` | `report_path` inside the checkout, pointing to a passing scorecard with verified replay bundle IDs. |
-| `demo_strategy` | Replay-verified strategy intent accepted by the guarded demo router. |
-| `production_preflight` | Separate production read-only credentials and verified account and market identity. |
-| `demo_lifecycle` | Reconciled positive demo fill and bounded exit, including recovery. |
-| `production_rehearsal` | Completed control matrix, including unresolved-order and account-halt handling. |
-| `packaging` | `platforms` containing `linux-x64`, `windows-x64`, `macos-arm64`, and `macos-x64`. Review clean package smoke results for the candidate. |
-| `kill_switch` | Reconciled canary halt and rollback evidence. |
-| `canary` | Prior approval and reconciled results. Record `operator_approved`, `approved_at`, `reconciled`, `account_alias`, `allowed_markets`, `max_order_contracts`, `max_exposure_cents`, `stop_loss_cents`, `window_started_at`, `window_ended_at`, and `rollback`. The reconciled report must include `routed_markets`, `largest_order_contracts`, `peak_exposure_cents`, `peak_loss_cents`, `first_order_at`, and `last_order_at`. |
+| `paper_trial` | `audit_path`, `audit_sha256`, `replay_path`, `replay_sha256` from the same identified 48-hour trial. Require a verified restart, continuous recorder and market coverage, no processing errors, and matching account totals. |
+| `holdout` | `report_path` and `report_sha256` for the complete exported scorecard. Include the frozen protocol, source build, per-game replay links, outcomes, paired P&L, routing evidence and no-trade games. The gate checks at least 30 games and recomputes calibration, settled drawdown and the paired 95% interval. |
+| `demo_strategy` | `candidate` matching the approved strategy and a review of the accepted order from the demo report. |
+| `demo_lifecycle` | `report_path` and `report_sha256` from [the offline demo review](execution-risk-rehearsal.md), including the matching strategy journal and forced-restart receipt. Require the complete recovery matrix, no active intent and a flat last checkpoint. |
+| `production_rehearsal` | `report_path` and `report_sha256` for every execution fixture on the clean candidate revision. This supports the separate live demo review. |
+| `production_preflight` | Reviewed `account_alias` and a `reports` array of `report_path` and `report_sha256` objects, one per approved market. Use the GET-only `kalshi-production-check --strategy-samples` reports. A manual price probe or a no-signal observation cannot qualify. |
+| `packaging` | `build_revision` and `platforms` containing exactly `linux-x64`, `windows-x64`, `macos-arm64` and `macos-x64`. Review the clean package smoke results. |
+| `canary` | `candidate`, `operator_approved`, `approved_at`, `account_alias`, `allowed_markets`, `max_order_contracts`, `max_exposure_cents`, `stop_loss_cents`, `window_started_at`, `window_ended_at` and `rollback`. Use explicit ticker strings, positive integer limits and timezone-aware ISO 8601 timestamps. |
 
-Record approval and limits before the session starts. Use timezone-aware ISO
-8601 timestamps. Each reconciled observation must fit its approved limit and
-each routed ticker must appear on the allowlist.
+The candidate identifies the exact `strategy_id`, `model_version` (full Git
+revision), `venue` and `execution_profile`. The currently supported demo and
+read-only production rehearsal use `mean_reversion_mm`, `kalshi` and
+`post_only_yes_one_contract_v1`. The frozen `nfl_in_game` two-venue research
+uses a different profile. Its scorecard cannot qualify the passive route.
+Changing an evidence label cannot make the strategies equivalent. Keep
+funded trading deferred until the same candidate has qualifying observations.
 
-Before the trial, validate the reviewed prerequisites and approved window. Use
-the same evidence fields except for canary results and the kill-switch result.
+Use the intended release version in the candidate build. Record the approval
+after the prerequisite checks and before the trial starts. Validate the
+reviewed plan while its window is still pending or open.
 
 ```sh
-python3 scripts/release-readiness.py --repository AndreaPallotta/strathub --canary-plan PATH_TO_APPROVED_PLAN.json
+python3 scripts/release-readiness.py --repository AndreaPallotta/strathub \\
+  --canary-plan docs/release-evidence/approved-plan.json
 ```
 
-The approval and evidence links are review records. The release gate cannot
-authorize or execute a canary. Keep account IDs, credential material and raw
-private account payloads outside tracked evidence. If the operator has
-deferred funded trading, continue with alpha tags or non-publishing builds.
+## After a supervised trial
+
+Keep the approved plan intact. Add `docs/release-evidence/<tag>.json` with
+`schema_version` 2, the exact `tag`, `approved_plan_path`, `approved_plan_sha256`,
+a reviewed `canary` result and a reviewed `kill_switch` result. Both results
+must repeat the approved `candidate` and `account_alias`, include their own
+passing review links and confirm `reconciled`.
+
+- Record `routed_markets`, `largest_order_contracts`, `peak_exposure_cents`,
+  `peak_loss_cents`, `first_order_at` and `last_order_at` in the canary result.
+  Orders must fit the original time window, allowlist and limits.
+- Record `halted`, `halted_at`, `resting_orders` and `exposure_cents` after the
+  last order. Reconcile all outstanding orders and exposure to zero.
+- Wait for the approved window to end. The tag must match the desktop
+  version. The reviewed build must be an ancestor of the release commit.
+  Changes to application, dependency, packaging or workflow sources require
+  new evidence. Evidence-only commits can follow the reviewed build.
