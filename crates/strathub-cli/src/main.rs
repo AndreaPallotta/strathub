@@ -317,6 +317,11 @@ enum Command {
         #[arg(long)]
         journal: PathBuf,
     },
+    /// Verify a venue settlement against the last journaled demo holding.
+    KalshiDemoAuditSettlement {
+        #[arg(long)]
+        ticker: String,
+    },
     /// Persistently stop demo submissions and cancel the recorded smoke order.
     KalshiDemoHalt,
     /// Clear the demo halt after checking the account and any recorded order.
@@ -1965,6 +1970,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_bid_cents,
         }) => demo_strategy::run(&ticker, &journal, samples, max_bid_cents).await,
         Some(Command::KalshiDemoStrategyReplay { journal }) => demo_strategy::replay(&journal),
+        Some(Command::KalshiDemoAuditSettlement { ticker }) => {
+            demo_smoke::audit_settlement(&ticker).await
+        }
         Some(Command::KalshiDemoHalt) => demo_smoke::halt().await,
         Some(Command::KalshiDemoResume { confirm_demo: _ }) => demo_smoke::resume().await,
         None | Some(Command::Version) => Ok(format_version()),

@@ -12,6 +12,8 @@ use strathub_feeds::kalshi_demo::{
 };
 
 mod risk;
+mod settlement;
+pub(crate) use settlement::audit_settlement;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(super) struct RouteMeta {

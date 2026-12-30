@@ -19,3 +19,16 @@ position open, reconcile the position and cash, and review its bounded exit.
 Exercise a venue or network gap, unresolved intent and halt recovery. Retain
 the local journal and publish an anonymized result. Fixture evidence alone
 leaves live demo and production rehearsal pending.
+
+
+When the last reconciled route holds one demo YES position and the venue later
+settles that market, compare the venue result with the durable account journal:
+
+```sh
+strathub kalshi-demo-audit-settlement --ticker YOUR_DEMO_TICKER
+```
+
+The audit checks the same demo account, the settlement clock and quantity, the
+binary payout, and the exact cash change with a flat account. The routing halt
+and journal stay in place for review. The command reads the
+[Kalshi settlement endpoint](https://docs.kalshi.com/api-reference/portfolio/get-settlements).
