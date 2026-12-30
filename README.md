@@ -68,7 +68,12 @@ strathub kalshi-production-check --demo-checkpoint demo-account.json \
 The preflight uses the fixed production read origin. It verifies that the
 credential is distinct from the saved demo key, that the venue returns the
 expected primary-account read scope, and that the selected binary market and
-balance are readable. It exposes no order route and always reports production
+balance are readable. The report checks primary-account holdings and resting
+orders and verifies the trading state for the market's exchange index using
+Kalshi's [positions](https://docs.kalshi.com/api-reference/portfolio/get-positions),
+[orders](https://docs.kalshi.com/api-reference/orders/get-orders), and
+[exchange status](https://docs.kalshi.com/api-reference/exchange/get-exchange-status)
+endpoints. It exposes no order route and always reports production
 arming as disabled. The funded gate requires separate demo and operator
 acceptance.
 

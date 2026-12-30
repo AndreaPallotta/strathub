@@ -37,6 +37,33 @@ struct Market {
     ticker: String,
     market_type: String,
     status: String,
+    exchange_index: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ExchangeStatus {
+    exchange_active: bool,
+    trading_active: bool,
+    exchange_index_statuses: Vec<ExchangeIndexStatus>,
+}
+
+#[derive(Deserialize)]
+struct ExchangeIndexStatus {
+    exchange_index: i64,
+    exchange_active: bool,
+    trading_active: bool,
+}
+
+#[derive(Deserialize)]
+struct RestingPage {
+    orders: Vec<serde::de::IgnoredAny>,
+    cursor: String,
+}
+
+#[derive(Deserialize)]
+struct PositionsPage {
+    market_positions: Vec<serde::de::IgnoredAny>,
+    cursor: String,
 }
 
 #[derive(Serialize)]
@@ -47,6 +74,8 @@ pub struct ProductionReadiness {
     market_ticker: String,
     market_status: String,
     account_balance_read: bool,
+    primary_account_flat: bool,
+    market_trading_active: bool,
     production_armed: bool,
 }
 
@@ -105,6 +134,38 @@ impl KalshiProductionReadClient {
         if market.ticker != ticker || market.market_type != "binary" {
             return Err(invalid("production market identity or type did not match"));
         }
+        let resting: RestingPage = self
+            .get(
+                "/trade-api/v2/portfolio/orders",
+                &[("subaccount", "0"), ("status", "resting"), ("limit", "1")],
+            )
+            .await?;
+        let positions: PositionsPage = self
+            .get(
+                "/trade-api/v2/portfolio/positions",
+                &[
+                    ("subaccount", "0"),
+                    ("count_filter", "position"),
+                    ("limit", "1"),
+                ],
+            )
+            .await?;
+        let exchange: ExchangeStatus = self.get("/trade-api/v2/exchange/status", &[]).await?;
+        let mut statuses = exchange
+            .exchange_index_statuses
+            .iter()
+            .filter(|status| market.exchange_index == Some(status.exchange_index));
+        let market_trading_active = matches!(market.status.as_str(), "active" | "open")
+            && exchange.exchange_active
+            && exchange.trading_active
+            && matches!((statuses.next(), statuses.next()), (Some(status), None)
+                if status.exchange_active && status.trading_active);
+        let primary_account_flat = resting.orders.is_empty()
+            && resting.cursor.is_empty()
+            && positions.market_positions.is_empty()
+            && positions.cursor.is_empty()
+            && balance.portfolio_value == 0;
+
         Ok(ProductionReadiness {
             environment: "kalshi_production",
             scope: "read",
@@ -112,6 +173,8 @@ impl KalshiProductionReadClient {
             market_ticker: market.ticker,
             market_status: market.status,
             account_balance_read: true,
+            primary_account_flat,
+            market_trading_active,
             production_armed: false,
         })
     }
@@ -208,7 +271,19 @@ mod tests {
                 ),
                 (
                     "/trade-api/v2/markets/FIXTURE-A",
-                    r#"{"market":{"ticker":"FIXTURE-A","market_type":"binary","status":"active"}}"#,
+                    r#"{"market":{"ticker":"FIXTURE-A","market_type":"binary","status":"active","exchange_index":0}}"#,
+                ),
+                (
+                    "/trade-api/v2/portfolio/orders?subaccount=0&status=resting&limit=1",
+                    r#"{"orders":[],"cursor":""}"#,
+                ),
+                (
+                    "/trade-api/v2/portfolio/positions?subaccount=0&count_filter=position&limit=1",
+                    r#"{"market_positions":[],"cursor":"unread-page"}"#,
+                ),
+                (
+                    "/trade-api/v2/exchange/status",
+                    r#"{"exchange_active":true,"trading_active":true,"exchange_index_statuses":[{"exchange_index":0,"exchange_active":true,"trading_active":false}]}"#,
                 ),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -233,6 +308,8 @@ mod tests {
         });
         let report = client.check("fixture account", "FIXTURE-A").await.unwrap();
         assert_eq!(report.market_ticker, "FIXTURE-A");
+        assert!(!report.primary_account_flat);
+        assert!(!report.market_trading_active);
         assert!(!report.production_armed);
         server.await.unwrap();
     }
