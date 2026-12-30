@@ -484,7 +484,8 @@ A finalized paper bundle can also produce a versioned JSON metrics report.
 cargo run -p strathub-cli -- analyze-run PATH_TO_RUN.bundle > paper-metrics.json
 ```
 
-The report verifies replay, then reconstructs performance, drawdown, return on
+Open the JSON from **Run Analytics** in the dashboard. The report verifies replay,
+then reconstructs performance, drawdown, return on
 peak deployed capital, exposure by venue market, event and strategy, limit
 utilization, and execution outcomes from the recorded events. Closed-trade
 statistics allocate paid entry fees to sales and settlements. Event exposure

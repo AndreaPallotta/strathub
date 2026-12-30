@@ -32,7 +32,7 @@ import { EngineMetricsWidget } from '../status/EngineMetricsWidget';
 import { useEngineStore } from '../../state/engineStore';
 import { fetchAppVersion, type AppVersionInfo } from '../../api/engine';
 
-export type NavTab = 'dashboard' | 'strategies' | 'positions' | 'feeds' | 'backtest' | 'optimizer' | 'webhooks' | 'logs';
+export type NavTab = 'dashboard' | 'analytics' | 'strategies' | 'positions' | 'feeds' | 'backtest' | 'optimizer' | 'webhooks' | 'logs';
 
 type AppShellLayoutProps = {
   children: ReactNode;
@@ -109,6 +109,15 @@ export function AppShellLayout({ children, activeTab, onTabChange }: AppShellLay
               leftSection={<IconDashboard size={18} stroke={1.5} />}
               active={activeTab === 'dashboard'}
               onClick={() => handleNavChange('dashboard')}
+              variant="light"
+              color="sky"
+              style={{ borderRadius: 6 }}
+            />
+            <NavLink
+              label="Run Analytics"
+              leftSection={<IconActivity size={18} stroke={1.5} />}
+              active={activeTab === 'analytics'}
+              onClick={() => handleNavChange('analytics')}
               variant="light"
               color="sky"
               style={{ borderRadius: 6 }}

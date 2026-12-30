@@ -4,6 +4,7 @@ import { IconRss, IconTrendingUp, IconCpu, IconBriefcase, IconActivity } from '@
 
 import { AppShellLayout, type NavTab } from './components/layout/AppShellLayout';
 
+import { RunAnalyticsPanel } from './components/analytics/RunAnalyticsPanel';
 import { PnlPanel } from './components/pnl/PnlPanel';
 import { StrategiesPanel } from './components/strategies/StrategiesPanel';
 import { PositionsPanel } from './components/positions/PositionsPanel';
@@ -96,7 +97,8 @@ function App() {
   return (
     <AppShellLayout activeTab={activeTab} onTabChange={setActiveTab}>
       <Container fluid p={0}>
-        <PresentationFilters />
+        {activeTab !== 'analytics' && <PresentationFilters />}
+        {activeTab === 'analytics' && <RunAnalyticsPanel />}
         {activeTab === 'dashboard' && (
           <Stack gap="md">
             {/* Top Row: Hero Metric Cards */}

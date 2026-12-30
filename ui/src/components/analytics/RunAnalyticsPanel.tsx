@@ -1,0 +1,178 @@
+import { useRef, useState } from 'react';
+import { Alert, Button, FileButton, Group, Paper, SimpleGrid, Stack, Table, Text, Title } from '@mantine/core';
+
+type Format = 'money' | 'percent' | 'count' | 'milliseconds' | 'cents';
+type Metric = readonly [key: string, label: string, format: Format];
+type Value = Record<string, unknown>;
+
+const performance: Metric[] = [
+  ['net_pnl_usd', 'Net PnL', 'money'],
+  ['realized_pnl_usd', 'Realized PnL', 'money'],
+  ['unrealized_pnl_usd', 'Unrealized PnL', 'money'],
+  ['gross_pnl_usd', 'Gross PnL', 'money'],
+  ['fees_usd', 'Fees', 'money'],
+  ['max_drawdown_usd', 'Maximum drawdown', 'money'],
+  ['return_on_peak_deployed', 'Return on peak capital', 'percent'],
+  ['win_rate', 'Closed-trade win rate', 'percent'],
+];
+const risk: Metric[] = [
+  ['capital_at_risk_usd', 'Capital at risk', 'money'],
+  ['peak_capital_at_risk_usd', 'Peak capital at risk', 'money'],
+  ['open_settlement_pnl_floor_usd', 'Open settlement PnL floor', 'money'],
+  ['global_exposure_utilization', 'Global exposure utilization', 'percent'],
+  ['peak_daily_loss_utilization', 'Peak daily loss utilization', 'percent'],
+];
+const execution: Metric[] = [
+  ['fill_rate', 'Fill rate', 'percent'],
+  ['partial_fill_rate', 'Partial fill rate', 'percent'],
+  ['estimated_adverse_cost_per_contract_usd', 'Adverse cost per contract', 'cents'],
+  ['mean_quote_age_ms', 'Mean quote age', 'milliseconds'],
+  ['mean_local_processing_ms', 'Mean local processing', 'milliseconds'],
+];
+
+function object(value: unknown): Value {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Value : {};
+}
+
+const usd = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
+const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 2 });
+
+function format(value: unknown, unit: Format) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  switch (unit) {
+    case 'money': return usd.format(value);
+    case 'percent': return percent.format(value);
+    case 'count': return value.toLocaleString();
+    case 'milliseconds': return `${value.toFixed(1)} ms`;
+    case 'cents': return `${(value * 100).toFixed(2)}¢`;
+  }
+}
+
+function MetricGroup({ title, data, metrics }: { title: string; data: Value; metrics: Metric[] }) {
+  return (
+    <Stack gap="xs">
+      <Title order={3}>{title}</Title>
+      <SimpleGrid cols={{ base: 2, md: 3, xl: 4 }}>
+        {metrics.map(([key, label, unit]) => (
+          <Paper key={key} p="sm" withBorder>
+            <Text size="sm" c="dimmed">{label}</Text>
+            <Text size="lg" fw={600}>{format(data[key], unit)}</Text>
+          </Paper>
+        ))}
+      </SimpleGrid>
+    </Stack>
+  );
+}
+
+function exposureRows(value: unknown, kind: 'market' | 'event' | 'strategy') {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry: unknown) => {
+    const row = object(entry);
+    const id = row[`${kind}_id`];
+    if (typeof id !== 'string') return [];
+    const venue = typeof row.venue === 'string' ? row.venue : null;
+    return [{
+      label: venue ? `${venue} · ${id}` : id,
+      event: typeof row.event_id === 'string' ? row.event_id : '—',
+      deployed: kind === 'market' ? object(row.exposure).deployed_usd : row.deployed_usd,
+      utilization: row.utilization,
+    }];
+  });
+}
+
+export function RunAnalyticsPanel() {
+  const [report, setReport] = useState<Value | null>(null);
+  const [error, setError] = useState('');
+  const latestSelection = useRef(0);
+
+  async function load(file: File | null) {
+    if (!file) return;
+    const selection = ++latestSelection.current;
+    try {
+      const parsed = object(JSON.parse(await file.text()));
+      if (parsed.schema_version !== 1 || parsed.mode !== 'paper' || parsed.replay_verified !== true
+        || typeof parsed.run_id !== 'string'
+        || typeof object(parsed.performance).net_pnl_usd !== 'number'
+        || typeof object(parsed.risk).deployed_usd !== 'number'
+        || typeof object(parsed.execution).attempt_coverage_complete !== 'boolean') {
+        throw new Error('Choose a version 1 paper metrics JSON file exported by analyze-run.');
+      }
+      if (selection !== latestSelection.current) return;
+      setReport(parsed);
+      setError('');
+    } catch (problem) {
+      if (selection !== latestSelection.current) return;
+      setError(problem instanceof SyntaxError
+        ? 'The selected file is not valid JSON.'
+        : problem instanceof Error ? problem.message : 'Unable to read the selected file.');
+    }
+  }
+
+  const riskData = object(report?.risk);
+  const executionData = object(report?.execution);
+  const counts = object(executionData.recorded_counts);
+  const blocks = Object.entries(object(counts.risk_blocks_by_limit));
+  return (
+    <Stack gap="lg">
+      <Group justify="space-between">
+        <Title order={2}>Paper Run Analytics</Title>
+        <FileButton accept=".json,application/json" onChange={(file) => void load(file)}>
+          {(props) => <Button {...props}>Open report</Button>}
+        </FileButton>
+      </Group>
+      {error && <Alert color="red" role="alert">{error}</Alert>}
+      {!report && <Text c="dimmed">Open a JSON report produced by <code>strathub analyze-run</code>.</Text>}
+      {report && (
+        <>
+          <Text size="sm" c="dimmed">
+            {String(report.run_id)} · {String(report.session_status)} · replay verified
+          </Text>
+          <MetricGroup title="Performance" data={object(report.performance)} metrics={performance} />
+          <MetricGroup title="Risk" data={riskData} metrics={risk} />
+          {(['event', 'market', 'strategy'] as const).map((kind) => {
+            const rows = exposureRows(riskData[`by_${kind}`], kind);
+            if (rows.length === 0) return null;
+            return (
+              <Paper key={kind} p="sm" withBorder>
+                <Title order={4}>Exposure by {kind}</Title>
+                <Table.ScrollContainer minWidth={460} maxHeight={320}>
+                  <Table>
+                    <Table.Thead>
+                      <Table.Tr>
+                        <Table.Th>{kind}</Table.Th>
+                        {kind === 'market' && <Table.Th>Event</Table.Th>}
+                        <Table.Th>Deployed</Table.Th>
+                        <Table.Th>Limit used</Table.Th>
+                      </Table.Tr>
+                    </Table.Thead>
+                    <Table.Tbody>
+                      {rows.map((row) => (
+                        <Table.Tr key={row.label}>
+                          <Table.Td>{row.label}</Table.Td>
+                          {kind === 'market' && <Table.Td>{row.event}</Table.Td>}
+                          <Table.Td>{format(row.deployed, 'money')}</Table.Td>
+                          <Table.Td>{format(row.utilization, 'percent')}</Table.Td>
+                        </Table.Tr>
+                      ))}
+                    </Table.Tbody>
+                  </Table>
+                </Table.ScrollContainer>
+              </Paper>
+            );
+          })}
+          <MetricGroup title="Execution" data={{ ...executionData, rejected: counts.rejected }}
+            metrics={[...execution, ['rejected', 'Recorded rejections', 'count']]} />
+          {executionData.attempt_coverage_complete === false && (
+            <Text size="sm" c="dimmed">Some order attempts are missing from this bundle.</Text>
+          )}
+          {blocks.length > 0 && (
+            <Text size="sm">
+              Risk blocks · {blocks.map(([limit, count]) =>
+                `${limit.replaceAll('_', ' ')} ${format(count, 'count')}`).join(' · ')}
+            </Text>
+          )}
+        </>
+      )}
+    </Stack>
+  );
+}
