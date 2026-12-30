@@ -29,6 +29,8 @@ struct Observation {
     kickoff_ms: i64,
     observed_at_ms: i64,
     decision_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_at_ms: Option<i64>,
     home_won: bool,
     home_score_margin: i16,
     game_seconds_remaining: u16,
@@ -92,6 +94,9 @@ impl Observation {
         !self.game_id.is_empty()
             && self.kickoff_ms <= self.decision_at_ms
             && self.observed_at_ms <= self.decision_at_ms
+            && self
+                .completed_at_ms
+                .is_none_or(|completed| self.decision_at_ms < completed)
             && self.game_seconds_remaining <= 3_600
             && self.play.as_ref().is_none_or(|play| {
                 (1..=4).contains(&play.down)
@@ -179,6 +184,7 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
     let mut holdout = BTreeMap::<_, Vec<_>>::new();
     let mut reference = BTreeMap::<_, Vec<_>>::new();
     let mut missing_context = 0;
+    let mut crossing_cutoff = BTreeSet::new();
     for row in &input.rows {
         if !row.validate() {
             return Err(format!(
@@ -187,12 +193,17 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             )
             .into());
         }
-        let label = (row.kickoff_ms, row.home_won);
+        let label = (row.kickoff_ms, row.home_won, row.completed_at_ms);
         if labels
             .insert(row.game_id.as_str(), label)
             .is_some_and(|previous| previous != label)
         {
             return Err(format!("inconsistent kickoff or outcome for {}", row.game_id).into());
+        }
+        if row.kickoff_ms < input.holdout_start_ms
+            && row.completed_at_ms.unwrap_or(row.decision_at_ms) >= input.holdout_start_ms
+        {
+            crossing_cutoff.insert(row.game_id.as_str());
         }
         if row.play.is_none() {
             missing_context += 1;
@@ -208,6 +219,11 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             }
         }
     }
+    train.retain(|game, _| !crossing_cutoff.contains(game));
+    let train_games_without_completion_time = train
+        .values()
+        .filter(|rows| rows[0].completed_at_ms.is_none())
+        .count();
     if train.is_empty() || holdout.is_empty() {
         return Err(
             "train and holdout each need a distinct game with complete play context".into(),
@@ -231,6 +247,9 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
         "model": "score_clock_with_fitted_play_context",
         "holdout_start_ms": input.holdout_start_ms,
         "train_games": train.len(), "holdout_games": holdout.len(),
+        "pre_holdout_games_excluded_for_label_timing": crossing_cutoff.len(),
+        "training_games_without_completion_time": train_games_without_completion_time,
+        "training_label_timing_verified": train_games_without_completion_time == 0,
         "rows_without_context": missing_context,
         "holdout_games_with_pregame_prior": holdout.values().filter(|rows| {
             rows.iter().any(|row| row.pregame_home_probability.is_some())
@@ -357,7 +376,7 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
                             game.pair.kickoff_ms,
                         )
                         .or_else(|| market_priors.get(&key).copied());
-                        let Some(row) = recorded_observation(
+                        let Some(mut row) = recorded_observation(
                             state,
                             &key,
                             game.pair.kickoff_ms,
@@ -367,6 +386,7 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
                         ) else {
                             continue;
                         };
+                        row.completed_at_ms = game.final_score_at_ms;
                         if duplicates.insert((key.clone(), state.period, state.clock_seconds)) {
                             bundle_games.insert(key);
                             rows.push(row);
@@ -504,6 +524,7 @@ fn recorded_observation(
         kickoff_ms,
         observed_at_ms: state.observed_at_ms,
         decision_at_ms: now,
+        completed_at_ms: None,
         home_won,
         home_score_margin: i16::try_from(score_margin).ok()?,
         game_seconds_remaining: seconds,
@@ -522,6 +543,34 @@ pub(crate) fn benchmark(path: &Path) -> BenchmarkResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chronological_split_excludes_training_games_whose_labels_arrived_late() {
+        let row = |game, kickoff, decision, final_at| {
+            serde_json::json!({
+                "game_id": game, "kickoff_ms": kickoff, "observed_at_ms": decision,
+                "decision_at_ms": decision, "completed_at_ms": final_at, "home_won": true,
+                "home_score_margin": 3, "game_seconds_remaining": 900,
+                "play": {"home_has_possession": true, "yards_to_end_zone": 24, "down": 2,
+                    "yards_to_go": 4, "home_timeouts": 1, "away_timeouts": 2},
+            })
+        };
+        let input = serde_json::from_value(serde_json::json!({
+            "holdout_start_ms": 2000,
+            "rows": [
+                row("early-final", 1000, 1400, Some(1900)),
+                row("overlap", 1500, 1800, Some(2200)),
+                row("legacy-late", 1600, 2001, None),
+                row("holdout", 2300, 2400, Some(2700)),
+            ]
+        }))
+        .unwrap();
+        let report = evaluate(&input).unwrap();
+        assert_eq!(report["train_games"], 1);
+        assert_eq!(report["holdout_games"], 1);
+        assert_eq!(report["pre_holdout_games_excluded_for_label_timing"], 2);
+        assert_eq!(report["training_label_timing_verified"], true);
+    }
 
     #[test]
     fn market_prior_is_point_in_time_depth_checked_and_home_oriented() {

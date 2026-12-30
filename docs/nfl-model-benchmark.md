@@ -10,6 +10,10 @@ Run `cargo run -p strathub-cli -- benchmark-nfl-model observations.json` to
 fit a logistic adjustment to the score-and-clock baseline. It uses pregame
 strength, possession, field position, down and distance, and timeouts. A
 chronological split by kickoff keeps every observation of a game in one split.
+The training split excludes games whose observed completion falls on or after
+the cutoff. Recorded bundles include the completion timestamp. Legacy
+observations without it are identified as having unverified training label
+timing, and games with late observations are still excluded.
 The report compares game-weighted Brier scores on identical holdout rows.
 It fits a second play-context model with the pregame input omitted to measure
 the prior's incremental contribution. It also includes an optional matched
