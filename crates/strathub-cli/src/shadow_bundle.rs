@@ -468,6 +468,9 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
 #[derive(Default, Serialize)]
 struct PriorCoverage {
     refresh_events: usize,
+    refreshes_with_usable_matches: usize,
+    first_refresh_at_ms: Option<i64>,
+    last_refresh_at_ms: Option<i64>,
     received_quotes: usize,
     usable_matches: usize,
     quota_exhausted: bool,
@@ -570,9 +573,6 @@ fn prior_calibration(
 
 pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> BundleResult<String> {
     let manifest = read_manifest(path)?;
-    if !manifest.sportsbook_prior {
-        return Err("bundle was recorded without the sportsbook prior".into());
-    }
     let expected = completed_summary(path)?;
     let holdout = holdout_start_ms.unwrap_or(manifest.started_at_ms);
     let mut with_calibration = Calibration::default();
@@ -584,19 +584,54 @@ pub(crate) fn compare_signals(path: &Path, holdout_start_ms: Option<i64>) -> Bun
     if with_prior != expected {
         return Err("replay summary differs from recording".into());
     }
-    if recorded.prior_coverage.usable_matches == 0 {
-        return Err("bundle contains no usable, uniquely matched sportsbook observations".into());
+    if !manifest.sportsbook_prior || recorded.prior_coverage.usable_matches == 0 {
+        let reason = if manifest.sportsbook_prior {
+            "no_usable_sportsbook_matches"
+        } else {
+            "sportsbook_prior_not_recorded"
+        };
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": manifest.run_id,
+            "status": "insufficient_data",
+            "reason": reason,
+            "matched_bookmaker_quotes": recorded.prior_coverage.usable_matches,
+            "sportsbook_coverage": recorded.prior_coverage,
+            "calibration": prior_calibration(&with_calibration, &base_calibration, Some(holdout)),
+            "holdout_economics": null,
+            "delta_mark_to_market_pnl_usd": null,
+        }))?);
     }
     let baseline = replay_observed(path, &manifest, false, |engine, id, clock, keys| {
         base_calibration.observe(engine, id, clock, keys, holdout, Some(&with_calibration))
     })?
     .final_summary(&expected)?;
+    let calibration = prior_calibration(&with_calibration, &base_calibration, Some(holdout));
+    let paired_games = calibration["paired_completed_games"]
+        .as_u64()
+        .unwrap_or_default();
+    let delta = with_prior.total_pnl_usd - baseline.total_pnl_usd;
+    let economics = if expected.status != "completed" {
+        serde_json::json!({"status": "insufficient_data", "reason": "session_did_not_complete"})
+    } else if holdout > manifest.started_at_ms {
+        serde_json::json!({"status": "insufficient_data", "reason": "bundle_includes_pre_holdout_execution"})
+    } else if paired_games == 0 {
+        serde_json::json!({"status": "insufficient_data", "reason": "no_paired_completed_games"})
+    } else {
+        serde_json::json!({
+            "status": "reported",
+            "scope": "entire_holdout_session_mark_to_market",
+            "delta_mark_to_market_pnl_usd": delta,
+        })
+    };
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "run_id": manifest.run_id,
         "matched_bookmaker_quotes": recorded.prior_coverage.usable_matches,
         "sportsbook_coverage": recorded.prior_coverage,
-        "calibration": prior_calibration(&with_calibration, &base_calibration, Some(holdout)),
-        "delta_mark_to_market_pnl_usd": with_prior.total_pnl_usd - baseline.total_pnl_usd,
+        "status": if paired_games > 0 { "comparison_available" } else { "insufficient_data" },
+        "calibration": calibration,
+        "holdout_economics": economics,
+        "delta_mark_to_market_pnl_usd": delta,
+        "delta_scope": "entire_session",
         "sportsbook_prior": with_prior,
         "scoreboard_only": baseline,
     }))?)
@@ -772,6 +807,10 @@ fn replay_observed(
             Event::Sportsbook { quotes } => {
                 observations += quotes.len();
                 prior_coverage.refresh_events += 1;
+                prior_coverage
+                    .first_refresh_at_ms
+                    .get_or_insert(received_at_ms);
+                prior_coverage.last_refresh_at_ms = Some(received_at_ms);
                 prior_coverage.received_quotes += quotes.len();
                 for quote in &quotes {
                     prior_coverage.earliest_source_at_ms = prior_coverage
@@ -784,8 +823,9 @@ fn replay_observed(
                 }
                 if verify_recorded {
                     engine.update_sportsbook_quotes(&quotes);
-                    prior_coverage.usable_matches +=
-                        engine.usable_sportsbook_matches_at(received_at_ms);
+                    let matches = engine.usable_sportsbook_matches_at(received_at_ms);
+                    prior_coverage.usable_matches += matches;
+                    prior_coverage.refreshes_with_usable_matches += usize::from(matches > 0);
                 }
             }
             Event::SportsbookQuotaExhausted => {
@@ -1334,6 +1374,17 @@ mod tests {
         engine.finish_shadow_session_at("completed", kickoff + 3_000);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, fills)?)?;
         let comparison: serde_json::Value = serde_json::from_str(&compare_signals(&path, None)?)?;
+        let mid_session: serde_json::Value =
+            serde_json::from_str(&compare_signals(&path, Some(manifest.started_at_ms + 1))?)?;
+        assert_eq!(
+            mid_session["holdout_economics"]["reason"],
+            "bundle_includes_pre_holdout_execution"
+        );
+        assert_eq!(mid_session["delta_scope"], "entire_session");
+        assert_eq!(
+            comparison["sportsbook_coverage"]["refreshes_with_usable_matches"],
+            1
+        );
         fs::remove_dir_all(temp)?;
         assert_eq!(comparison["sportsbook_prior"]["fills"], 1);
         assert_eq!(comparison["scoreboard_only"]["fills"], 0);

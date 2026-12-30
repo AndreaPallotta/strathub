@@ -635,7 +635,11 @@ scoreboard inputs are fresh. Other venue feed holds still block new entries.
 Manual and accounting holds, restart warmup, and route limits apply to exits.
 
 To evaluate it, capture full games, then run `audit-run` and `replay-run` on the
-bundle. Use `compare-signals` on bundles with matched sportsbook observations.
+bundle. `compare-signals` includes a coverage report for bundles with missing
+or unmatched sportsbook data. Its top-level PnL difference covers the entire
+recording. A later holdout cutoff limits calibration, and the report withholds
+holdout economics when the recording includes earlier execution. For economic
+holdout evidence, start a fresh paper session at or after the frozen cutoff.
 Its calibration comparison uses the first in-game forecast with a sportsbook
 prior and the scoreboard-only prediction at the same recorded timeline entry.
 It counts completed games with no prior-backed forecast separately. Use it to
