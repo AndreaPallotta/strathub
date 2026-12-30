@@ -78,16 +78,19 @@ pub struct DemoMarketIdentity {
 
 impl DemoMarketIdentity {
     pub fn is_open_winner(&self, ticker: &str) -> bool {
-        let label = self.yes_sub_title.trim();
         self.ticker == ticker
             && self.market_type == "binary"
             && matches!(self.status.as_str(), "active" | "open")
-            && !label.is_empty()
-            && self
-                .rules_primary
-                .to_ascii_lowercase()
-                .starts_with(&format!("if {} wins ", label.to_ascii_lowercase()))
+            && winner_rules(&self.yes_sub_title, &self.rules_primary)
     }
+}
+
+pub(super) fn winner_rules(label: &str, rules: &str) -> bool {
+    let label = label.trim();
+    !label.is_empty()
+        && rules
+            .to_ascii_lowercase()
+            .starts_with(&format!("if {} wins ", label.to_ascii_lowercase()))
 }
 
 /// Keyless market discovery and observation pinned to the Kalshi demo origin.

@@ -82,6 +82,14 @@ against the current production book. The check requires visible two-sided
 depth and compares modeled cost, including the maker fee, with the supplied
 cap. The report records a read-only rehearsal.
 
+Use `--strategy-samples 60 --max-cost-cents 45` in place of the manual bid to
+observe a supported game winner. This checks up to 60 public books for the
+same passive mean-reversion signal used by the demo. A signal triggers a
+second account, winner rule and depth check. The result distinguishes
+`no_signal` from `rehearsed`. Both use GET requests only. For reviewable
+model identity, build the CLI from a clean checkout with
+`STRATHUB_GIT_REVISION="$(git rev-parse HEAD)" cargo build --locked --release -p strathub-cli`.
+
 ## Kalshi demo account check
 
 Generate a separate key in the [Kalshi demo environment](https://docs.kalshi.com/getting_started/demo_env)

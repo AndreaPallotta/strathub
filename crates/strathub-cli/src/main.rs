@@ -349,6 +349,7 @@ enum Command {
         confirm_demo: bool,
     },
     /// Validate a separately configured read-only Kalshi production account and market.
+    #[command(group(ArgGroup::new("bid_source").args(["bid_cents", "strategy_samples"])))]
     KalshiProductionCheck {
         #[arg(long)]
         demo_checkpoint: PathBuf,
@@ -361,8 +362,11 @@ enum Command {
         /// Rehearse a one-contract passive bid using read-only production data.
         #[arg(long, requires = "max_cost_cents", value_parser = clap::value_parser!(u8).range(1..=99))]
         bid_cents: Option<u8>,
+        /// Sample the production book for a passive mean-reversion signal using GET only.
+        #[arg(long, requires = "max_cost_cents", value_parser = clap::value_parser!(u16).range(2..=900))]
+        strategy_samples: Option<u16>,
         /// Cap the rehearsal's modeled cost, including the maker fee.
-        #[arg(long, requires = "bid_cents")]
+        #[arg(long, requires = "bid_source", value_parser = clap::value_parser!(i64).range(1..))]
         max_cost_cents: Option<i64>,
     },
     /// Start the engine and the dashboard together.
@@ -2068,6 +2072,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             ticker,
             confirm_production_read: _,
             bid_cents,
+            strategy_samples,
             max_cost_cents,
         }) => {
             let key_id = std::env::var("KALSHI_PRODUCTION_READ_KEY_ID").map_err(|_| {
@@ -2083,6 +2088,16 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 &key_id, &key_path, &demo,
             )
             .map_err(|err| err.to_string())?;
+            if let (Some(count), Some(cap)) = (strategy_samples, max_cost_cents) {
+                return demo_strategy::rehearse_production(
+                    &client,
+                    &expected_key_name,
+                    &ticker,
+                    count,
+                    cap,
+                )
+                .await;
+            }
             if let (Some(bid), Some(cap)) = (bid_cents, max_cost_cents) {
                 let report = client
                     .rehearse_bid(&expected_key_name, &ticker, bid, cap)
@@ -2616,6 +2631,55 @@ mod tests {
             Cli::try_parse_from(resume.into_iter().chain(["--dashboard-dir", "missing-ui"]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn production_read_rehearsal_requires_one_source_and_a_cost_limit() {
+        let args = [
+            "strathub",
+            "kalshi-production-check",
+            "--ticker",
+            "KXNFLGAME-TEST",
+            "--demo-checkpoint",
+            "demo.json",
+            "--expected-key-name",
+            "fixture",
+        ];
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--confirm-production-read"]).is_ok());
+        assert!(parse(&["--confirm-production-read", "--max-cost-cents", "25"]).is_err());
+        assert!(parse(&["--confirm-production-read", "--strategy-samples", "2"]).is_err());
+        for source in ["--bid-cents", "--strategy-samples"] {
+            assert!(parse(&[
+                "--confirm-production-read",
+                source,
+                "2",
+                "--max-cost-cents",
+                "25"
+            ])
+            .is_ok());
+            assert!(parse(&[
+                "--confirm-production-read",
+                source,
+                "2",
+                "--max-cost-cents",
+                "0"
+            ])
+            .is_err());
+        }
+        assert!(parse(&[
+            "--confirm-production-read",
+            "--bid-cents",
+            "20",
+            "--strategy-samples",
+            "2",
+            "--max-cost-cents",
+            "25"
+        ])
+        .is_err());
+        assert!(parse(&["--confirm-production-read", "--confirm-demo"]).is_err());
     }
 
     #[test]

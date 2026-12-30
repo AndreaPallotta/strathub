@@ -40,6 +40,8 @@ struct Market {
     market_type: String,
     status: String,
     exchange_index: Option<i64>,
+    yes_sub_title: Option<String>,
+    rules_primary: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +83,8 @@ pub struct ProductionReadiness {
     production_armed: bool,
     #[serde(skip)]
     available_cash_cents: i64,
+    #[serde(skip)]
+    winner: Option<(String, String)>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +99,30 @@ pub struct ProductionBidRehearsal {
     order_submitted: bool,
 }
 
+impl ProductionReadiness {
+    fn require_winner(&self) -> Result<&(String, String), FeedError> {
+        self.winner
+            .as_ref()
+            .filter(|_| self.primary_account_flat && self.market_trading_active)
+            .ok_or_else(|| {
+                invalid(
+                    "strategy rehearsal needs a flat account and an active binary winner market",
+                )
+            })
+    }
+}
+
+impl ProductionBidRehearsal {
+    pub fn verify_same_winner(&self, initial: &ProductionReadiness) -> Result<(), FeedError> {
+        if self.preflight.market_ticker != initial.market_ticker
+            || self.preflight.require_winner()? != initial.require_winner()?
+        {
+            return Err(invalid("production winner market changed during rehearsal"));
+        }
+        Ok(())
+    }
+}
+
 impl KalshiProductionReadClient {
     /// A locally saved demo checkpoint disallows accidentally reusing its credentials.
     pub fn from_key_file(
@@ -102,7 +130,7 @@ impl KalshiProductionReadClient {
         path: &Path,
         demo: &DemoCheckpoint,
     ) -> Result<Self, FeedError> {
-        if demo.schema_version != 1 {
+        if !demo.is_primary_checkpoint() {
             return Err(invalid("unsupported demo checkpoint version"));
         }
         let local_key = KalshiDemoClient::from_key_file(key_id, path)
@@ -181,6 +209,10 @@ impl KalshiProductionReadClient {
             && positions.market_positions.is_empty()
             && positions.cursor.is_empty()
             && balance.portfolio_value == 0;
+        let winner = market
+            .yes_sub_title
+            .zip(market.rules_primary)
+            .filter(|(team, rules)| super::orders::winner_rules(team, rules));
 
         Ok(ProductionReadiness {
             environment: "kalshi_production",
@@ -193,7 +225,17 @@ impl KalshiProductionReadClient {
             market_trading_active,
             production_armed: false,
             available_cash_cents: balance.balance,
+            winner,
         })
+    }
+
+    /// Sample public YES depth only after the account and winner market checks.
+    pub async fn observe_winner_book(
+        &self,
+        state: &ProductionReadiness,
+    ) -> Result<strathub_core::OrderBook, FeedError> {
+        state.require_winner()?;
+        read_orderbook(&self.http, self.origin, &state.market_ticker).await
     }
 
     /// Rehearse an explicitly bounded bid with GET requests on the read-only origin.
@@ -344,7 +386,7 @@ mod tests {
                 ),
                 (
                     "/trade-api/v2/markets/FIXTURE-A",
-                    r#"{"market":{"ticker":"FIXTURE-A","market_type":"binary","status":"active","exchange_index":0}}"#,
+                    r#"{"market":{"ticker":"FIXTURE-A","market_type":"binary","status":"active","exchange_index":0,"yes_sub_title":"Example","rules_primary":"If Example wins the game, this market resolves to Yes."}}"#,
                 ),
                 (
                     "/trade-api/v2/portfolio/orders?subaccount=0&status=resting&limit=1",
@@ -365,8 +407,10 @@ mod tests {
                 ),
             ];
                 if rehearse {
-                    replies.push(("/trade-api/v2/markets/FIXTURE-A/orderbook",
-                    r#"{"orderbook_fp":{"yes_dollars":[["0.5000","2.00"]],"no_dollars":[["0.4800","2.00"]]}}"#));
+                    for _ in 0..2 {
+                        replies.push(("/trade-api/v2/markets/FIXTURE-A/orderbook",
+                            r#"{"orderbook_fp":{"yes_dollars":[["0.5000","2.00"]],"no_dollars":[["0.4800","2.00"]]}}"#));
+                    }
                 }
                 for (path, reply) in replies {
                     let (mut stream, _) = listener.accept().await.unwrap();
@@ -408,12 +452,19 @@ mod tests {
                 assert_eq!(report.modeled_cost_cents, 51);
                 assert!(!report.order_submitted);
                 assert!(!report.preflight.production_armed);
+                assert!(report.verify_same_winner(&report.preflight).is_ok());
+                let book = client.observe_winner_book(&report.preflight).await.unwrap();
+                assert_eq!(book.market_id, "FIXTURE-A");
+                let mut changed = report.preflight;
+                changed.winner = None;
+                assert!(client.observe_winner_book(&changed).await.is_err());
             } else {
                 let report = client.check("fixture account", "FIXTURE-A").await.unwrap();
                 assert_eq!(report.market_ticker, "FIXTURE-A");
                 assert!(!report.primary_account_flat);
                 assert!(!report.market_trading_active);
                 assert!(!report.production_armed);
+                assert!(client.observe_winner_book(&report).await.is_err());
             }
             server.await.unwrap();
         }

@@ -14,6 +14,19 @@ use strathub_feeds::{
 const STRATEGY: &str = "mean_reversion_mm";
 const MAX_QUOTE_AGE_MS: i64 = 5_000;
 const PASSIVE_JOURNAL_VERSION: u32 = 2;
+const REVISION: Option<&str> = match option_env!("STRATHUB_GIT_REVISION") {
+    Some(revision) => Some(revision),
+    None => option_env!("GITHUB_SHA"),
+};
+
+fn candidate(revision: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "strategy_id": STRATEGY,
+        "model_version": revision,
+        "venue": "kalshi",
+        "execution_profile": "post_only_yes_one_contract_v1",
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -195,9 +208,7 @@ pub(crate) async fn run(
     );
     let mut journal = Journal {
         version: PASSIVE_JOURNAL_VERSION,
-        model_version: option_env!("STRATHUB_GIT_REVISION")
-            .or(option_env!("GITHUB_SHA"))
-            .map(str::to_owned),
+        model_version: REVISION.map(str::to_owned),
         session_id,
         strategy: STRATEGY.into(),
         league,
@@ -338,21 +349,71 @@ pub(crate) fn routed_signal(path: &Path) -> Result<RoutedSignal, String> {
         .model_version
         .as_deref()
         .filter(|v| v.len() == 40 && v.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let replay_revision = option_env!("STRATHUB_GIT_REVISION").or(option_env!("GITHUB_SHA"));
     Ok(RoutedSignal {
         client_order_id: format!("strathub-route-{}", sample.decision.signal_id),
         ticker: journal.ticker,
         bid_cents: sample.decision.bid_cents.ok_or("No eligible demo signal")?,
         observed_at_ms: sample.book.timestamp_ms,
         received_at_ms: sample.received_at_ms,
-        replayed_original_build: revision.is_some() && revision == replay_revision,
-        candidate: serde_json::json!({
-            "strategy_id": STRATEGY,
-            "model_version": revision,
-            "venue": "kalshi",
-            "execution_profile": "post_only_yes_one_contract_v1",
-        }),
+        replayed_original_build: revision.is_some() && revision == REVISION,
+        candidate: candidate(revision),
     })
+}
+
+/// No demo client, journal writes, or order methods are available on this client.
+pub(crate) async fn rehearse_production(
+    client: &strathub_feeds::kalshi_demo::KalshiProductionReadClient,
+    expected_key_name: &str,
+    ticker: &str,
+    samples: u16,
+    max_cost_cents: i64,
+) -> Result<String, String> {
+    league_for(ticker).map_err(|_| "Use a supported Kalshi game-winner ticker")?;
+    let mut evaluation = Evaluation::new(PASSIVE_JOURNAL_VERSION, None)?;
+    let initial = client
+        .check(expected_key_name, ticker)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut output = serde_json::json!({
+        "schema_version": 1, "candidate": candidate(REVISION),
+        "environment": "kalshi_production", "scope": "read",
+        "production_armed": false, "order_submitted": false,
+        "status": "no_signal", "samples": samples,
+    });
+    for index in 1..=samples {
+        let book = client
+            .observe_winner_book(&initial)
+            .await
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let decision = evaluation.evaluate(&book, ticker, now, format!("read-only-{index}"));
+        if let Some(bid) = decision.bid_cents {
+            // Repeat the account, market and depth checks without reusing the signal quote.
+            let probe = client
+                .rehearse_bid(expected_key_name, ticker, bid, max_cost_cents)
+                .await
+                .map_err(|e| e.to_string())?;
+            probe
+                .verify_same_winner(&initial)
+                .map_err(|e| e.to_string())?;
+            let checked = Utc::now().timestamp_millis();
+            if !(0..=15_000).contains(&checked.saturating_sub(book.timestamp_ms)) {
+                return Err("The passive signal expired during production preflight".into());
+            }
+            output["status"] = "rehearsed".into();
+            output["samples"] = index.into();
+            output["signal_quote_at_ms"] = book.timestamp_ms.into();
+            output["decision_at_ms"] = now.into();
+            output["checked_at_ms"] = checked.into();
+            output["winner_rules_unchanged"] = true.into();
+            output["rehearsal"] = serde_json::to_value(probe).map_err(|e| e.to_string())?;
+            break;
+        }
+        if index < samples {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    serde_json::to_string_pretty(&output).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
