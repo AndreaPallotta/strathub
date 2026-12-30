@@ -132,6 +132,13 @@ pub struct DemoCheckpoint {
 }
 
 impl DemoCheckpoint {
+    /// Structural constraints for a private checkpoint read back from disk.
+    pub fn is_primary_checkpoint(&self) -> bool {
+        self.schema_version == 1
+            && self.balance_cents >= 0
+            && self.positions.iter().all(|p| p.exchange_index == 0)
+    }
+
     pub fn available_cents(&self) -> i64 {
         self.balance_cents
     }
@@ -243,7 +250,16 @@ impl KalshiDemoClient {
         query: &[(&str, &str)],
         body: Option<serde_json::Value>,
     ) -> Result<T, FeedError> {
+        let submission = method == Method::POST && endpoint == "events/orders";
         let response = self.send(method, endpoint, query, body).await?;
+        if submission && !response.status().is_success() {
+            // Do not echo the venue body or classify rate limits as order rejections.
+            return Err(FeedError::HttpStatus {
+                venue: strathub_core::Venue::Kalshi,
+                status: response.status().as_u16(),
+                body: "Kalshi demo order submission".into(),
+            });
+        }
         Self::decode(endpoint, response).await
     }
 
@@ -264,6 +280,7 @@ impl KalshiDemoClient {
         } else {
             &self.trading_origin
         };
+        let submission = method == Method::POST && endpoint == "events/orders";
         let mut request = self
             .http
             .request(method, format!("{origin}{path}"))
@@ -274,10 +291,13 @@ impl KalshiDemoClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        request
-            .send()
-            .await
-            .map_err(|_| FeedError::Http(format!("Kalshi demo {endpoint} request failed")))
+        request.send().await.map_err(|error| {
+            if submission && (error.is_connect() || error.is_timeout() || error.is_request()) {
+                FeedError::DemoSubmissionTransport
+            } else {
+                FeedError::Http(format!("Kalshi demo {endpoint} request failed"))
+            }
+        })
     }
 
     async fn decode<T: DeserializeOwned>(

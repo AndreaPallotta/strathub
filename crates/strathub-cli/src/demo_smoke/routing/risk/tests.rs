@@ -60,6 +60,7 @@ fn enforce_exposure_daily_budget_and_freshness() {
     .unwrap_err()
     .contains("total exposure"));
     let completed = |seq| Terminal {
+        intent: None,
         client_order_id: format!("intent-{seq}"),
         route: RouteMeta {
             sequence: seq,
@@ -154,7 +155,7 @@ fn reconcile_partial_fills_and_unacknowledged_orders() {
     let fills = vec![fill];
     let (fills_match_order, _) = reconcile_order(Some(&order), &fills, false);
     let mut evidence = Evidence {
-        environment: "kalshi_demo",
+        environment: "kalshi_demo".into(),
         client_order_id: "test".into(),
         expires_at: intent.expires_at,
         order: Some(order),
@@ -237,6 +238,7 @@ fn bounded_demo_reduction_reconciles_partial_exit_fees_cash_and_residual() {
     let before = account(9_970, &[("GAME", "0.50")]);
     assert!(authorize_reduction(&[], &before, "GAME", now()).is_err());
     let prior = Terminal {
+        intent: None,
         client_order_id: "entry".into(),
         route: authorize(&[], &account(10_000, &[]), "GAME", 60, now()).unwrap(),
         state: before.clone(),
@@ -268,7 +270,7 @@ fn bounded_demo_reduction_reconciles_partial_exit_fees_cash_and_residual() {
         "is_taker":true, "count_fp":"0.25", "yes_price_dollars":"0.5300", "fee_cost":"0.0100"
     });
     let mut evidence = Evidence {
-        environment: "kalshi_demo",
+        environment: "kalshi_demo".into(),
         client_order_id: "reduce".into(),
         expires_at: intent.expires_at,
         order: Some(

@@ -80,6 +80,7 @@ fn journal_can_resume_after_result_is_persisted() {
     safety.record_active(&intent).unwrap();
     journal
         .record(&Terminal {
+            intent: Some(intent.clone()),
             route: meta,
             client_order_id: intent.client_order_id.clone(),
             state: baseline.clone(),

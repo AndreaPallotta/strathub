@@ -18,6 +18,8 @@ const PASSIVE_JOURNAL_VERSION: u32 = 2;
 #[derive(Serialize, Deserialize)]
 struct Journal {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_version: Option<String>,
     session_id: String,
     strategy: String,
     league: Sport,
@@ -193,6 +195,9 @@ pub(crate) async fn run(
     );
     let mut journal = Journal {
         version: PASSIVE_JOURNAL_VERSION,
+        model_version: option_env!("STRATHUB_GIT_REVISION")
+            .or(option_env!("GITHUB_SHA"))
+            .map(str::to_owned),
         session_id,
         strategy: STRATEGY.into(),
         league,
@@ -270,6 +275,10 @@ fn summary(journal: &Journal) -> Result<String, String> {
 }
 
 pub(crate) fn replay(path: &Path) -> Result<String, String> {
+    summary(&verified_journal(path)?)
+}
+
+fn verified_journal(path: &Path) -> Result<Journal, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let journal: Journal = serde_json::from_reader(file).map_err(|error| error.to_string())?;
     if !matches!(journal.version, 1 | PASSIVE_JOURNAL_VERSION)
@@ -299,8 +308,51 @@ pub(crate) fn replay(path: &Path) -> Result<String, String> {
                 index + 1
             ));
         }
+        if actual.bid_cents.is_some() && index + 1 != journal.samples.len() {
+            return Err("Demo strategy continued past its first eligible signal".into());
+        }
     }
-    summary(&journal)
+    Ok(journal)
+}
+
+pub(crate) struct RoutedSignal {
+    pub client_order_id: String,
+    pub ticker: String,
+    pub bid_cents: u8,
+    pub observed_at_ms: i64,
+    pub received_at_ms: i64,
+    pub replayed_original_build: bool,
+    pub candidate: serde_json::Value,
+}
+
+pub(crate) fn routed_signal(path: &Path) -> Result<RoutedSignal, String> {
+    let journal = verified_journal(path)?;
+    if journal.version != PASSIVE_JOURNAL_VERSION
+        || journal.market.is_none()
+        || journal.max_bid_cents.is_none()
+    {
+        return Err("Expected a capped passive strategy journal with market identity".into());
+    }
+    let sample = journal.samples.last().ok_or("Missing strategy sample")?;
+    let revision = journal
+        .model_version
+        .as_deref()
+        .filter(|v| v.len() == 40 && v.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let replay_revision = option_env!("STRATHUB_GIT_REVISION").or(option_env!("GITHUB_SHA"));
+    Ok(RoutedSignal {
+        client_order_id: format!("strathub-route-{}", sample.decision.signal_id),
+        ticker: journal.ticker,
+        bid_cents: sample.decision.bid_cents.ok_or("No eligible demo signal")?,
+        observed_at_ms: sample.book.timestamp_ms,
+        received_at_ms: sample.received_at_ms,
+        replayed_original_build: revision.is_some() && revision == replay_revision,
+        candidate: serde_json::json!({
+            "strategy_id": STRATEGY,
+            "model_version": revision,
+            "venue": "kalshi",
+            "execution_profile": "post_only_yes_one_contract_v1",
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -371,6 +423,7 @@ mod tests {
         let mut evaluator = Evaluation::new(1, None).unwrap();
         let mut journal = Journal {
             version: 1,
+            model_version: None,
             session_id: "fixture".into(),
             strategy: STRATEGY.into(),
             league: Sport::NcaaBasketball,

@@ -6,6 +6,9 @@ pub enum FeedError {
     #[error("HTTP transport error: {0}")]
     Http(String),
 
+    #[error("Kalshi demo order submission lost its connection or timed out")]
+    DemoSubmissionTransport,
+
     #[error("sportsbook usage credits exhausted")]
     SportsbookQuotaExhausted,
 

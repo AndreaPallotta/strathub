@@ -233,6 +233,18 @@ If a step fails, the script engages the demo kill switch. Rerun with
 `--recover-active YOUR_DEMO_TICKER` to inspect and reconcile the saved test
 order without submitting another bid.
 
+The restart test saves the private acknowledgement under `data/shadow/`.
+To audit the existing journal offline, with no credentials, run
+
+```sh
+cargo run -p strathub-cli -- kalshi-demo-recovery-report \
+  --journal-dir "$HOME/.local/state/strathub/kalshi-demo"
+```
+
+The [recovery evidence guide](docs/execution-risk-rehearsal.md) explains how to
+match a restart receipt and strategy replay to the actual demo route, and
+which checks still need venue observations.
+
 For a supervised position lifecycle, approve a specific open demo winner
 ticker and maximum YES price, then use a new entry signal ID. The command
 requires a flat reconciled demo account, verifies one contract of executable

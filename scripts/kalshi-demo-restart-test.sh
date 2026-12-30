@@ -73,6 +73,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [[ "$recover_only" == false ]]; then
+    umask 077
+    mkdir -p data/shadow
+    receipt_dir=$(mktemp -d data/shadow/demo-restart.XXXXXXXX)
     exit_code=0
     receipt=$(route --recovery-test) || exit_code=$?
     printf '%s\n' "$receipt"
@@ -84,6 +87,8 @@ if [[ "$recover_only" == false ]]; then
         exit 1
     fi
     order_id=$(jq -r '.order_id' <<<"$receipt")
+    printf '%s\n' "$receipt" > "$receipt_dir/receipt.json"
+    printf 'Saved private restart receipt in %s/receipt.json\n' "$receipt_dir"
 
     if blocked=$(route 2>&1) || [[ "$blocked" != *'prior demo intent is unresolved'* ]]; then
         printf 'Expected the active journal to block a fresh router. Received:\n%s\n' "$blocked" >&2

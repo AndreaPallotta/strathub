@@ -8,10 +8,10 @@ use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoFill, DemoOrderState, Kals
 
 mod routing;
 mod safety;
-pub(crate) use routing::{audit_settlement, enter, reduce, route, route_strategy};
+pub(crate) use routing::{audit_settlement, enter, recovery_report, reduce, route, route_strategy};
 use safety::Safety;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Intent {
     version: u32,
     #[serde(default)]
@@ -26,9 +26,9 @@ struct Intent {
     baseline: DemoCheckpoint,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Evidence {
-    environment: &'static str,
+    environment: String,
     client_order_id: String,
     expires_at: i64,
     order: Option<DemoOrderState>,
@@ -279,7 +279,7 @@ async fn observe_with_checkpoint(
         reconcile_order(order.as_ref(), &fills, account_matches_baseline);
     Ok((
         Evidence {
-            environment: "kalshi_demo",
+            environment: "kalshi_demo".into(),
             client_order_id: intent.client_order_id.clone(),
             expires_at: intent.expires_at,
             order,

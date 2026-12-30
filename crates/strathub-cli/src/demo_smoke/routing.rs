@@ -11,11 +11,13 @@ use strathub_feeds::kalshi_demo::{
     DemoCheckpoint, DemoSubmission, KalshiDemoClient, KalshiDemoMarketData,
 };
 
+mod recovery_report;
 mod risk;
 mod settlement;
+pub(crate) use recovery_report::recovery_report;
 pub(crate) use settlement::audit_settlement;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct RouteMeta {
     sequence: usize,
     day: NaiveDate,
@@ -33,6 +35,9 @@ struct Terminal {
     route: RouteMeta,
     state: DemoCheckpoint,
     evidence: serde_json::Value,
+    // Kept in the private journal only. Never return the account baseline in CLI output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<Intent>,
 }
 
 struct Journal {
@@ -42,11 +47,20 @@ struct Journal {
 
 impl Journal {
     fn open(safety: &Safety) -> Result<Self, String> {
-        let path = safety.routing_dir();
+        Self::read(safety.routing_dir())
+    }
+
+    fn read(path: PathBuf) -> Result<Self, String> {
         let mut entries = Vec::new();
         if path.try_exists().map_err(safety_error)? {
+            if !path.symlink_metadata().map_err(safety_error)?.is_dir() {
+                return Err("Expected a demo route journal directory".into());
+            }
             for item in fs::read_dir(&path).map_err(safety_error)? {
                 let item = item.map_err(safety_error)?;
+                if !item.file_type().map_err(safety_error)?.is_file() {
+                    return Err("Expected a regular demo route journal file".into());
+                }
                 let file = fs::File::open(item.path()).map_err(safety_error)?;
                 let row: Terminal = serde_json::from_reader(file).map_err(safety_error)?;
                 if item.path() != result_path(&path, row.route.sequence) {
@@ -342,7 +356,12 @@ async fn submit_and_reconcile(
                 .await
         }
     }
-    .map_err(safety_error)?;
+    .map_err(|error| {
+        if let Err(record_error) = recovery_report::record_failure(journal, intent, &error) {
+            return format!("{}; {record_error}", safety_error(error));
+        }
+        safety_error(error)
+    })?;
     if recovery_test && recovery_receipt(&receipt, intent, std::io::stdout().lock()) {
         // Exit before cancellation, leaving the synced intent and venue order
         // for an independent process to recover.
@@ -371,7 +390,7 @@ async fn submit_and_reconcile(
             return Err("Kalshi order history differs from the submit acknowledgement".into());
         }
         match risk::verify_fill_transition(intent, &evidence, &state, Utc::now()) {
-            Ok(()) => return finish(safety, journal, intent, state, &evidence),
+            Ok(()) => return finish(safety, journal, intent, state, &evidence, false),
             Err(error) if attempt == 3 => return Err(format!(
                 "{error}. Cancellation acknowledged: {}. Use kalshi-demo-halt and kalshi-demo-resume to reconcile.",
                 cancellation_acknowledged
@@ -429,7 +448,7 @@ pub(super) async fn recover(
         return Err("Active route does not follow the journal; demo stays halted".into());
     }
     risk::verify_fill_transition(intent, &evidence, &state, Utc::now())?;
-    finish(safety, &journal, intent, state, &evidence).map(|_| ())
+    finish(safety, &journal, intent, state, &evidence, true).map(|_| ())
 }
 
 pub(super) async fn check_resume(
@@ -450,9 +469,12 @@ fn finish(
     intent: &Intent,
     state: DemoCheckpoint,
     evidence: &Evidence,
+    recovered_while_halted: bool,
 ) -> Result<String, String> {
     let route = intent.route.ok_or("Missing route metadata")?;
     let mut output = serde_json::to_value(evidence).map_err(safety_error)?;
+    output["recovered_while_halted"] = serde_json::json!(recovered_while_halted);
+    output["reconciled_at_ms"] = serde_json::json!(Utc::now().timestamp_millis());
     if let Some(quantity) = intent.reduce_quantity_hundredths {
         let remaining = state
             .positions()
@@ -475,6 +497,7 @@ fn finish(
         });
     }
     let terminal = Terminal {
+        intent: Some(intent.clone()),
         client_order_id: intent.client_order_id.clone(),
         route,
         state,

@@ -8,7 +8,7 @@ const ORDER_QUANTITY: i64 = 100; // hundredths of a contract
 const MARKET_LIMIT: i64 = 200;
 const TOTAL_LIMIT: i64 = 500;
 const MAX_DAILY_RISK_CENTS: i64 = 300;
-const FEE_RESERVE_CENTS: i64 = 5;
+pub(super) const FEE_RESERVE_CENTS: i64 = 5;
 const MIN_ROUTE_INTERVAL_MS: i64 = 2_000;
 
 pub(super) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {

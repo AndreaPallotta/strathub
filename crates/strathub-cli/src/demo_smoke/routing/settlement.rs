@@ -59,6 +59,7 @@ pub(crate) async fn audit_settlement(ticker: &str, reconcile: bool) -> Result<St
     if reconcile {
         let route = settlement_route(&journal, &settlement, quantity)?;
         journal.record(&Terminal {
+            intent: None,
             client_order_id: format!("settlement-{}", route.sequence),
             route,
             state: current,
@@ -173,6 +174,7 @@ mod tests {
         let mut journal = Journal {
             path: std::path::PathBuf::new(),
             entries: vec![Terminal {
+                intent: None,
                 client_order_id: "original".into(),
                 route: RouteMeta {
                     sequence: 0,

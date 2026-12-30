@@ -318,6 +318,21 @@ enum Command {
         #[arg(long)]
         journal: PathBuf,
     },
+    /// Audit observed demo recovery evidence offline and redact private account details.
+    KalshiDemoRecoveryReport {
+        /// Existing demo safety directory containing routes/.
+        #[arg(long)]
+        journal_dir: PathBuf,
+        /// Original private checkpoint from before the first routed order.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Original interrupted-after-submit receipt. Repeat for multiple tests.
+        #[arg(long)]
+        restart_receipt: Vec<PathBuf>,
+        /// Replay a passive demo signal and match it to its terminal route.
+        #[arg(long)]
+        strategy_journal: Option<PathBuf>,
+    },
     /// Verify a venue settlement against the last journaled demo holding.
     KalshiDemoAuditSettlement {
         #[arg(long)]
@@ -2029,6 +2044,17 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             max_bid_cents,
         }) => demo_strategy::run(&ticker, &journal, samples, max_bid_cents).await,
         Some(Command::KalshiDemoStrategyReplay { journal }) => demo_strategy::replay(&journal),
+        Some(Command::KalshiDemoRecoveryReport {
+            journal_dir,
+            baseline,
+            restart_receipt,
+            strategy_journal,
+        }) => demo_smoke::recovery_report(
+            &journal_dir,
+            baseline.as_deref(),
+            &restart_receipt,
+            strategy_journal.as_deref(),
+        ),
         Some(Command::KalshiDemoAuditSettlement { ticker, reconcile }) => {
             demo_smoke::audit_settlement(&ticker, reconcile).await
         }
