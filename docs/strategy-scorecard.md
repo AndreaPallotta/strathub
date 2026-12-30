@@ -14,7 +14,10 @@ cargo run -p strathub-cli -- nfl-holdout-evidence <bundle> --strategy nfl_in_gam
 
 The report retains observed no-trade games and reports closed PnL only when
 subscription spans kickoff through a captured final score, both venues supplied
-fresh in-game quotes, and the strategy has no residual position. Quote counts
+fresh in-game quotes, the timeline has continuous recording coverage, and the
+strategy has no residual position. A recording gap that overlaps kickoff
+through the observed final keeps the game in the report with unverified routing.
+Quote counts
 measure observed activity. Review gaps and forecast checkpoints independently
 before adding rows to the frozen scorecard.
 
