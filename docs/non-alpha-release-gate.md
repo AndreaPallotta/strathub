@@ -13,11 +13,17 @@ exact tag. Each evidence section has a passing `status` and a
 | Section | Additional fields and required evidence |
 | --- | --- |
 | `holdout` | `report_path` inside the checkout, pointing to a passing scorecard with verified replay bundle IDs. |
+| `demo_strategy` | Replay-verified strategy intent accepted by the guarded demo router. |
+| `production_preflight` | Separate production read-only credentials and verified account and market identity. |
 | `demo_lifecycle` | Reconciled positive demo fill and bounded exit, including recovery. |
 | `production_rehearsal` | Completed control matrix, including unresolved-order and account-halt handling. |
 | `packaging` | `platforms` containing `linux-x64`, `windows-x64`, `macos-arm64`, and `macos-x64`. Review clean package smoke results for the candidate. |
 | `kill_switch` | Reconciled canary halt and rollback evidence. |
-| `canary` | `operator_approved` and `reconciled` set to true after review, plus `account_alias`, `allowed_markets`, `max_order_contracts`, `max_exposure_cents`, `stop_loss_cents`, `window_started_at`, `window_ended_at`, and `rollback`. Record operator approval and those limits before placing any funded order. Use timezone-aware ISO 8601 timestamps. |
+| `canary` | Prior approval and reconciled results. Record `operator_approved`, `approved_at`, `reconciled`, `account_alias`, `allowed_markets`, `max_order_contracts`, `max_exposure_cents`, `stop_loss_cents`, `window_started_at`, `window_ended_at`, and `rollback`. The reconciled report must include `routed_markets`, `largest_order_contracts`, `peak_exposure_cents`, and `peak_loss_cents`. |
+
+Record approval and limits before the session starts. Use timezone-aware ISO
+8601 timestamps. Each reconciled observation must fit its approved limit and
+each routed ticker must appear on the allowlist.
 
 The approval and evidence links are review records. The release gate cannot
 authorize or execute a canary. Keep account IDs, credential material and raw
