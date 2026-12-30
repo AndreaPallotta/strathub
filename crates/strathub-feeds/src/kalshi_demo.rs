@@ -157,6 +157,17 @@ impl DemoCheckpoint {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DemoSettlement {
+    pub ticker: String,
+    pub exchange_index: i64,
+    pub market_result: String,
+    pub yes_count_fp: String,
+    pub no_count_fp: String,
+    pub settled_time: chrono::DateTime<chrono::Utc>,
+    pub revenue_dollars: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DemoAccountCheck {
     pub environment: &'static str,
@@ -283,6 +294,30 @@ impl KalshiDemoClient {
             .json()
             .await
             .map_err(|_| FeedError::Json(format!("invalid Kalshi demo {endpoint} response")))
+    }
+
+    /// Reads the primary account's unique settlement for the requested demo market.
+    pub async fn settlement(&self, ticker: &str) -> Result<DemoSettlement, FeedError> {
+        #[derive(Deserialize)]
+        struct Page {
+            settlements: Vec<DemoSettlement>,
+            cursor: String,
+        }
+        let mut page: Page = self
+            .get(
+                "settlements",
+                &[("ticker", ticker), ("subaccount", "0"), ("limit", "2")],
+            )
+            .await?;
+        if page.cursor.is_empty()
+            && page.settlements.len() == 1
+            && page.settlements[0].ticker == ticker
+        {
+            return Ok(page.settlements.remove(0));
+        }
+        Err(FeedError::InvalidPayload(
+            "Kalshi demo did not return one unique settlement for the requested ticker".into(),
+        ))
     }
 
     pub async fn check_account(&self) -> Result<DemoAccountCheck, FeedError> {

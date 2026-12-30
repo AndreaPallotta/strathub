@@ -351,7 +351,7 @@ fn positions(account: &DemoCheckpoint) -> Result<BTreeMap<String, i64>, String> 
     Ok(result)
 }
 
-fn fixed(value: &str, decimals: u32) -> Option<i64> {
+pub(super) fn fixed(value: &str, decimals: u32) -> Option<i64> {
     let (whole, fractional) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty()
         || fractional.len() > decimals as usize
