@@ -34,6 +34,37 @@ fn manual_manifest() -> Manifest {
     }
 }
 
+#[test]
+fn same_filename_and_start_time_have_distinct_durable_run_ids() -> BundleResult<()> {
+    let root = std::env::temp_dir().join(format!(
+        "strathub-identities-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let create = |name: &str| -> BundleResult<_> {
+        let mut manifest = manual_manifest();
+        let writer =
+            BundleWriter::create(&root.join(name).join("capture.ndjson.gz"), &mut manifest)?;
+        Ok((writer.path.clone(), manifest.run_id))
+    };
+    let (first, one) = create("one")?;
+    let (second, two) = create("two")?;
+    assert_ne!(one, two);
+    assert_eq!(read_manifest(&second)?.run_id, two);
+    let moved = root.join("moved.bundle");
+    fs::rename(first, &moved)?;
+    assert_eq!(read_manifest(&moved)?.run_id, one);
+    let mut pinned = read_manifest(&moved)?;
+    pinned.git_revision = Some("different-from-the-running-binary".to_owned());
+    fs::write(moved.join("manifest.json"), serde_json::to_vec(&pinned)?)?;
+    assert!(matches!(
+        BundleWriter::resume(&moved),
+        Err(error) if error.to_string().contains("matching StratHub build")
+    ));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn record_quote(
     writer: &mut BundleWriter,
     engine: &EngineHandle,
@@ -130,7 +161,9 @@ fn interrupted_process_resumes_without_reapplying_fills_or_clearing_holds() -> B
         "fixture did not reach the live writer lock"
     );
 
+    let original_id = read_manifest(&path)?.run_id;
     let (mut writer, manifest, engine, fills) = BundleWriter::resume(&path)?;
+    assert_eq!(manifest.run_id, original_id);
     assert_eq!(fills, fs::read_to_string(ready)?.parse::<u64>()?);
     assert_eq!(manifest.started_at_ms, START);
     assert_eq!(engine.snapshot().events_processed, 2);

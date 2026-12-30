@@ -294,8 +294,9 @@ mod tests {
         engine.finish_shadow_session_at("completed", 3_000);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, 0)?)?;
         let actual = build(&path, None, None)?;
-        let fixture: Value =
+        let mut fixture: Value =
             serde_json::from_str(include_str!("../tests/fixtures/run-review-v1.json"))?;
+        fixture["run"]["id"] = json!(manifest.run_id);
         assert_eq!(actual, fixture);
         assert!(build(&path, Some(&path), None).is_err());
         std::fs::remove_dir_all(temp)?;

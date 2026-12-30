@@ -274,6 +274,10 @@ pub(crate) struct BundleWriter {
 
 impl BundleWriter {
     pub(crate) fn create(output: &Path, manifest: &mut Manifest) -> BundleResult<Self> {
+        // Supervisors in different directories all write capture.ndjson.gz.
+        // Assign identity once, independent of filenames, clocks and later moves.
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|_| "could not generate paper run ID")?;
         let mut path = output.as_os_str().to_owned();
         path.push(".bundle");
         let path = PathBuf::from(path);
@@ -292,11 +296,7 @@ impl BundleWriter {
         lock.try_lock()
             .map_err(|error| format!("could not lock the run bundle: {error}"))?;
         manifest.schema_version = SCHEMA_VERSION;
-        manifest.run_id = path
-            .file_name()
-            .ok_or("bundle path needs a filename")?
-            .to_string_lossy()
-            .into_owned();
+        manifest.run_id = format!("paper-{:032x}", u128::from_be_bytes(id));
         write_json(&path.join("manifest.json"), manifest)?;
         let writer = BufWriter::new(File::create_new(path.join("timeline.jsonl"))?);
         Ok(Self {
@@ -325,8 +325,7 @@ impl BundleWriter {
             || manifest
                 .git_revision
                 .as_deref()
-                .zip(git_revision)
-                .is_some_and(|(recorded, current)| recorded != current)
+                .is_some_and(|recorded| Some(recorded) != git_revision)
         {
             return Err("resume requires the matching StratHub build; use recover-run for offline verification".into());
         }
@@ -477,6 +476,8 @@ pub(crate) fn replay(path: &Path) -> BundleResult<String> {
     let (actual, _) = simulate(path, &manifest, &expected, true)?;
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "run_id": manifest.run_id,
+        "git_revision": manifest.git_revision,
+        "started_at_ms": manifest.started_at_ms,
         "verified": true,
         "summary": actual,
     }))?)

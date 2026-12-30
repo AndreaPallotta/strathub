@@ -222,6 +222,9 @@ fn audit_entries(
     Ok(serde_json::json!({
         "schema_version": 1,
         "run_id": manifest.run_id,
+        "git_revision": manifest.git_revision,
+        "started_at_ms": manifest.started_at_ms,
+        "duration_ms": manifest.duration_ms,
         "session_status": session_status,
         "final_summary_present": summary.is_some(),
         "market_data_coverage": input_coverage,

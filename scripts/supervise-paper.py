@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+INPUT_OUTAGE_MS = 125_000
+
 
 def _save_json(path, value):
     pending = path.with_suffix(".json.tmp")
@@ -27,9 +29,32 @@ class _Timeline:
         self.gaps = Counter()
         self.last_at_ms = None
         self.last_book_at_ms = None
+        self.last_discovery_at_ms = None
         self.subscribed_since_ms = None
+        self.idle_since_ms = None
         self.subscribed_games = 0
+        self.run_id = None
+        self.max_quote_age_ms = 5_000
+        self.league_count = 0
         self.activity = None
+
+    def _subscriptions(self, count, now):
+        if count and not self.subscribed_games:
+            self.subscribed_since_ms = now
+            self.idle_since_ms = None
+        elif not count and self.idle_since_ms is None and self.league_count:
+            self.idle_since_ms = now
+        self.subscribed_games = count
+
+    def _load_manifest(self):
+        path = self.path.with_name("manifest.json")
+        if path.is_file():
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.run_id = manifest["run_id"]
+            self.max_quote_age_ms = manifest["max_quote_age_ms"]
+            markets = manifest["markets"]
+            self.league_count = len((markets.get("rolling") or {}).get("sports", []))
+            self._subscriptions(len(markets.get("pairs", [])), manifest["started_at_ms"])
 
     def refresh(self):
         try:
@@ -37,6 +62,8 @@ class _Timeline:
         except FileNotFoundError:
             return
         with stream:
+            if not self.offset:
+                self._load_manifest()
             stream.seek(self.offset)
             while line := stream.readline():
                 if not line.endswith(b"\n"):
@@ -47,25 +74,43 @@ class _Timeline:
                 if row["type"] == "gap":
                     self.gaps[row["source"]] += 1
                 elif row["type"] == "markets_updated":
-                    if row["pairs"] and not self.subscribed_games:
-                        self.subscribed_since_ms = self.last_at_ms
-                    self.subscribed_games = len(row["pairs"])
+                    self._subscriptions(len(row["pairs"]), self.last_at_ms)
                 elif row["type"] == "activity":
-                    self.activity = row["sample"]["status"]
+                    sample = row["sample"]
+                    self.activity = sample["status"]
+                    scan = sample.get("discovery_checked_at_ms")
+                    if scan is None and self.activity == "no_eligible_games":
+                        scan = self.last_at_ms  # Earlier recordings did not stamp scans.
+                    if (self.idle_since_ms is not None and scan is not None
+                            and self.idle_since_ms <= scan <= self.last_at_ms
+                            and len(sample.get("unavailable_leagues", [])) < self.league_count):
+                        self.last_discovery_at_ms = max(self.last_discovery_at_ms or 0, scan)
                 elif row["type"] == "market" and row["event"]["kind"] == "order_book_snapshot":
-                    self.last_book_at_ms = max(self.last_book_at_ms or 0, self.last_at_ms)
+                    source = row["event"].get("timestamp_ms")
+                    if source is not None and 0 <= self.last_at_ms - source <= self.max_quote_age_ms:
+                        self.last_book_at_ms = max(self.last_book_at_ms or 0, self.last_at_ms)
 
     def feed_status(self, now_ms):
         silence = None
+        discovery_silence = None
         if self.subscribed_games:
             since = max(self.last_book_at_ms or 0, self.subscribed_since_ms)
             silence = max(0, now_ms - since)
+        elif self.idle_since_ms is not None:
+            since = max(self.last_discovery_at_ms or 0, self.idle_since_ms)
+            discovery_silence = max(0, now_ms - since)
+        book_outage = silence is not None and silence > INPUT_OUTAGE_MS
+        discovery_outage = discovery_silence is not None and discovery_silence > INPUT_OUTAGE_MS
         return {
             "subscribed_games": self.subscribed_games,
             "latest_activity": self.activity,
             "last_book_at_ms": self.last_book_at_ms,
             "book_silence_ms": silence,
-            "book_outage": silence is not None and silence > 125_000,
+            "book_outage": book_outage,
+            "last_idle_discovery_at_ms": self.last_discovery_at_ms,
+            "idle_discovery_silence_ms": discovery_silence,
+            "idle_discovery_outage": discovery_outage,
+            "input_outage": book_outage or discovery_outage,
         }
 
 
@@ -94,10 +139,17 @@ class _Supervisor:
     def publish(self, phase, **updates):
         self.timeline.refresh()
         disk = shutil.disk_usage(self.args.run_dir)
+        now = time.time_ns() // 1_000_000
+        # Do not count validation time as a loss of market data after the child exits.
+        observed = now if phase == "running" else self.timeline.last_at_ms or now
+        inputs = self.timeline.feed_status(observed)
+        if inputs["input_outage"]:
+            self.state.setdefault("first_input_outage_observed_at_ms", observed)
         self.state.update(
             phase=phase, heartbeat_at=datetime.now(timezone.utc).isoformat(),
+            run_id=self.timeline.run_id,
             last_timeline_at_ms=self.timeline.last_at_ms,
-            market_data=self.timeline.feed_status(time.time_ns() // 1_000_000),
+            market_data=inputs,
             feed_gaps=dict(self.timeline.gaps), timeline_bytes=self.timeline.offset,
             disk_bytes={"total": disk.total, "used": disk.used, "free": disk.free},
             **updates,
@@ -155,7 +207,9 @@ class _Supervisor:
             except ValueError:
                 report = None
             path = self.args.run_dir / f"{name}.json"
-            passed = isinstance(report, dict) and (name != "replay" or report.get("verified") is True)
+            passed = (isinstance(report, dict) and bool(self.timeline.run_id)
+                      and report.get("run_id") == self.timeline.run_id
+                      and (name != "replay" or report.get("verified") is True))
             if isinstance(report, dict):
                 _save_json(path, report)
                 if name == "audit":
@@ -242,12 +296,12 @@ def main():
             try:
                 supervisor.publish("starting")
                 return supervisor.run(lock, log)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 # A corrupt capture or unavailable disk may also prevent status publication.
                 print(f"Paper supervisor failed: {error}", file=sys.stderr)
                 try:
                     supervisor.publish("failed", child_pid=None, error=str(error))
-                except (OSError, ValueError):
+                except (OSError, ValueError, KeyError, TypeError):
                     supervisor.state.update(phase="failed", child_pid=None, error=str(error))
                     try:
                         _save_json(args.run_dir / "status.json", supervisor.state)

@@ -581,7 +581,12 @@ Watch [the trial dashboard](http://127.0.0.1:18766) and
 The dashboard briefly disconnects during that restart. The supervisor checks
 coverage, restart evidence and replay when the run ends. Look for
 `phase: finished` and `completed_48h_with_restart: true`. Reports are in
-`run/audit.json` and `run/replay.json`. After an unexpected supervisor exit,
+`run/audit.json` and `run/replay.json`. New recordings have a unique run ID
+that stays the same across restarts and moves, even when multiple trials
+use the same filename. The supervisor matches both reports to that ID.
+Use the original copied binary to resume a revision-stamped trial. Another
+revision or an unstamped development binary can still review it offline.
+After an unexpected supervisor exit,
 invoke the same launcher to resume an unfinished recording. To end early,
 use `systemctl --user stop strathub-paper-18766`. An early stop finalizes a
 short recording and cannot count as a completed trial.
@@ -602,8 +607,12 @@ python3 scripts/supervise-paper.py --binary ./target/debug/strathub \
 ```
 
 Add `--require-complete-coverage` to fail the final check for gaps in the
-recording or a sustained market-data outage. `status.json` includes the last
-book receipt and current silence in `market_data`. The final audit tracks
+recording or a sustained market-data outage. Check `market_data.input_outage`
+in `status.json` even if the process is running. The supervisor tracks fresh
+books while subscribed and successful scans when idle. Stale quotes and
+repeated heartbeats do not reset those timers. A recovered connection clears
+the current warning. `first_input_outage_observed_at_ms` records the first
+warning seen by this supervisor process. The final audit tracks
 recording gaps over 15 seconds separately from periods over 125 seconds
 without any fresh book while subscribed, or without a successful discovery
 scan while idle. The latter threshold allows one missed minute-long scan
