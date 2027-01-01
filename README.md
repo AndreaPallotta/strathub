@@ -678,6 +678,16 @@ scan while idle. The latter threshold allows one missed minute-long scan
 and five seconds of jitter. Individual venue and league errors remain visible
 even when other feeds stay healthy. These cutoffs do not relax trading limits.
 
+The CLI distinguishes the planned window from the wall time until finalization.
+An overnight pause can leave a verified replay with missing data. Inspect
+`recording_coverage` in the audit, run review, metrics, settlement and NFL
+comparison reports. Its `time_in_long_gaps_ms` sums the full intervals between
+observations when they exceed 15 seconds, including a trailing gap up to the
+scheduled deadline. `finalization_delay_ms` measures time after that deadline
+and contributes no recording coverage. Earlier stops count only up to the stop.
+The session status describes how the process ended. Always check coverage
+before using the results as evidence.
+
 For a persistent systemd user service, enable lingering for the runner account
 with `loginctl enable-linger`. Save the following as
 `~/.config/systemd/user/strathub-paper.service` using your absolute paths.

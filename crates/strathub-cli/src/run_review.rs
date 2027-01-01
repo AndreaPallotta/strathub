@@ -212,6 +212,7 @@ fn build(
 
     Ok(json!({
         "schema_version": 1,
+        "recording_coverage": audit["recording_coverage"],
         "run": {
             "id": manifest.run_id,
             "engine_version": manifest.engine_version,

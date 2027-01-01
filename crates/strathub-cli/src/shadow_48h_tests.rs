@@ -191,10 +191,17 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
         }
     }
     engine.finish_shadow_session_at("completed", end);
+    let captured_coverage = serde_json::to_value(writer.coverage(end))?;
     let bundle = writer.finish(Summary::from_engine(&engine, false, 0, fill_count)?)?;
     let audit: Value = serde_json::from_str(&crate::run_audit::audit(&bundle)?)?;
     assert_eq!(audit["completed_48h_with_restart"], true);
     assert_eq!(audit["recording_coverage"]["status"], "covered");
+    assert_eq!(audit["recording_coverage"], captured_coverage);
+    assert_eq!(
+        audit["reconstructed_account"]["recording_coverage"],
+        captured_coverage
+    );
+    assert_eq!(captured_coverage["time_in_long_gaps_ms"], 0);
     assert_eq!(audit["market_data_coverage"]["status"], "covered");
     assert_eq!(audit["recording_coverage"]["trailing_gap_ms"], 10_000);
     assert_eq!(audit["post_deadline_market_events"], 0);

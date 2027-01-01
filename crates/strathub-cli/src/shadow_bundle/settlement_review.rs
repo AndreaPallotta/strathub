@@ -234,6 +234,7 @@ pub(crate) async fn review_settlements(path: &Path) -> BundleResult<String> {
         "run_id": manifest.run_id, "started_at_ms": manifest.started_at_ms, "replay_verified": true,
         "session_status": summary.as_ref().map_or("interrupted", |s| s.status.as_str()), "verified_through_entry": recovered.entries,
         "final_summary_present": summary.is_some(), "last_recorded_at_ms": recovered.latest_receipt_ms,
+        "recording_coverage":recovered.coverage.report(summary.as_ref().map(|s|s.finished_at_ms)),
         "checked_at_ms": chrono::Utc::now().timestamp_millis(),
         "last_recorded_pnl_usd": snapshot.total_pnl_usd,
         "fees_already_paid_usd": snapshot.total_fees_usd,

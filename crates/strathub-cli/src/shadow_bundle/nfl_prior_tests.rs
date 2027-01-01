@@ -174,6 +174,8 @@ fn schedule_must_be_current_unique_and_never_have_gone_live() {
 #[test]
 fn paired_settled_replay_uses_same_execution_delay_fees_and_home_orientation() -> BundleResult<()> {
     let mut manifest = manifest();
+    manifest.started_at_ms = START - 5_000;
+    manifest.duration_ms = 8_000;
     let temp = std::env::temp_dir().join(format!(
         "nfl-prior-{}-{}",
         std::process::id(),

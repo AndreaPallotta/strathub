@@ -1,5 +1,7 @@
 use crate::run_activity::{Activity, ActivitySample};
-use crate::shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Entry, Event};
+use crate::shadow_bundle::{
+    read_manifest, read_summary, recover_run, timeline, Entry, Event, Manifest,
+};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 use strathub_feeds::FeedEvent;
@@ -13,31 +15,132 @@ pub(crate) fn recording_gap(last_ms: i64, until_ms: i64) -> bool {
     until_ms.saturating_sub(last_ms) > RECORDING_GAP_MS
 }
 
-struct RecordingCoverage {
+#[derive(Clone, Copy)]
+pub(crate) struct RecordingCoverage {
     started_at_ms: i64,
+    deadline_ms: i64,
     last_recorded_at_ms: Option<i64>,
     longest_gap_ms: i64,
+    longest_gap_started_at_ms: Option<i64>,
     long_gap_count: u64,
+    time_in_long_gaps_ms: i64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecordingReport {
+    pub status: &'static str,
+    scheduled_deadline_at_ms: i64,
+    last_recorded_at_ms: Option<i64>,
+    pub longest_gap_ms: i64,
+    longest_gap_started_at_ms: Option<i64>,
+    pub trailing_gap_ms: i64,
+    pub gap_count: u64,
+    gap_threshold_ms: i64,
+    pub time_in_long_gaps_ms: i64,
+    pub scheduled_window_ms: i64,
+    pub finalization_delay_ms: i64,
+}
+
+impl RecordingReport {
+    pub(crate) fn description(&self) -> String {
+        use std::fmt::Write;
+        let mut note = format!(
+            "Scheduled for {:.1} minutes.",
+            self.scheduled_window_ms as f64 / 60_000.0
+        );
+        if self.gap_count > 0 {
+            let _ = write!(
+                note,
+                " Partial recording. {} {} totaling {:.1} minutes. The longest lasted {:.1} minutes.",
+                self.gap_count,
+                if self.gap_count == 1 { "gap" } else { "gaps" },
+                self.time_in_long_gaps_ms as f64 / 60_000.0,
+                self.longest_gap_ms as f64 / 60_000.0
+            );
+        } else if self.status != "covered" {
+            note.push_str(" Partial recording.");
+        }
+        if self.finalization_delay_ms > RECORDING_GAP_MS {
+            let _ = write!(
+                note,
+                " Finalized {:.1} minutes after the deadline.",
+                self.finalization_delay_ms as f64 / 60_000.0
+            );
+        }
+        note
+    }
 }
 
 impl RecordingCoverage {
-    fn new(started_at_ms: i64) -> Self {
+    pub(crate) fn new(manifest: &Manifest) -> Self {
+        Self::window(manifest.started_at_ms, manifest.duration_ms)
+    }
+
+    fn window(started_at_ms: i64, duration_ms: u64) -> Self {
         Self {
             started_at_ms,
+            deadline_ms: started_at_ms
+                .saturating_add(i64::try_from(duration_ms).unwrap_or(i64::MAX)),
             last_recorded_at_ms: None,
             longest_gap_ms: 0,
+            longest_gap_started_at_ms: None,
             long_gap_count: 0,
+            time_in_long_gaps_ms: 0,
         }
     }
 
-    fn observe(&mut self, now: i64) {
+    fn record_interval(&mut self, from: i64, to: i64) {
+        let elapsed = to.saturating_sub(from);
+        if elapsed > self.longest_gap_ms {
+            self.longest_gap_ms = elapsed;
+            self.longest_gap_started_at_ms = Some(from);
+        }
+        if recording_gap(from, to) {
+            self.long_gap_count += 1;
+            self.time_in_long_gaps_ms = self.time_in_long_gaps_ms.saturating_add(elapsed);
+        }
+    }
+
+    pub(crate) fn observe(&mut self, now: i64) {
         let previous = self.last_recorded_at_ms.unwrap_or(self.started_at_ms);
-        if now < previous {
+        if now < previous || now > self.deadline_ms {
             return;
         }
-        self.longest_gap_ms = self.longest_gap_ms.max(now.saturating_sub(previous));
-        self.long_gap_count += u64::from(recording_gap(previous, now));
+        self.record_interval(previous, now);
         self.last_recorded_at_ms = Some(now);
+    }
+
+    pub(crate) fn report(mut self, finished_at_ms: Option<i64>) -> RecordingReport {
+        let last = self.last_recorded_at_ms.unwrap_or(self.started_at_ms);
+        let end = finished_at_ms.unwrap_or(last).min(self.deadline_ms);
+        self.record_interval(last, end);
+        let status = if self.long_gap_count > 0 {
+            "recording_gaps"
+        } else if self.last_recorded_at_ms.is_none() {
+            "no_recorded_observations"
+        } else if finished_at_ms.is_none() {
+            "not_finalized"
+        } else if end < self.deadline_ms {
+            "ended_before_deadline"
+        } else {
+            "covered"
+        };
+        RecordingReport {
+            status,
+            scheduled_deadline_at_ms: self.deadline_ms,
+            last_recorded_at_ms: self.last_recorded_at_ms,
+            longest_gap_ms: self.longest_gap_ms,
+            longest_gap_started_at_ms: self.longest_gap_started_at_ms,
+            trailing_gap_ms: end.saturating_sub(last).max(0),
+            gap_count: self.long_gap_count,
+            gap_threshold_ms: RECORDING_GAP_MS,
+            time_in_long_gaps_ms: self.time_in_long_gaps_ms,
+            scheduled_window_ms: self.deadline_ms.saturating_sub(self.started_at_ms),
+            finalization_delay_ms: finished_at_ms
+                .unwrap_or(end)
+                .saturating_sub(self.deadline_ms)
+                .max(0),
+        }
     }
 }
 
@@ -114,7 +217,7 @@ pub(crate) fn audit_entries(
         .saturating_add(i64::try_from(manifest.duration_ms).unwrap_or(i64::MAX));
     let mut post_deadline_market_events = 0_u64;
     let coverage_end_ms = deadline_ms.min(end_ms);
-    let mut coverage = RecordingCoverage::new(manifest.started_at_ms);
+    let mut coverage = RecordingCoverage::new(&manifest);
     let mut inputs = input_coverage::InputCoverage::new(&manifest);
     for entry in timeline(path)? {
         let entry = entry?;
@@ -201,23 +304,7 @@ pub(crate) fn audit_entries(
     };
     let elapsed_ms = end_ms.saturating_sub(manifest.started_at_ms).max(0);
     let restart_count = gaps.get("process_restart").copied().unwrap_or_default();
-    let last_clock = coverage
-        .last_recorded_at_ms
-        .unwrap_or(manifest.started_at_ms);
-    let trailing_gap_ms = coverage_end_ms.saturating_sub(last_clock).max(0);
-    let recording_gap_count =
-        coverage.long_gap_count + u64::from(recording_gap(last_clock, coverage_end_ms));
-    let coverage_status = if recording_gap_count > 0 {
-        "recording_gaps"
-    } else if coverage.last_recorded_at_ms.is_none() {
-        "no_recorded_observations"
-    } else if summary.is_none() {
-        "not_finalized"
-    } else if end_ms < deadline_ms {
-        "ended_before_deadline"
-    } else {
-        "covered"
-    };
+    let recording = coverage.report(summary.as_ref().map(|s| s.finished_at_ms));
     let input_coverage = inputs.finish(coverage_end_ms);
     Ok(serde_json::json!({
         "schema_version": 1,
@@ -240,24 +327,62 @@ pub(crate) fn audit_entries(
         "activity_windows_by_strategy": strategy_windows,
         "last_activity": last_activity,
         "elapsed_ms": elapsed_ms,
-        "recording_coverage": {
-            "status": coverage_status,
-            "scheduled_deadline_at_ms": deadline_ms,
-            "last_recorded_at_ms": coverage.last_recorded_at_ms,
-            "longest_gap_ms": coverage.longest_gap_ms.max(trailing_gap_ms),
-            "trailing_gap_ms": trailing_gap_ms,
-            "gap_count": recording_gap_count,
-            "gap_threshold_ms": RECORDING_GAP_MS,
-        },
+        "recording_coverage": recording,
         "restart_count": restart_count,
         "post_deadline_market_events": post_deadline_market_events,
         "completed_48h_with_restart": session_status == "completed"
             && post_deadline_market_events == 0
             && manifest.duration_ms >= 48 * 60 * 60 * 1_000
-            && coverage_status == "covered"
+            && recording.status == "covered"
             && input_coverage["status"] == "covered"
             && accounting["processing_error_recorded"] == false
             && restart_count > 0,
         "reconstructed_account": accounting,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measure_gaps_inside_the_window_separately_from_late_finalization() {
+        let mut coverage = RecordingCoverage::window(0, 120_000);
+        for time in [5_000, 15_000, 14_000, 85_000, 95_000, 121_000, 300_000] {
+            coverage.observe(time);
+        }
+        let prefix = coverage.report(None);
+        assert_eq!(prefix.gap_count, 1);
+        assert_eq!(prefix.time_in_long_gaps_ms, 70_000);
+        assert_eq!(prefix.trailing_gap_ms, 0);
+        let final_report = coverage.report(Some(300_000));
+        assert_eq!(final_report.status, "recording_gaps");
+        assert_eq!(final_report.gap_count, 2);
+        assert_eq!(final_report.longest_gap_started_at_ms, Some(15_000));
+        assert_eq!(final_report.longest_gap_ms, 70_000);
+        assert_eq!(final_report.time_in_long_gaps_ms, 95_000);
+        assert_eq!(final_report.trailing_gap_ms, 25_000);
+        assert_eq!(final_report.finalization_delay_ms, 180_000);
+        assert_eq!(final_report.last_recorded_at_ms, Some(95_000));
+        assert!(final_report.description().contains("2 gaps"));
+        assert!(final_report
+            .description()
+            .contains("3.0 minutes after the deadline"));
+    }
+
+    #[test]
+    fn an_early_stop_does_not_invent_gaps_after_the_operator_stopped() {
+        let mut coverage = RecordingCoverage::window(0, 60_000);
+        coverage.observe(RECORDING_GAP_MS);
+        let early = coverage.report(Some(2 * RECORDING_GAP_MS));
+        assert_eq!(early.status, "ended_before_deadline");
+        assert_eq!(early.gap_count, 0);
+        assert!(early.description().contains("Partial recording"));
+        coverage.observe(30_000);
+        coverage.observe(45_000);
+        let late = coverage.report(Some(120_000));
+        assert_eq!(late.status, "covered");
+        assert_eq!(late.gap_count, 0);
+        assert_eq!(late.finalization_delay_ms, 60_000);
+    }
 }

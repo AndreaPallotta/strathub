@@ -503,6 +503,7 @@ fn compare_trials(
     }
     let baseline = base.metrics(None);
     let candidate = variant.metrics(None);
+    let coverage = recorded.coverage.report(Some(expected.finished_at_ms));
     let delta = candidate.net_marked_pnl_usd - baseline.net_marked_pnl_usd;
     let mut blockers = Vec::new();
     if !all_closed {
@@ -513,6 +514,9 @@ fn compare_trials(
     }
     if expected.status != "completed" {
         blockers.push("incomplete_session");
+    }
+    if coverage.status != "covered" {
+        blockers.push(coverage.status);
     }
     if cutoff > manifest.started_at_ms {
         blockers.push("session_started_before_holdout");
@@ -528,6 +532,7 @@ fn compare_trials(
         "schema_version":1, "mode":"paper_research",
         "experiment":if context.is_some() {"nfl_play_context"} else {"nfl_pregame_midpoint"},
         "run_id":manifest.run_id, "replay_verified":true, "session_status":expected.status,
+        "recording_coverage":coverage,
         "scope":"isolated_nfl_in_game_on_recorded_subscriptions_and_outcomes",
         "holdout_start_ms":cutoff, "matched_games":matched, "scored_games":scored,
         (format!("{base_key}_brier")):brier(base_error),

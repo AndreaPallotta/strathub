@@ -1,5 +1,18 @@
 {
   "schema_version": 1,
+  "recording_coverage": {
+    "status": "covered",
+    "scheduled_deadline_at_ms": 3000,
+    "last_recorded_at_ms": 2100,
+    "longest_gap_ms": 1000,
+    "longest_gap_started_at_ms": 1000,
+    "trailing_gap_ms": 900,
+    "gap_count": 0,
+    "gap_threshold_ms": 15000,
+    "time_in_long_gaps_ms": 0,
+    "scheduled_window_ms": 2000,
+    "finalization_delay_ms": 0
+  },
   "run": {
     "id": "review-fixture.bundle",
     "engine_version": "fixture-build",

@@ -1,4 +1,6 @@
-use crate::{rolling_games::RollingDiscovery, run_activity::ActivitySample};
+use crate::{
+    rolling_games::RollingDiscovery, run_activity::ActivitySample, run_audit::RecordingCoverage,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -273,6 +275,7 @@ pub(crate) struct BundleWriter {
     writer: BufWriter<File>,
     entries: u64,
     latest_receipt_ms: Option<i64>,
+    coverage: RecordingCoverage,
     _lock: File,
 }
 
@@ -308,6 +311,7 @@ impl BundleWriter {
             writer,
             entries: 0,
             latest_receipt_ms: None,
+            coverage: RecordingCoverage::new(manifest),
             _lock: lock,
         })
     }
@@ -364,6 +368,7 @@ impl BundleWriter {
                 writer,
                 entries: recovered.entries,
                 latest_receipt_ms: recovered.latest_receipt_ms,
+                coverage: recovered.coverage,
                 _lock: lock,
             },
             manifest,
@@ -380,8 +385,8 @@ impl BundleWriter {
         &self.path
     }
 
-    pub(crate) fn latest_receipt_ms(&self) -> Option<i64> {
-        self.latest_receipt_ms
+    pub(crate) fn coverage(&self, finished_at_ms: i64) -> crate::run_audit::RecordingReport {
+        self.coverage.report(Some(finished_at_ms))
     }
 
     pub(crate) fn record_restart(&mut self, now_ms: i64) -> BundleResult<()> {
@@ -407,6 +412,7 @@ impl BundleWriter {
         writeln!(self.writer)?;
         self.writer.flush()?;
         self.entries = id;
+        self.coverage.observe(received_at_ms);
         self.latest_receipt_ms = self.latest_receipt_ms.max(Some(received_at_ms));
         Ok(())
     }
@@ -799,6 +805,7 @@ struct RecoveredRun {
     prior_coverage: PriorCoverage,
     had_processing_error: bool,
     latest_receipt_ms: Option<i64>,
+    coverage: RecordingCoverage,
     nfl_experiment: nfl_prior::Trace,
 }
 
@@ -848,6 +855,7 @@ pub(crate) fn recover_run(path: &Path) -> BundleResult<String> {
         "final_summary_present": summary.is_some(),
         "verified_through_entry": recovered.entries,
         "last_received_at_ms": recovered.latest_receipt_ms,
+        "recording_coverage": recovered.coverage.report(summary.as_ref().map(|s| s.finished_at_ms)),
         "processing_error_recorded": recovered.had_processing_error,
         "market_events": snapshot.events_processed,
         "fills": recovered.total_fills,
@@ -916,6 +924,7 @@ fn replay_observed(
         (mode == ReplayMode::NflPregameMidpoint).then(|| nfl_prior::PregameBooks::new(manifest));
     let mut had_processing_error = false;
     let mut latest_receipt_ms = None;
+    let mut coverage = RecordingCoverage::new(manifest);
     for line in timeline(path)? {
         let entry = line?;
         if let Some((pair, quote)) = books.as_mut().and_then(|b| b.observe(&entry)) {
@@ -927,6 +936,7 @@ fn replay_observed(
             event,
         } = entry;
         entries = id;
+        coverage.observe(received_at_ms);
         latest_receipt_ms = latest_receipt_ms.max(Some(received_at_ms));
         match event {
             Event::Market {
@@ -1040,6 +1050,7 @@ fn replay_observed(
     }
     Ok(RecoveredRun {
         engine,
+        coverage,
         nfl_experiment,
         entries,
         total_fills,

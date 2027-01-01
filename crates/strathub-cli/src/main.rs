@@ -1406,12 +1406,8 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
 
     let finished_at_ms = chrono::Utc::now().timestamp_millis();
-    if stop_reason == "completed"
-        && run_audit::recording_gap(
-            bundle.latest_receipt_ms().unwrap_or(manifest.started_at_ms),
-            finished_at_ms.min(deadline_ms),
-        )
-    {
+    let coverage = bundle.coverage(finished_at_ms);
+    if stop_reason == "completed" && run_audit::recording_gap(0, coverage.trailing_gap_ms) {
         stop_reason = "interrupted";
         eprintln!("The shadow recorder stopped sampling before its original deadline.");
     }
@@ -1436,8 +1432,9 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         .ok_or("invalid recorded session start")?;
     let total_pnl = snapshot.total_pnl_usd;
     let pnl_sign = if total_pnl >= 0.0 { "+" } else { "" };
+    let coverage_note = coverage.description();
     let report = format!(
-        "Shadow session {stop_reason}\nStarted: {}\nElapsed: {:.1} minutes\nMarkets: {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)",
+        "Shadow session {stop_reason}\n{coverage_note}\nStarted: {}\nWall time: {:.1} minutes\nMarkets: {}\nStarting paper cash: ${:.2}\nFeed events: {}\nSimulated fills: {}\nRealized PnL: ${:.2}\nUnrealized PnL: ${:.2}\nFees: ${:.2}\nFinal mark-to-market PnL: {pnl_sign}${:.2}\nExecution assumptions: {}ms delay, {}ms max quote age, {:.1} bps adverse slippage\nStale opportunities skipped: {}\nEstimated spread/slippage cost: ${:.2}\nOpen positions: {}\nRecorded data: {} ({} events)",
         started_at.to_rfc3339(),
         elapsed,
         market_summary,

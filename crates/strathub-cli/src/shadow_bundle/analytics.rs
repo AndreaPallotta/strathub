@@ -329,6 +329,7 @@ pub(super) fn export(path: &Path) -> BundleResult<String> {
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "schema_version": 1, "run_id": manifest.run_id, "mode": "paper",
         "session_status": summary.status, "replay_verified": true,
+        "recording_coverage":recovered.coverage.report(Some(summary.finished_at_ms)),
         "performance": {
             "net_pnl_usd": summary.total_pnl_usd, "realized_pnl_usd": summary.realized_pnl_usd,
             "unrealized_pnl_usd": summary.unrealized_pnl_usd,
