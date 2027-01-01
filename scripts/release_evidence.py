@@ -214,7 +214,8 @@ def check_demo(report, candidate):
 
 
 def check_fixtures(report, candidate):
-    require(report["environment"] == "offline_fixtures" and report["status"] == "pass"
+    require(report.get("schema_version") == 2 and report.get("revision_unchanged") is True
+            and report["environment"] == "offline_fixtures" and report["status"] == "pass"
             and report["working_tree_dirty"] is False and report["production_armed"] is False
             and report["live_demo_rehearsal_verified"] is False
             and report["build_revision"] == candidate["model_version"]

@@ -3,7 +3,7 @@
 
 import argparse
 import json
-import re
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +11,10 @@ from pathlib import Path
 CHECKS = (
     ("exposure_daily_risk_quote_age_and_rate", "strathub-cli",
      "demo_smoke::routing::risk::tests::enforce_exposure_daily_budget_and_freshness"),
+    ("passive_order_depth_and_price", "strathub-cli",
+     "demo_smoke::routing::risk::tests::passive_entry_requires_the_live_bid_and_safe_book_depth"),
+    ("matching_passive_signal_and_live_order", "strathub-cli",
+     "demo_smoke::routing::recovery_report::tests::strategy_order_requires_the_same_fresh_passive_signal"),
     ("partial_fills_and_ambiguous_acknowledgement", "strathub-cli",
      "demo_smoke::routing::risk::tests::reconcile_partial_fills_and_unacknowledged_orders"),
     ("position_reduction_and_external_change", "strathub-cli",
@@ -44,15 +48,61 @@ CHECKS = (
 )
 
 
-def run_check(name, package, test):
+def source_state():
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
+    return revision, dirty
+
+
+def run_package(package, tests, revision):
+    # Use one libtest invocation per target. A matching total from a different
+    # test binary cannot substitute for a named test result.
+    target = ["--bin", "strathub"] if package == "strathub-cli" else ["--lib"]
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("KALSHI_", "POLYMARKET_", "ODDS_API_"))}
+    env["STRATHUB_GIT_REVISION"] = revision
     result = subprocess.run(
-        ["cargo", "test", "--locked", "-p", package, test, "--", "--exact"],
-        text=True, capture_output=True, check=False,
+        ["cargo", "test", "--locked", "-p", package, *target, "--", "--exact",
+         "--format", "pretty", "--color", "never", "--test-threads", "1", *tests],
+        text=True, capture_output=True, check=False, env=env,
     )
-    passed = result.returncode == 0 and bool(re.search(r"test result: ok\. 1 passed;", result.stdout))
-    if not passed:
-        print(f"{name} failed or did not run exactly one fixture")
-    return {"check": name, "test": test, "package": package, "passed": passed}
+    lines = result.stdout.splitlines()
+    passed = {test for test in tests if lines.count(f"test {test} ... ok") == 1}
+    summary = f"test result: ok. {len(tests)} passed; 0 failed; 0 ignored;"
+    if result.returncode != 0 or sum(line.startswith(summary) for line in lines) != 1:
+        print(f"{package} failed or did not run exactly the expected fixtures")
+        # A panic or process error can happen after individual successes.
+        return set()
+    return passed
+
+
+def rehearse():
+    revision, dirty = source_state()
+    unchanged = True
+    results = {}
+    for package in dict.fromkeys(pkg for _, pkg, _ in CHECKS):
+        tests = [test for _, pkg, test in CHECKS if pkg == package]
+        results[package] = run_package(package, tests, revision)
+        head, changed = source_state()
+        dirty |= changed
+        unchanged &= head == revision
+    checks = [dict(check=name, test=test, package=pkg, passed=test in results[pkg])
+              for name, pkg, test in CHECKS]
+    if dirty or not unchanged:
+        print("The rehearsal requires one clean revision throughout the run.")
+    passed = not dirty and unchanged and all(check["passed"] for check in checks)
+    return {
+        "schema_version": 2,
+        "build_revision": revision,
+        "working_tree_dirty": dirty,
+        "revision_unchanged": unchanged,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "environment": "offline_fixtures",
+        "production_armed": False,
+        "live_demo_rehearsal_verified": False,
+        "status": "pass" if passed else "fail",
+        "checks": checks,
+    }
 
 
 def main():
@@ -62,26 +112,15 @@ def main():
     root = Path(__file__).resolve().parent.parent
     if Path.cwd() != root:
         parser.error("run the rehearsal from the repository root")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
-    with args.report.open("x", encoding="utf-8") as output:
-        checks = [run_check(*check) for check in CHECKS]
-        passed = all(check["passed"] for check in checks)
-        report = {
-            "schema_version": 1,
-            "build_revision": revision,
-            "working_tree_dirty": dirty,
-            "completed_at": datetime.now(timezone.utc).isoformat(),
-            "environment": "offline_fixtures",
-            "production_armed": False,
-            "live_demo_rehearsal_verified": False,
-            "status": "pass" if passed else "fail",
-            "checks": checks,
-        }
+    if args.report.exists():
+        parser.error("choose a new report path")
+    # Keep an in-repository output from changing the source state during testing.
+    report = rehearse()
+    with args.report.open("x", encoding="utf-8", newline="\n") as output:
         json.dump(report, output, indent=2)
         output.write("\n")
     print(f"Execution fixture report: {args.report}")
-    if not passed:
+    if report["status"] != "pass":
         raise SystemExit(1)
 
 

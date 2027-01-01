@@ -6,8 +6,14 @@ Create a new fixture-only report from the repository root:
 python3 scripts/execution-risk-rehearsal.py --report /tmp/new-execution-rehearsal.json
 ```
 
-The report identifies the source revision and requires each named test to run
-exactly once. It covers journal and halt persistence, bounded partial reductions,
+Version 2 runs one test process per Rust target. It records the source revision,
+requires each named test to pass exactly once and checks the Git revision and
+working tree before the run and after each group. A changed revision or dirty
+tree produces a failed report. Use a new output path and keep the checkout
+clean until the command finishes. The fixture processes receive the candidate
+revision and omit the venue and sportsbook credential variables.
+
+The report covers journal and halt persistence, bounded partial reductions,
 order-risk and cash reconciliation, API rejection, and synthetic recovery
 through a settlement. The demo router spaces reserved attempts by at least
 two seconds across separate processes. The rate gate preserves compatibility

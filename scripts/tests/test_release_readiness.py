@@ -97,7 +97,8 @@ def production():
 
 
 def fixtures():
-    return dict(environment="offline_fixtures", status="pass", production_armed=False,
+    return dict(schema_version=2, revision_unchanged=True,
+                environment="offline_fixtures", status="pass", production_armed=False,
                 live_demo_rehearsal_verified=False, working_tree_dirty=False, build_revision=REV,
                 completed_at="2024-05-01T11:59:59Z",
                 checks=[dict(check=name, package=pkg, test=test, passed=True)
@@ -212,6 +213,9 @@ class ReleaseTests(unittest.TestCase):
         for report in (bad, other_build, fixtures(), dict(demo(), active_intent=True)):
             with self.assertRaises(ValueError):
                 evidence.check_demo(report, CANDIDATE)
+        for change in (dict(revision_unchanged=False), dict(schema_version=1), dict(working_tree_dirty=True)):
+            with self.subTest(change), self.assertRaises(ValueError):
+                evidence.check_fixtures(dict(fixtures(), **change), CANDIDATE)
         matrix = fixtures()
         matrix["checks"].pop()
         with self.assertRaises(ValueError):
