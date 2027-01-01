@@ -32,6 +32,18 @@ enum Signer {
 }
 
 impl Signer {
+    fn public_fingerprint(&self) -> [u8; 32] {
+        use signature::KeyPair;
+        let bytes = match self {
+            Self::Ed25519(key) => key.public_key().as_ref(),
+            Self::Rsa(key) => key.public_key().as_ref(),
+        };
+        digest::digest(&digest::SHA256, bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 output is 32 bytes")
+    }
+
     fn from_der(key: &PrivateKeyDer<'_>) -> Result<Self, FeedError> {
         let invalid = || FeedError::InvalidPayload("unsupported Kalshi demo private key".into());
         match key {
@@ -129,6 +141,26 @@ pub struct DemoCheckpoint {
     balance_cents: i64,
     resting_orders: BTreeMap<String, DemoOrder>,
     positions: Vec<DemoPosition>,
+}
+
+/// Standalone private checkpoint used by the read-only production preflight.
+/// Preserve the original account fields for the demo journal and settlement tools.
+#[derive(Serialize, Deserialize)]
+pub struct DemoIdentityCheckpoint {
+    #[serde(flatten)]
+    account: DemoCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_key_fingerprint: Option<[u8; 32]>,
+}
+
+impl DemoIdentityCheckpoint {
+    /// A legacy file can still be checked against the demo account. Production
+    /// verification always requires the separately recorded signing identity.
+    pub fn matches_demo(&self, current: &Self) -> bool {
+        self.account == current.account
+            && (self.signing_key_fingerprint.is_none()
+                || self.signing_key_fingerprint == current.signing_key_fingerprint)
+    }
 }
 
 impl DemoCheckpoint {
@@ -366,6 +398,13 @@ impl KalshiDemoClient {
     /// Bind control operations to the same demo key without querying the venue.
     pub fn owns_checkpoint(&self, checkpoint: &DemoCheckpoint) -> bool {
         checkpoint.schema_version == 1 && checkpoint.key_fingerprint == self.key_fingerprint()
+    }
+
+    pub async fn identity_checkpoint(&self) -> Result<DemoIdentityCheckpoint, FeedError> {
+        Ok(DemoIdentityCheckpoint {
+            account: self.reconciliation_checkpoint().await?,
+            signing_key_fingerprint: Some(self.signer.public_fingerprint()),
+        })
     }
 
     fn key_fingerprint(&self) -> [u8; 32] {

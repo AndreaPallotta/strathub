@@ -1887,7 +1887,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             let client = demo_smoke::client_from_env()?;
             if let Some(path) = checkpoint {
                 let current = client
-                    .reconciliation_checkpoint()
+                    .identity_checkpoint()
                     .await
                     .map_err(|error| error.to_string())?;
                 return demo_checkpoint::compare_or_create(&path, &current, initialize_checkpoint)

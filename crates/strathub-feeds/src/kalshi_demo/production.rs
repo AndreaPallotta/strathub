@@ -1,7 +1,8 @@
 //! Production preflight with a fixed read origin and no write interface.
 
 use super::{
-    orders::read_orderbook, DemoBalance, DemoCheckpoint, FeedError, KalshiDemoClient, Signer,
+    orders::read_orderbook, DemoBalance, DemoIdentityCheckpoint, FeedError, KalshiDemoClient,
+    Signer,
 };
 use reqwest::header::HeaderValue;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -81,6 +82,8 @@ pub struct ProductionReadiness {
     primary_account_flat: bool,
     market_trading_active: bool,
     production_armed: bool,
+    read_credential_fingerprint: String,
+    demo_signer_distinct: bool,
     #[serde(skip)]
     available_cash_cents: i64,
     #[serde(skip)]
@@ -114,6 +117,11 @@ impl ProductionReadiness {
 
 impl ProductionBidRehearsal {
     pub fn verify_same_winner(&self, initial: &ProductionReadiness) -> Result<(), FeedError> {
+        if self.preflight.read_credential_fingerprint != initial.read_credential_fingerprint {
+            return Err(invalid(
+                "production read credential changed during rehearsal",
+            ));
+        }
         if self.preflight.market_ticker != initial.market_ticker
             || self.preflight.require_winner()? != initial.require_winner()?
         {
@@ -128,16 +136,28 @@ impl KalshiProductionReadClient {
     pub fn from_key_file(
         key_id: &str,
         path: &Path,
-        demo: &DemoCheckpoint,
+        demo: &DemoIdentityCheckpoint,
     ) -> Result<Self, FeedError> {
-        if !demo.is_primary_checkpoint() {
-            return Err(invalid("unsupported demo checkpoint version"));
-        }
         let local_key = KalshiDemoClient::from_key_file(key_id, path)
             .map_err(|_| invalid("invalid Kalshi production read credentials"))?;
-        if local_key.owns_checkpoint(demo) {
+        Self::separate(local_key, demo)
+    }
+
+    fn separate(
+        local_key: KalshiDemoClient,
+        demo: &DemoIdentityCheckpoint,
+    ) -> Result<Self, FeedError> {
+        if !demo.account.is_primary_checkpoint() {
+            return Err(invalid("unsupported demo checkpoint version"));
+        }
+        let fingerprint = demo.signing_key_fingerprint.ok_or_else(|| invalid(
+            "old demo checkpoint lacks the signing identity. Create a new file with kalshi-demo-check --checkpoint NEW_PATH --initialize-checkpoint",
+        ))?;
+        if local_key.owns_checkpoint(&demo.account)
+            || local_key.signer.public_fingerprint() == fingerprint
+        {
             return Err(invalid(
-                "production preflight cannot use the checkpointed demo key",
+                "production preflight requires both a separate key ID and a separate signing key",
             ));
         }
         Ok(Self {
@@ -146,6 +166,21 @@ impl KalshiProductionReadClient {
             signer: local_key.signer,
             origin: PRODUCTION_READ_ORIGIN,
         })
+    }
+
+    // Compare reports without publishing an account name, key ID or public key.
+    fn read_credential_fingerprint(&self) -> String {
+        use ring::digest;
+        use std::fmt::Write;
+        let mut hash = digest::Context::new(&digest::SHA256);
+        hash.update(b"strathub:kalshi:production:primary:read:v1");
+        hash.update(&self.signer.public_fingerprint());
+        hash.update(self.key_id.as_bytes());
+        let mut output = String::with_capacity(64);
+        for byte in hash.finish().as_ref() {
+            write!(&mut output, "{byte:02x}").expect("writing to a string");
+        }
+        output
     }
 
     /// Confirm the expected primary-account read-only key and validate a candidate market.
@@ -224,6 +259,8 @@ impl KalshiProductionReadClient {
             primary_account_flat,
             market_trading_active,
             production_armed: false,
+            read_credential_fingerprint: self.read_credential_fingerprint(),
+            demo_signer_distinct: true,
             available_cash_cents: balance.balance,
             winner,
         })
@@ -234,6 +271,11 @@ impl KalshiProductionReadClient {
         &self,
         state: &ProductionReadiness,
     ) -> Result<strathub_core::OrderBook, FeedError> {
+        if state.read_credential_fingerprint != self.read_credential_fingerprint() {
+            return Err(invalid(
+                "production check belongs to a different read credential",
+            ));
+        }
         state.require_winner()?;
         read_orderbook(&self.http, self.origin, &state.market_ticker).await
     }
@@ -354,6 +396,45 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn reject_demo_id_or_signer_reuse_before_production_reads() {
+        use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+        let demo_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let prod_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let local = |id: &str, der: &[u8]| {
+            let signer = Signer::Ed25519(Ed25519KeyPair::from_pkcs8(der).unwrap());
+            KalshiDemoClient::new(id, signer).unwrap()
+        };
+        let original = local("demo", demo_key.as_ref());
+        let legacy = json!({
+            "schema_version":1,"key_fingerprint":original.key_fingerprint(),
+            "balance_cents":10000,"resting_orders":{},"positions":[]
+        });
+        let saved: DemoIdentityCheckpoint = serde_json::from_value(legacy.clone()).unwrap();
+        let mut pinned = legacy;
+        pinned["signing_key_fingerprint"] = json!(original.signer.public_fingerprint());
+        let demo: DemoIdentityCheckpoint = serde_json::from_value(pinned).unwrap();
+        let reread: super::super::DemoCheckpoint =
+            serde_json::from_value(serde_json::to_value(&demo).unwrap()).unwrap();
+        assert_eq!(reread, demo.account);
+        assert!(saved.matches_demo(&demo));
+        assert!(!demo.matches_demo(&saved));
+        let separate = |id: &str, key: &[u8], checkpoint| {
+            KalshiProductionReadClient::separate(local(id, key), checkpoint)
+        };
+        assert!(separate("prod", prod_key.as_ref(), &saved).is_err());
+        assert!(separate("demo", prod_key.as_ref(), &demo).is_err());
+        assert!(separate("prod", demo_key.as_ref(), &demo).is_err());
+        let binding = |id| {
+            separate(id, prod_key.as_ref(), &demo)
+                .unwrap()
+                .read_credential_fingerprint()
+        };
+        assert_eq!(binding("prod").len(), 64);
+        assert_eq!(binding("prod"), binding("prod"));
+        assert_ne!(binding("prod"), binding("next"));
+    }
+
     #[tokio::test]
     async fn production_preflight_sends_only_scoped_get_requests() {
         use ring::signature;
@@ -452,10 +533,17 @@ mod tests {
                 assert_eq!(report.modeled_cost_cents, 51);
                 assert!(!report.order_submitted);
                 assert!(!report.preflight.production_armed);
+                let encoded = serde_json::to_string(&report).unwrap();
+                assert!(!encoded.contains("fixture-read"));
+                assert!(!encoded.contains("fixture account"));
+                assert!(report.preflight.demo_signer_distinct);
                 assert!(report.verify_same_winner(&report.preflight).is_ok());
                 let book = client.observe_winner_book(&report.preflight).await.unwrap();
                 assert_eq!(book.market_id, "FIXTURE-A");
                 let mut changed = report.preflight;
+                let fingerprint = std::mem::take(&mut changed.read_credential_fingerprint);
+                assert!(client.observe_winner_book(&changed).await.is_err());
+                changed.read_credential_fingerprint = fingerprint;
                 changed.winner = None;
                 assert!(client.observe_winner_book(&changed).await.is_err());
             } else {

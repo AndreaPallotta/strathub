@@ -57,16 +57,24 @@ reinstalling an earlier version.
 
 A separately configured primary-account read key may be checked using
 `KALSHI_PRODUCTION_READ_KEY_ID` and `KALSHI_PRODUCTION_READ_PRIVATE_KEY_FILE`.
-Use the name recorded for that key at the venue and a previously saved demo
-account checkpoint for the environment separation test:
+Use the name recorded for that key at the venue. Create a new private
+checkpoint with the demo account for the environment separation test.
+Keep existing checkpoints for reconciliation.
 
 ```sh
-strathub kalshi-production-check --demo-checkpoint demo-account.json \
+strathub kalshi-demo-check --checkpoint /private/path/new-demo-account.json --initialize-checkpoint
+strathub kalshi-production-check --demo-checkpoint /private/path/new-demo-account.json \
   --expected-key-name "StratHub preflight" --ticker YOUR_MARKET --confirm-production-read
 ```
 
-The preflight uses the fixed production read origin. It verifies that the
-credential is distinct from the saved demo key, that the venue returns the
+The preflight checks that **both** the key ID and the signing key differ from
+the saved demo identity before making a production request. Older checkpoints
+without the public signing key fingerprint still work for demo account checks.
+The preflight report contains a stable digest for comparing read credentials
+across markets. Treat it as a linkable identifier. It omits key names, IDs,
+signing keys and balances. A reviewer must confirm which account it belongs to.
+
+The preflight uses the fixed production read origin. It verifies that the venue returns the
 expected primary-account read scope, and that the selected binary market and
 balance are readable. The report checks primary-account holdings and resting
 orders and verifies the trading state for the market's exchange index using

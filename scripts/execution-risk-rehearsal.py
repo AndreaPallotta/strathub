@@ -35,6 +35,10 @@ CHECKS = (
      "demo_smoke::routing::settlement::tests::accepts_only_the_journaled_position_and_exact_binary_payout"),
     ("production_read_only_bid_rehearsal", "strathub-feeds",
      "kalshi_demo::production::tests::production_preflight_sends_only_scoped_get_requests"),
+    ("separate_signing_keys_and_ids", "strathub-feeds",
+     "kalshi_demo::production::tests::reject_demo_id_or_signer_reuse_before_production_reads"),
+    ("read_only_scope_and_primary_account", "strathub-feeds",
+     "kalshi_demo::production::tests::rejects_write_scope_duplicate_identity_and_other_subaccounts"),
     ("synthetic_restart_feed_rotation_and_settlement", "strathub-cli",
      "shadow_bundle::unattended_tests::audits_48_recorded_hours_across_restart_rotation_and_settlement"),
 )

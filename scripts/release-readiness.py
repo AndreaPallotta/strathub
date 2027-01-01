@@ -123,10 +123,14 @@ def check_prerequisites(evidence, root, repository):
     require(production.get("account_alias") == canary["account_alias"],
             "Production preflight must identify the reviewed account")
     reports = production["reports"]
-    require(isinstance(reports, list) and len(reports) == len(allowed)
-            and {check_production(artifact(root, ref), candidate, canary, approved_ms)
-                 for ref in reports} == allowed,
+    require(isinstance(reports, list) and len(reports) == len(allowed),
             "Every approved market needs its own production rehearsal")
+    rehearsals = [check_production(artifact(root, ref), candidate, canary, approved_ms)
+                  for ref in reports]
+    require({market for market, _ in rehearsals} == allowed,
+            "Production rehearsals must cover the approved market allowlist")
+    require(len({binding for _, binding in rehearsals}) == 1,
+            "Production rehearsals must use the same primary read credential")
     packaging = evidence["packaging"]
     platforms = packaging.get("platforms")
     require(packaging.get("build_revision") == candidate["model_version"]

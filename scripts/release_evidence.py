@@ -232,6 +232,10 @@ def check_production(report, candidate, canary, approved_ms):
             "A read-only, strategy-generated production rehearsal is required")
     bid = report["rehearsal"]
     state = bid["preflight"]
+    binding = state.get("read_credential_fingerprint")
+    require(state.get("demo_signer_distinct") is True and isinstance(binding, str)
+            and re.fullmatch("[0-9a-f]{64}", binding),
+            "Production rehearsal needs a distinct, identifiable read credential")
     require(state.get("environment") == "kalshi_production" and state.get("scope") == "read"
             and integer(state.get("subaccount")) and state["subaccount"] == 0
             and state.get("account_balance_read") is True and state.get("primary_account_flat") is True
@@ -250,4 +254,4 @@ def check_production(report, candidate, canary, approved_ms):
             and bid["bid_cents"] + bid["modeled_fee_cents"] == bid["modeled_cost_cents"]
             <= bid["max_cost_cents"] <= min(canary["max_exposure_cents"], canary["stop_loss_cents"]),
             "Production rehearsal exceeds the approved contract or loss limits")
-    return state["market_ticker"]
+    return state["market_ticker"], binding

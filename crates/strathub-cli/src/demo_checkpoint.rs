@@ -1,17 +1,17 @@
 use std::{fs::OpenOptions, io::Write, path::Path};
-use strathub_feeds::kalshi_demo::DemoCheckpoint;
+use strathub_feeds::kalshi_demo::DemoIdentityCheckpoint;
 
 pub(crate) fn compare_or_create(
     path: &Path,
-    current: &DemoCheckpoint,
+    current: &DemoIdentityCheckpoint,
     initialize: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     if initialize {
         write_new_json(path, current)?;
         return Ok("Kalshi demo checkpoint initialized".into());
     }
-    let saved: DemoCheckpoint = serde_json::from_reader(std::fs::File::open(path)?)?;
-    if &saved != current {
+    let saved: DemoIdentityCheckpoint = serde_json::from_reader(std::fs::File::open(path)?)?;
+    if !saved.matches_demo(current) {
         return Err("Kalshi demo account differs from the saved checkpoint. Review balances, positions, and resting orders.".into());
     }
     Ok("Kalshi demo account matches the saved checkpoint".into())
@@ -59,7 +59,7 @@ mod tests {
     #[test]
     fn checkpoint_rejects_changes_and_preserves_the_original() {
         let state = |balance| {
-            serde_json::from_value::<DemoCheckpoint>(json!({
+            serde_json::from_value::<DemoIdentityCheckpoint>(json!({
                 "schema_version":1, "key_fingerprint": vec![0;32], "balance_cents":balance,
                 "resting_orders": {}, "positions": []
             }))

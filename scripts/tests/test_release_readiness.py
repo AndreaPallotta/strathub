@@ -87,6 +87,7 @@ def demo():
 def production():
     state = dict(environment="kalshi_production", scope="read", subaccount=0, account_balance_read=True,
                  primary_account_flat=True, market_status="active", market_trading_active=True,
+                 read_credential_fingerprint="1" * 64, demo_signer_distinct=True,
                  production_armed=False, market_ticker=MARKET)
     return dict(environment="kalshi_production", scope="read", production_armed=False,
                 candidate=CANDIDATE.copy(), samples=2, order_submitted=False, status="rehearsed",
@@ -219,6 +220,25 @@ class ReleaseTests(unittest.TestCase):
                        dict(checked_at_ms=30000), dict(scope="write")):
             with self.subTest(change), self.assertRaises(ValueError):
                 evidence.check_production(dict(production(), **change), CANDIDATE, self.plan["canary"], 10**9)
+
+    def test_preflight_needs_one_distinct_read_identity_across_all_markets(self):
+        report = production()
+        state = report["rehearsal"]["preflight"]
+        for field, value in (("read_credential_fingerprint", None), ("read_credential_fingerprint", "a"),
+                             ("demo_signer_distinct", False)):
+            altered = deepcopy(report)
+            altered["rehearsal"]["preflight"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "credential"):
+                evidence.check_production(altered, CANDIDATE, self.plan["canary"], 10**9)
+        state["market_ticker"] = "KXNFLGAME-OTHER"
+        self.plan["canary"]["allowed_markets"].append(state["market_ticker"])
+        reports = self.plan["production_preflight"]["reports"]
+        reports.append(self.save("second", report))
+        gate["check_prerequisites"](self.plan, self.root, REPO)
+        state["read_credential_fingerprint"] = "2" * 64
+        reports[-1] = self.save("second", report)
+        with self.assertRaisesRegex(ValueError, "same primary read credential"):
+            gate["check_prerequisites"](self.plan, self.root, REPO)
 
     def test_release_must_use_original_plan_and_reconciled_kill_switch(self):
         for section, field, value in (

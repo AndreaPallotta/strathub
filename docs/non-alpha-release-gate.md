@@ -40,6 +40,12 @@ uses a different profile. Its scorecard cannot qualify the passive route.
 Changing an evidence label cannot make the strategies equivalent. Keep
 funded trading deferred until the same candidate has qualifying observations.
 
+Each preflight must confirm a separate demo signing identity. All approved
+markets must have the same `read_credential_fingerprint`. This digest links
+reports made with the same primary read key. Verify the account alias against
+the venue separately. If the key changes, repeat every market check with the
+new read credential. Keep the private demo checkpoint out of the release files.
+
 Use the intended release version in the candidate build. Record the approval
 after the prerequisite checks and before the trial starts. Validate the
 reviewed plan while its window is still pending or open.
