@@ -1,6 +1,8 @@
 use crate::{
     run_audit::recording_gap,
-    shadow_bundle::{read_manifest, read_summary, recover_run, timeline, Event, Manifest, Markets},
+    shadow_bundle::{
+        read_manifest, read_summary, recover_run, timeline, Entry, Event, Manifest, Markets,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -12,6 +14,8 @@ use strathub_feeds::{game_state::GameStatus, FeedEvent, Sport, SportsMarketPair}
 
 type EvidenceResult<T> = Result<T, Box<dyn std::error::Error>>;
 const MAX_IN_GAME_SCORE_AGE_MS: i64 = 30_000;
+mod progress;
+pub(crate) use progress::progress;
 
 struct BookTime {
     source_at_ms: i64,
@@ -44,6 +48,12 @@ pub(crate) struct Evidence {
     latest_yes_books: BTreeMap<Venue, BookTime>,
     #[serde(skip)]
     in_game_score_at_ms: Option<i64>,
+    #[serde(skip)]
+    last_score: Option<(GameStatus, i64)>,
+    #[serde(skip)]
+    live_score_updates: u64,
+    #[serde(skip)]
+    play_updates: u64,
     pub(crate) strategy_order_attempts: u64,
     pub(crate) strategy_fills: u64,
     pub(crate) matched_open_contracts: f64,
@@ -69,6 +79,9 @@ impl Evidence {
             first_synchronized_quote_at_ms: None,
             latest_yes_books: BTreeMap::new(),
             in_game_score_at_ms: None,
+            last_score: None,
+            live_score_updates: 0,
+            play_updates: 0,
             strategy_order_attempts: 0,
             strategy_fills: 0,
             matched_open_contracts: 0.0,
@@ -108,6 +121,7 @@ impl Evidence {
     fn clear_quote_inputs(&mut self) {
         self.latest_yes_books.clear();
         self.in_game_score_at_ms = None;
+        self.last_score = None;
     }
 
     fn note_recording_gap(&mut self, resumed_at_ms: i64) {
@@ -122,7 +136,6 @@ impl Evidence {
 
     fn observe_book(&mut self, book: &OrderBook, now: i64, delay_ms: u64, max_age_ms: u64) {
         if self.continuous_subscription_at_ms.is_none()
-            || now < self.pair.kickoff_ms
             || self.final_score_at_ms.is_some()
             || !self.contains_market(book.venue, &book.market_id)
         {
@@ -134,7 +147,8 @@ impl Evidence {
         };
         let top = book.best_bid().zip(book.best_ask());
         let fresh = quote_time.fresh_at(now, delay_ms, max_age_ms);
-        if fresh && top.is_some() {
+        let live = now >= self.pair.kickoff_ms;
+        if live && fresh && top.is_some() {
             *self.in_game_quotes.entry(book.venue).or_default() += 1;
         }
         if book.outcome != Outcome::Yes {
@@ -145,13 +159,17 @@ impl Evidence {
             return;
         }
         self.latest_yes_books.insert(book.venue, quote_time);
-        if self.in_game_score_at_ms.is_some_and(|score_time| {
-            (0..=MAX_IN_GAME_SCORE_AGE_MS).contains(&now.saturating_sub(score_time))
-        }) && [Venue::Kalshi, Venue::Polymarket].into_iter().all(|venue| {
-            self.latest_yes_books
-                .get(&venue)
-                .is_some_and(|quote| quote.fresh_at(now, delay_ms, max_age_ms))
-        }) {
+        if live
+            && self.in_game_score_at_ms.is_some_and(|score_time| {
+                (0..=MAX_IN_GAME_SCORE_AGE_MS).contains(&now.saturating_sub(score_time))
+            })
+            && [Venue::Kalshi, Venue::Polymarket].into_iter().all(|venue| {
+                self.latest_yes_books.get(&venue).is_some_and(|quote| {
+                    quote.received_at_ms >= self.pair.kickoff_ms
+                        && quote.fresh_at(now, delay_ms, max_age_ms)
+                })
+            })
+        {
             self.synchronized_quote_samples += 1;
             self.first_synchronized_quote_at_ms.get_or_insert(now);
         }
@@ -213,12 +231,17 @@ pub(crate) fn report(path: &Path, strategy: &str) -> EvidenceResult<String> {
     }))?)
 }
 
-pub(crate) fn collect(
-    path: &Path,
+struct ObservationScan {
+    games: BTreeMap<String, Evidence>,
+    last_entry: u64,
+    last_received_at_ms: i64,
+}
+
+fn scan(
+    entries: impl Iterator<Item = EvidenceResult<Entry>>,
     manifest: &Manifest,
-    positions: &[Position],
     strategy: &str,
-) -> EvidenceResult<Vec<Evidence>> {
+) -> EvidenceResult<ObservationScan> {
     let pairs = match &manifest.markets {
         Markets::Sports { pairs, .. } | Markets::Nfl { pairs, .. } => pairs.clone(),
         Markets::Manual { .. } => {
@@ -228,15 +251,17 @@ pub(crate) fn collect(
     let mut games = BTreeMap::new();
     update_membership(&mut games, pairs, manifest.started_at_ms);
     let mut last_received_at_ms = manifest.started_at_ms;
-    for entry in timeline(path)? {
+    let mut last_entry = 0;
+    for entry in entries {
         let entry = entry?;
+        last_entry = entry.id;
         let now = entry.received_at_ms;
         if recording_gap(last_received_at_ms, now) {
             for game in games.values_mut() {
                 game.note_recording_gap(now);
             }
         }
-        last_received_at_ms = now;
+        last_received_at_ms = last_received_at_ms.max(now);
         match entry.event {
             Event::MarketsUpdated { pairs } => update_membership(&mut games, pairs, now),
             Event::Restart => {
@@ -274,9 +299,19 @@ pub(crate) fn collect(
                         game.clear_quote_inputs();
                         continue;
                     };
+                    game.last_score = (state.observed_at_ms <= now)
+                        .then_some((state.status, state.observed_at_ms));
                     game.in_game_score_at_ms = (matches!(state.status, GameStatus::InProgress)
-                        && state.observed_at_ms <= now)
+                        && state.observed_at_ms <= now
+                        && state.observed_at_ms >= game.pair.kickoff_ms)
                         .then_some(state.observed_at_ms);
+                    if game
+                        .in_game_score_at_ms
+                        .is_some_and(|time| now.saturating_sub(time) <= MAX_IN_GAME_SCORE_AGE_MS)
+                    {
+                        game.live_score_updates += 1;
+                        game.play_updates += u64::from(state.nfl_situation.is_some());
+                    }
                     if !matches!(state.status, GameStatus::Final) || state.observed_at_ms > now {
                         continue;
                     }
@@ -352,6 +387,20 @@ pub(crate) fn collect(
             _ => {}
         }
     }
+    Ok(ObservationScan {
+        games,
+        last_entry,
+        last_received_at_ms,
+    })
+}
+
+pub(crate) fn collect(
+    path: &Path,
+    manifest: &Manifest,
+    positions: &[Position],
+    strategy: &str,
+) -> EvidenceResult<Vec<Evidence>> {
+    let mut games = scan(timeline(path)?, manifest, strategy)?.games;
     for game in games.values_mut() {
         let mut realized = 0.0;
         let mut marked = 0.0;
@@ -421,12 +470,16 @@ mod tests {
             .unwrap()
         };
 
+        game.observe_book(&book(Venue::Polymarket, "poly", 999, true), 999, 250, 5_000);
+        assert!(game.latest_yes_books.contains_key(&Venue::Polymarket));
+        assert!(game.in_game_quotes.is_empty());
         game.observe_book(
             &book(Venue::Kalshi, "kalshi", 1_000, true),
             1_000,
             250,
             5_000,
         );
+        assert_eq!(game.synchronized_quote_samples, 0);
         game.observe_book(
             &book(Venue::Polymarket, "poly", 5_751, true),
             5_751,

@@ -923,6 +923,20 @@ strathub freeze-strategy-scorecard --configuration frozen-reference.bundle \
 ```
 
 Use the same identified build and execution configuration across capture sessions.
+While the recorder is running, a separate process can check coverage offline.
+
+```sh
+strathub nfl-holdout-progress holdout-a.bundle --protocol new-protocol.json
+```
+
+This read-only snapshot checks the recorder revision and settings against
+the protocol. It reports recent journal activity, scoreboard and quote ages,
+play context, two-venue overlap, attempts, fills and gaps. A stale book can
+be a quiet market. A stale recording means the journal itself stopped advancing.
+An unfinished final line is deferred until the next check. Complete malformed
+lines and mismatched settings fail the check. Progress is provisional, leaves
+the writer untouched, and never supplies P&L or a passing scorecard.
+
 Replay complete games from kickoff or earlier through the official result and
 position settlement. Verified two-venue coverage requires overlapping fresh,
 two-sided YES books for the same game while the scoreboard is fresh and the

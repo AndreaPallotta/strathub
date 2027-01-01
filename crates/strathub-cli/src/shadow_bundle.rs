@@ -455,15 +455,50 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> BundleResult<T> {
 
 pub(crate) fn timeline(path: &Path) -> BundleResult<impl Iterator<Item = BundleResult<Entry>>> {
     let reader = BufReader::new(File::open(path.join("timeline.jsonl"))?);
-    Ok(reader.lines().enumerate().map(|(index, line)| {
-        let entry: Entry = serde_json::from_str(&line?)
-            .map_err(|error| format!("timeline line {}: {error}", index + 1))?;
-        if entry.id != index as u64 + 1 {
-            return Err(
-                format!("unexpected timeline ID {} on line {}", entry.id, index + 1).into(),
-            );
+    Ok(reader
+        .lines()
+        .enumerate()
+        .map(|(index, line)| parse_entry(&line?, index as u64 + 1)))
+}
+
+fn parse_entry(line: &str, expected: u64) -> BundleResult<Entry> {
+    let entry: Entry =
+        serde_json::from_str(line).map_err(|error| format!("timeline line {expected}: {error}"))?;
+    if entry.id != expected {
+        return Err(format!("unexpected timeline ID {} on line {expected}", entry.id).into());
+    }
+    Ok(entry)
+}
+
+/// Diagnostic use only. Never wait for the writer or consume a partial append.
+/// Replay and recovery must continue using the strict timeline reader.
+pub(crate) fn timeline_snapshot<'a>(
+    path: &Path,
+    partial_tail: &'a mut bool,
+) -> BundleResult<impl Iterator<Item = BundleResult<Entry>> + 'a> {
+    let file = File::open(path.join("timeline.jsonl"))?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::new(file.take(len));
+    let mut bytes = Vec::new();
+    let mut next = 0;
+    Ok(std::iter::from_fn(move || {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => None,
+            Ok(_) if !bytes.ends_with(b"\n") => {
+                *partial_tail = true;
+                None
+            }
+            Ok(_) => {
+                next += 1;
+                Some(
+                    std::str::from_utf8(&bytes)
+                        .map_err(Into::into)
+                        .and_then(|line| parse_entry(line, next)),
+                )
+            }
+            Err(err) => Some(Err(err.into())),
         }
-        Ok(entry)
     }))
 }
 

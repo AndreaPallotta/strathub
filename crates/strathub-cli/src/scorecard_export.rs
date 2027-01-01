@@ -136,6 +136,29 @@ fn verify_reference(input: &ProtocolInput, reference: &Manifest) -> ExportResult
     Ok(())
 }
 
+pub(crate) fn check_recording(protocol_path: &Path, manifest: &Manifest) -> ExportResult<Protocol> {
+    let input: ProtocolInput = serde_json::from_reader(BufReader::new(File::open(protocol_path)?))?;
+    if input.frozen_capture.is_none() {
+        return Err("Recording progress requires a protocol with frozen capture settings".into());
+    }
+    verify_reference(&input, manifest)?;
+    let protocol = input.protocol;
+    if protocol.strategy_id != STRATEGY
+        || protocol.baseline_id != BASELINE
+        || manifest.git_revision.as_deref() != Some(&protocol.model_version)
+        || manifest.started_at_ms < protocol.frozen_at_ms
+    {
+        return Err("Recording strategy, build or start time conflicts with the protocol".into());
+    }
+    let evaluation = Evaluation {
+        schema_version: 1,
+        protocol,
+        games: Vec::new(),
+    };
+    scorecard::evaluate(&evaluation)?;
+    Ok(evaluation.protocol)
+}
+
 fn build(
     protocol: Protocol,
     reference: &Manifest,
@@ -337,6 +360,27 @@ mod tests {
         }))?;
         let engine = manifest.engine()?;
         let mut writer = BundleWriter::create(&temp.join("holdout"), &mut manifest)?;
+        let protocol_path = temp.join("protocol.json");
+        let mut frozen = ProtocolInput {
+            protocol: protocol(),
+            frozen_capture: Some(capture_config(&manifest)?),
+        };
+        crate::demo_checkpoint::write_new_json(&protocol_path, &frozen)?;
+        let live = temp.join("holdout.bundle");
+        let inspect = || -> ExportResult<Value> {
+            Ok(serde_json::from_str(&nfl_holdout::progress(
+                &live,
+                &protocol_path,
+            )?)?)
+        };
+        assert_eq!(inspect()?["through_entry"], 0);
+        let mut wrong_delay = read_manifest(&live)?;
+        wrong_delay.delay_ms += 1;
+        assert!(check_recording(&protocol_path, &wrong_delay).is_err());
+        frozen.frozen_capture = None;
+        let incomplete = temp.join("missing-settings.json");
+        crate::demo_checkpoint::write_new_json(&incomplete, &frozen)?;
+        assert!(check_recording(&incomplete, &manifest).is_err());
         for (now, status, score) in [(1_000, "in_progress", 0), (3_000, "final", 7)] {
             let keys = vec!["fixture".to_string()];
             let states = vec![serde_json::from_value(json!({
@@ -347,6 +391,12 @@ mod tests {
             engine.update_game_states(&keys, &states);
             writer.append(now, Event::GameStates { keys, states })?;
             if status == "final" {
+                let snapshot = inspect()?;
+                assert_eq!(snapshot["replay_verified"], false);
+                assert_eq!(snapshot["games"][0]["phase"], "final_seen");
+                assert_eq!(snapshot["games"][0]["fresh_live_score_updates"], 1);
+                assert_eq!(snapshot["games"][0]["synchronized_quote_samples"], 1);
+                assert!(snapshot["games"][0].get("paper_closed_pnl_usd").is_none());
                 continue;
             }
             for (venue, market) in [(Venue::Kalshi, "kalshi"), (Venue::Polymarket, "poly")] {
@@ -375,6 +425,7 @@ mod tests {
         }
         engine.finish_shadow_session_at("completed", 5_950);
         let path = writer.finish(Summary::from_engine(&engine, false, 0, 0)?)?;
+        assert!(inspect().is_err());
         let mut reference = read_manifest(&path)?;
         reference.started_at_ms = 100;
         let paths = [path];

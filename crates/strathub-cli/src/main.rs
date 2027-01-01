@@ -671,6 +671,12 @@ enum Command {
         #[arg(long, default_value = "nfl_in_game")]
         strategy: String,
     },
+    /// Inspect live NFL recording coverage against a frozen protocol. No replay or trading.
+    NflHoldoutProgress {
+        path: PathBuf,
+        #[arg(long)]
+        protocol: PathBuf,
+    },
     /// Export chronologically labeled NFL model inputs from verified game captures.
     ExportNflModel {
         #[arg(long, required = true)]
@@ -2514,6 +2520,9 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         ),
         Some(Command::NflHoldoutEvidence { path, strategy }) => {
             nfl_holdout::report(&path, &strategy).map_err(|error| error.to_string())
+        }
+        Some(Command::NflHoldoutProgress { path, protocol }) => {
+            nfl_holdout::progress(&path, &protocol).map_err(|error| error.to_string())
         }
         Some(Command::ExportNflModel {
             bundle,
