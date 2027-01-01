@@ -196,6 +196,27 @@ fn replay_matches_restarts_partial_fills_reductions_and_settlement() {
     assert_eq!(report["checks"]["forced_restart"], true);
     assert_eq!(report["checks"]["venue_rejection"], false);
     assert_eq!(report["live_demo_rehearsal_verified"], false);
+    assert_eq!(report["historical_risk"]["historical_only"], true);
+    assert_eq!(
+        report["historical_risk"]["last_observed_utc_reservation_day"],
+        "2023-11-14"
+    );
+    assert_eq!(
+        report["historical_risk"]["reserved_cents_in_last_observed_day"],
+        24
+    );
+    assert_eq!(
+        report["historical_risk"]["remaining_cents_in_last_observed_day"],
+        276
+    );
+    assert_eq!(
+        report["historical_risk"]["limits"]["daily_worst_case_risk_cents"],
+        300
+    );
+    assert_eq!(
+        report["historical_risk"]["largest_daily_reserved_cents"],
+        24
+    );
 
     fixture.order(8, "1.00", false, checkpoint(9992, Some("1.00")), None);
     let journal = Journal::open(&fixture.safety).unwrap();
@@ -263,6 +284,17 @@ fn offline_review_fails_closed_on_bad_receipts_locked_or_modified_journals() {
     drop(lock);
     fixture.safety.record_active(&first).unwrap();
     assert_eq!(fixture.report(&[])["active_intent"], true);
+    assert_eq!(
+        fixture.report(&[])["historical_risk"]["status"],
+        "unavailable"
+    );
+    let active_path = fixture.root.join("active.json");
+    let mut active: Value = read(&active_path).unwrap();
+    active["bid_cents"] = json!(99);
+    fs::write(&active_path, active.to_string()).unwrap();
+    let risk = fixture.report(&[])["historical_risk"].clone();
+    assert_eq!(risk["status"], "unavailable");
+    assert!(risk["reserved_cents_in_last_observed_day"].is_null());
     assert!(fixture.safety.active().unwrap().is_some());
     fixture.safety.clear_active().unwrap();
     let path = result_path(&fixture.safety.routing_dir(), 0);
@@ -295,4 +327,93 @@ fn offline_review_fails_closed_on_bad_receipts_locked_or_modified_journals() {
             "{field}"
         );
     }
+}
+
+#[test]
+fn historical_risk_summary_tracks_prior_utc_days() {
+    let fixture = Fixture::new();
+    fixture.order(1, "0.00", false, checkpoint(10000, None), None);
+    fixture.order(2, "0.00", false, checkpoint(10000, None), None);
+    let journal = Journal::open(&fixture.safety).unwrap();
+    let mut rows = journal.entries;
+    rows[1].route.day = rows[0].route.day.succ_opt().unwrap();
+    rows[1].route.opening_risk_cents = 20;
+    let summary = risk::historical_summary(&rows, None);
+    let value = serde_json::to_value(summary).unwrap();
+    assert_eq!(
+        value["last_observed_utc_reservation_day"],
+        rows[1].route.day.to_string()
+    );
+    assert_eq!(value["reserved_cents_in_last_observed_day"], 27);
+    assert_eq!(value["largest_daily_reserved_cents"], 27);
+}
+
+#[test]
+fn active_reduction_reservation_is_counted_only_when_intent_terms_match() {
+    let fixture = Fixture::new();
+    fixture.order(8, "0.25", false, checkpoint(9998, Some("0.25")), None);
+    let journal = Journal::open(&fixture.safety).unwrap();
+    let baseline = journal.entries.last().unwrap().state.clone();
+    let at = DateTime::from_timestamp_millis(
+        journal
+            .entries
+            .last()
+            .unwrap()
+            .route
+            .reserved_at_ms
+            .unwrap()
+            + 120_000,
+    )
+    .unwrap();
+    let (route, held) =
+        risk::authorize_reduction(&journal.entries, &baseline, "PRIVATE", at).unwrap();
+    let intent = Intent {
+        version: 1,
+        route: Some(route),
+        ticker: "PRIVATE".into(),
+        client_order_id: "strathub-route-pending".into(),
+        bid_cents: 8,
+        reduce_quantity_hundredths: Some(held.min(10)),
+        submitted_after: at.timestamp() - 30,
+        expires_at: at.timestamp() + 60,
+        baseline,
+    };
+    fixture.safety.record_active(&intent).unwrap();
+    let summary = fixture.report(&[])["historical_risk"].clone();
+    assert_eq!(summary["unresolved_intent_reserved_cents"], 5);
+    assert_eq!(summary["reserved_cents_in_last_observed_day"], 18);
+
+    let active_path = fixture.root.join("active.json");
+    let mut active: Value = read(&active_path).unwrap();
+    active["submitted_after"] = json!(intent.submitted_after - 1);
+    fs::write(&active_path, active.to_string()).unwrap();
+    assert_eq!(
+        fixture.report(&[])["historical_risk"]["status"],
+        "unavailable"
+    );
+}
+
+#[test]
+fn lifecycle_active_entry_replays_its_lifecycle_flag() {
+    let fixture = Fixture::new();
+    let journal = Journal::open(&fixture.safety).unwrap();
+    let baseline = checkpoint(10000, None);
+    let at = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let mut route = risk::authorize(&journal.entries, &baseline, "PRIVATE", 1, at).unwrap();
+    route.lifecycle_entry = true;
+    let intent = Intent {
+        version: 1,
+        route: Some(route),
+        ticker: "PRIVATE".into(),
+        client_order_id: "strathub-route-lifecycle".into(),
+        bid_cents: 1,
+        reduce_quantity_hundredths: None,
+        submitted_after: at.timestamp() - 30,
+        expires_at: at.timestamp() + 60,
+        baseline,
+    };
+    assert!(verified_active_route(&intent, &journal).is_some());
+    let mut malformed = intent;
+    malformed.reduce_quantity_hundredths = Some(1);
+    assert!(verified_active_route(&malformed, &journal).is_none());
 }

@@ -78,6 +78,17 @@ A recorded transport interruption and a venue submission rejection (HTTP
 absent order after expiry. A 429, a canceled order or missing order alone
 cannot prove a rejected order. No failed submission is retried.
 
+`historical_risk` shows the demo router's limits and reservations in cents
+and hundredths of a contract. It reports the last observed UTC day and the
+highest daily reservation in the journal. Opening exposure counts once per
+day. Canceled entries retain their price and fee reservations. A reduction
+reserves its fee. An active order contributes only when its saved intent
+and reservation agree with the preceding account state. Missing or
+inconsistent active evidence leaves the totals unavailable.
+
+The remaining amount is historical. It cannot establish today's available
+balance or authorize another order.
+
 Invalid, conflicting, unmatched or locked evidence returns an error. A valid
 report with missing observations has `status: incomplete`. Review `checks`,
 `active_intent` and `last_checkpoint_flat` before interpreting it. These are

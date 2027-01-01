@@ -11,6 +11,95 @@ const MAX_DAILY_RISK_CENTS: i64 = 300;
 pub(super) const FEE_RESERVE_CENTS: i64 = 5;
 const MIN_ROUTE_INTERVAL_MS: i64 = 2_000;
 
+#[derive(serde::Serialize)]
+pub(super) struct HistoricalRiskSummary {
+    status: &'static str,
+    limits: RiskLimits,
+    last_observed_utc_reservation_day: Option<chrono::NaiveDate>,
+    reserved_cents_in_last_observed_day: Option<i64>,
+    remaining_cents_in_last_observed_day: Option<i64>,
+    largest_daily_reserved_cents: Option<i64>,
+    unresolved_intent_reserved_cents: Option<i64>,
+    historical_only: bool,
+}
+
+#[derive(serde::Serialize)]
+struct RiskLimits {
+    order_quantity_hundredths_of_contract: i64,
+    order_price_min_cents: i64,
+    order_price_max_cents: i64,
+    market_exposure_hundredths_of_contract: i64,
+    total_exposure_hundredths_of_contract: i64,
+    daily_worst_case_risk_cents: i64,
+    fee_reserve_cents_per_attempt: i64,
+    minimum_route_interval_milliseconds: i64,
+}
+
+pub(super) fn historical_summary(
+    journal: &[Terminal],
+    active: Option<&RouteMeta>,
+) -> HistoricalRiskSummary {
+    let unresolved = active.map(|route| route.reserve_cents);
+    let mut days = BTreeMap::<chrono::NaiveDate, i64>::new();
+    for route in journal.iter().map(|row| &row.route).chain(active) {
+        let value = days
+            .get(&route.day)
+            .copied()
+            .unwrap_or(route.opening_risk_cents);
+        let Some(total) = value.checked_add(route.reserve_cents) else {
+            return unavailable(risk_limits(), unresolved);
+        };
+        days.insert(route.day, total);
+    }
+    let last = days.last_key_value().map(|(day, amount)| (*day, *amount));
+    let largest = days.values().copied().max();
+    HistoricalRiskSummary {
+        status: if last.is_some() {
+            "available"
+        } else {
+            "unavailable"
+        },
+        limits: risk_limits(),
+        last_observed_utc_reservation_day: last.map(|(day, _)| day),
+        reserved_cents_in_last_observed_day: last.map(|(_, amount)| amount),
+        remaining_cents_in_last_observed_day: last
+            .map(|(_, amount)| MAX_DAILY_RISK_CENTS.saturating_sub(amount).max(0)),
+        largest_daily_reserved_cents: largest,
+        unresolved_intent_reserved_cents: unresolved,
+        historical_only: true,
+    }
+}
+
+fn unavailable(limits: RiskLimits, unresolved: Option<i64>) -> HistoricalRiskSummary {
+    HistoricalRiskSummary {
+        status: "unavailable",
+        limits,
+        last_observed_utc_reservation_day: None,
+        reserved_cents_in_last_observed_day: None,
+        remaining_cents_in_last_observed_day: None,
+        largest_daily_reserved_cents: None,
+        unresolved_intent_reserved_cents: unresolved,
+        historical_only: true,
+    }
+}
+
+fn risk_limits() -> RiskLimits {
+    RiskLimits {
+        order_quantity_hundredths_of_contract: ORDER_QUANTITY,
+        order_price_min_cents: 1,
+        order_price_max_cents: 99,
+        market_exposure_hundredths_of_contract: MARKET_LIMIT,
+        total_exposure_hundredths_of_contract: TOTAL_LIMIT,
+        daily_worst_case_risk_cents: MAX_DAILY_RISK_CENTS,
+        fee_reserve_cents_per_attempt: FEE_RESERVE_CENTS,
+        minimum_route_interval_milliseconds: MIN_ROUTE_INTERVAL_MS,
+    }
+}
+
+pub(super) fn unavailable_summary() -> HistoricalRiskSummary {
+    unavailable(risk_limits(), None)
+}
+
 pub(crate) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
     let age = now - observed;
     if age < TimeDelta::zero() || age > TimeDelta::seconds(15) {

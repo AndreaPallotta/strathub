@@ -133,6 +133,59 @@ fn marker(path: &Path) -> Result<bool, String> {
     }
 }
 
+fn verified_active_route<'a>(
+    intent: &'a Intent,
+    journal: &Journal,
+) -> Option<&'a super::RouteMeta> {
+    let route = intent.route.as_ref()?;
+    let millis = route.reserved_at_ms?;
+    let observed = DateTime::from_timestamp_millis(millis)?;
+    let submitted = intent.expires_at.checked_sub(60)?;
+    if route.sequence != journal.entries.len()
+        || route.day != observed.date_naive()
+        || intent.version != 1
+        || observed.timestamp() != submitted
+        || observed > Utc::now()
+        || intent.submitted_after != submitted.checked_sub(30)?
+        || intent.expires_at <= intent.submitted_after
+        || !(1..=99).contains(&intent.bid_cents)
+        || !valid_token(&intent.ticker)
+        || !intent
+            .client_order_id
+            .strip_prefix("strathub-route-")
+            .is_some_and(valid_token)
+        || (route.lifecycle_entry && intent.reduce_quantity_hundredths.is_some())
+        || !intent.baseline.is_primary_checkpoint()
+        || intent.baseline.has_resting_orders()
+        || ((route.lifecycle_entry || journal.entries.is_empty())
+            && !intent.baseline.is_flat_with_available_cash(0))
+        || journal
+            .entries
+            .last()
+            .is_some_and(|row| row.state != intent.baseline)
+    {
+        return None;
+    }
+    let mut authorized = if let Some(quantity) = intent.reduce_quantity_hundredths {
+        risk::authorize_reduction(&journal.entries, &intent.baseline, &intent.ticker, observed)
+            .ok()
+            .filter(|(_, expected)| quantity <= *expected)
+            .map(|(meta, _)| meta)
+    } else {
+        risk::authorize(
+            &journal.entries,
+            &intent.baseline,
+            &intent.ticker,
+            intent.bid_cents,
+            observed,
+        )
+        .ok()
+    };
+    let expected = authorized.as_mut()?;
+    expected.lifecycle_entry = route.lifecycle_entry;
+    (*expected == *route).then_some(route)
+}
+
 pub(crate) fn recovery_report(
     journal_dir: &Path,
     baseline: Option<&Path>,
@@ -198,6 +251,17 @@ pub(crate) fn recovery_report(
     }
 
     let active = marker(&journal_dir.join("active.json"))?;
+    let historical_risk = if active {
+        match read::<Intent>(&journal_dir.join("active.json")) {
+            Ok(intent) => verified_active_route(&intent, &journal)
+                .map_or_else(risk::unavailable_summary, |route| {
+                    risk::historical_summary(&journal.entries, Some(route))
+                }),
+            Err(_) => risk::unavailable_summary(),
+        }
+    } else {
+        risk::historical_summary(&journal.entries, None)
+    };
     // Do not block an emergency halt while reading or verifying historical files.
     let halt_lock = journal_dir.join("halt.lock");
     let halted = if marker(&halt_lock)? {
@@ -237,6 +301,7 @@ pub(crate) fn recovery_report(
         "terminal_entries": journal.entries.len(),
         "active_intent": active,
         "halt_marker_present": halted,
+        "historical_risk": historical_risk,
         "last_checkpoint_flat": flat,
         "counts": counts,
         "checks": checks,
