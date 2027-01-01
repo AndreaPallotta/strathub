@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -147,12 +149,79 @@ class ReleaseTests(unittest.TestCase):
         self.save(TAG, self.release)
         with patch("subprocess.run") as git:
             git.return_value.returncode = 0
+            git.return_value.stdout = b""
             gate["check_plan"](self.repo / "plan.json", self.root, REPO, NOW)
             gate["check"](TAG, self.root, REPO)
-            self.assertEqual(git.call_count, 4)
+            self.assertEqual(git.call_count, 10)
             git.return_value.returncode = 1
             with self.assertRaisesRegex(ValueError, "candidate build"):
                 gate["check"](TAG, self.root, REPO)
+
+    def test_check_build_rejects_release_source_changes_in_real_git_repo(self):
+        git_env = {key: value for key, value in os.environ.items()
+                   if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.root, capture_output=True,
+                                  check=True, text=True, env=git_env)
+
+        git("init", "-q")
+        git("config", "user.name", "Release gate test")
+        git("config", "user.email", "release-gate@example.invalid")
+        git("config", "core.hooksPath", "/dev/null")
+        git("config", "commit.gpgsign", "false")
+        for name in ("crates/core.rs", "scripts/check.py", "ui/app.js", "Cargo.toml",
+                     "Cargo.lock", "src-tauri/app.json", "package.json", "package-lock.json",
+                     ".github/workflows/release.yml", ".gitignore"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = "ui/target/\n" if name == ".gitignore" else "reviewed\n"
+            path.write_text(content, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "reviewed candidate")
+        revision = git("rev-parse", "HEAD").stdout.strip()
+        plan = {"canary": {"candidate": {"model_version": revision}}}
+        gate["check_build"](self.root, plan)
+
+        untracked = self.root / "scripts" / "new-release-check.py"
+        untracked.write_text("unreviewed\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "candidate build"):
+            gate["check_build"](self.root, plan)
+        untracked.unlink()
+
+        tracked = self.root / "scripts" / "check.py"
+        tracked.write_text("staged source edit\n", encoding="utf-8")
+        git("add", str(tracked.relative_to(self.root)))
+        with self.assertRaisesRegex(ValueError, "candidate build"):
+            gate["check_build"](self.root, plan)
+        git("restore", "--staged", "--worktree", "scripts/check.py")
+
+        tracked.write_text("unstaged source edit\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "candidate build"):
+            gate["check_build"](self.root, plan)
+        git("restore", "--worktree", "scripts/check.py")
+
+        tracked.write_text("staged source edit\n", encoding="utf-8")
+        git("add", "scripts/check.py")
+        tracked.write_text("reviewed\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "candidate build"):
+            gate["check_build"](self.root, plan)
+        git("restore", "--staged", "scripts/check.py")
+
+        evidence_file = self.root / "docs" / "release-evidence" / "review.json"
+        evidence_file.parent.mkdir(parents=True, exist_ok=True)
+        evidence_file.write_text("evidence-only\n", encoding="utf-8")
+        git("add", "docs/release-evidence/review.json")
+        (self.root / "ui" / "target" / "generated.rs").parent.mkdir()
+        (self.root / "ui" / "target" / "generated.rs").write_text("ignored output\n", encoding="utf-8")
+        gate["check_build"](self.root, plan)
+
+        tracked.write_text("committed source edit\n", encoding="utf-8")
+        git("add", "scripts/check.py")
+        git("commit", "-qm", "unreviewed source change")
+        tracked.write_text("reviewed\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "candidate build"):
+            gate["check_build"](self.root, plan)
 
     def test_reject_changed_or_invalid_inputs_even_with_review_links(self):
         for label, section, key, value in (

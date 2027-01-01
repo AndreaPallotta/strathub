@@ -71,4 +71,6 @@ passing review links and confirm `reconciled`.
 - Wait for the approved window to end. The tag must match the desktop
   version. The reviewed build must be an ancestor of the release commit.
   Changes to application, dependency, packaging or workflow sources require
-  new evidence. Evidence-only commits can follow the reviewed build.
+  new evidence. The local check compares the committed, staged and working
+  versions and flags new untracked source files. Ignored build products
+  and evidence-only changes can follow the reviewed build.

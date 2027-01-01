@@ -141,12 +141,16 @@ def check_prerequisites(evidence, root, repository):
 
 def check_build(root, plan):
     revision = plan["canary"]["candidate"]["model_version"]
-    def git_ok(*args):
-        return subprocess.run(["git", *args], cwd=root, capture_output=True, check=False).returncode == 0
-    require(git_ok("merge-base", "--is-ancestor", revision, "HEAD")
-            and git_ok("diff", "--quiet", revision, "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock",
-                       "src-tauri", "ui", "scripts", "package.json", "package-lock.json",
-                       ".github/workflows/release.yml"),
+    sources = ["crates", "Cargo.toml", "Cargo.lock", "src-tauri", "ui", "scripts",
+               "package.json", "package-lock.json", ".github/workflows/release.yml"]
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
+    untracked = git("ls-files", "--others", "--exclude-standard", "--", *sources)
+    require(git("merge-base", "--is-ancestor", revision, "HEAD").returncode == 0
+            and git("diff", "--quiet", revision, "HEAD", "--", *sources).returncode == 0
+            and git("diff", "--cached", "--quiet", "HEAD", "--", *sources).returncode == 0
+            and git("diff", "--quiet", "HEAD", "--", *sources).returncode == 0
+            and untracked.returncode == 0 and not untracked.stdout,
             "The candidate build is missing from history or its release sources changed")
 
 
