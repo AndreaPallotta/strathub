@@ -189,14 +189,48 @@ function replayMetrics(value: unknown) {
   return { first, fills, attempts, open, fees, marked: number(record.net_marked_pnl_usd) };
 }
 
+function replayPlay(game: ObjectValue, paired: boolean) {
+  const coverage = object(game.play_coverage);
+  const complete = count(coverage.complete_play_updates), total = count(coverage.fresh_updates);
+  requireField(complete <= total && (complete > 0) === (game.first_play_input !== null) && (!paired || complete > 0),
+    'Inconsistent NFL play coverage.');
+  if (!complete) return { complete, total, input: null };
+  const input = object(game.first_play_input);
+  const down = count(input.down), yards = count(input.yards_to_go), distance = count(input.yards_to_end_zone);
+  const homeTimeouts = count(input.home_timeouts), awayTimeouts = count(input.away_timeouts);
+  const homePossession = input.home_has_possession;
+  requireField(typeof homePossession === 'boolean' && down >= 1 && down <= 4 && yards <= 100
+    && distance <= 100 && homeTimeouts <= 3 && awayTimeouts <= 3);
+  return { complete, total, input: { down, yards, distance, homeTimeouts, awayTimeouts, homePossession } };
+}
+
 function nflComparison(data: ObjectValue) {
   requireField(data.replay_verified === true && Array.isArray(data.games));
   const cutoff = count(data.holdout_start_ms);
+  const context = data.experiment === 'nfl_play_context';
+  const shared = context && data.shared_pregame_midpoint === true;
+  const baselineKey = shared ? 'with_midpoint' : 'score_clock';
+  const variantKey = context ? 'with_play_context' : 'with_midpoint';
+  let trained = null;
+  if (context) {
+    const benchmark = object(data.benchmark);
+    const games = count(benchmark.train_games);
+    const until = count(benchmark.holdout_start_ms);
+    const weights = benchmark.context_only_weights;
+    requireField(typeof data.shared_pregame_midpoint === 'boolean'
+      && benchmark.model === 'score_clock_with_fitted_play_context'
+      && games > 0 && count(benchmark.train_rows) >= games && benchmark.training_label_timing_verified === true
+      && count(benchmark.latest_training_label_bound_ms) < until && until <= cutoff
+      && Array.isArray(weights) && weights.length === 6 && weights.every(Number.isFinite) && weights[1] === 0,
+    'NFL play replay requires a compatible model with training labels available before the cutoff.');
+    trained = { games, until };
+  }
   const rows = data.games.map((entry) => {
     const game = object(entry);
     const home = text(game.home_team), away = text(game.away_team), yes = text(game.kalshi_yes_team);
     const kickoff = count(game.kickoff_ms), forecast = optional(game.forecast_at_ms);
-    const base = optional(game.score_clock_home_probability), adjusted = optional(game.midpoint_home_probability);
+    const base = optional(shared ? game.midpoint_home_probability : game.score_clock_home_probability);
+    const adjusted = optional(context ? game.context_home_probability : game.midpoint_home_probability);
     const { paired, home_won: won } = game;
     const blockers = reasons(game.closed_comparison_blockers);
     requireField((yes === home || yes === away) && home !== away && (won === null || typeof won === 'boolean')
@@ -215,13 +249,14 @@ function nflComparison(data: ObjectValue) {
       'The pregame midpoint has an inconsistent quote, timestamp or team.');
       prior = { received, bid, ask, midpoint };
     }
-    requireField(!paired || (prior && kickoff >= cutoff && forecast !== null && forecast >= kickoff && base !== null),
+    const play = context ? replayPlay(game, paired) : null;
+    requireField(!paired || ((prior || (context && !shared)) && kickoff >= cutoff && forecast !== null && forecast >= kickoff && base !== null),
       'A paired NFL forecast is missing its pregame input or decision time.');
-    const score = replayMetrics(game.score_clock), market = replayMetrics(game.with_midpoint);
-    return { id: text(game.game_id), home, away, yes, kickoff, prior, forecast, base, adjusted, paired, won,
+    const score = replayMetrics(game[baselineKey]), market = replayMetrics(game[variantKey]);
+    return { id: text(game.game_id), home, away, yes, kickoff, prior, forecast, base, adjusted, paired, won, play,
       blockers, score, market, ticker: text(game.market_id), synced: count(game.synchronized_quote_samples) };
   });
-  const score = replayMetrics(data.score_clock), market = replayMetrics(data.with_midpoint);
+  const score = replayMetrics(data[baselineKey]), market = replayMetrics(data[variantKey]);
   const matched = rows.filter((game) => game.paired);
   const scored = matched.filter((game) => game.won !== null);
   const blockers = reasons(data.closed_comparison_blockers);
@@ -234,25 +269,25 @@ function nflComparison(data: ObjectValue) {
     (['fills', 'attempts', 'fees', 'marked', 'open'] as const).every((name) =>
       sameMoney(rows.reduce((sum, row) => sum + row[key][name], 0), totals[name]));
   requireField(matched.length === count(data.matched_games) && scored.length === count(data.scored_games)
-    && sameMoney(brier('base'), optional(data.score_clock_brier))
-    && sameMoney(brier('adjusted'), optional(data.with_midpoint_brier))
+    && sameMoney(brier('base'), optional(data[baselineKey + '_brier']))
+    && sameMoney(brier('adjusted'), optional(data[variantKey + '_brier']))
     && reconciles('score', score) && reconciles('market', market)
     && sameMoney(marked, matched.length ? market.marked - score.marked : null),
   'NFL replay totals or forecasts do not reconcile with the games.');
   requireField((closed === null) === (blockers.length > 0) && (closed === null || (
     sameMoney(marked, closed) && scored.length > 0 && scored.length === rows.length && status === 'completed'
+    && (data.recording_coverage === undefined || object(data.recording_coverage).status === 'covered')
     && rows.every((r) => r.blockers.length === 0 && r.synced > 0 && r.score.open <= 1e-9 && r.market.open <= 1e-9)
   )), 'A closed NFL result requires complete games and no open positions.');
-  return { kind: 'nfl' as const, rows, status, blockers, closed, marked, matched: matched.length,
+  return { kind: 'nfl' as const, rows, status, blockers, closed, marked, matched: matched.length, shared, trained,
     scored: scored.length, baseBrier: brier('base'), adjustedBrier: brier('adjusted'), score, market, cutoff };
 }
 
-export function parsePaperReport(value: unknown) {
-  const data = object(value);
+function decodeReport(data: ObjectValue) {
   requireField(data.schema_version === 1,
-    'Choose a version 1 JSON file from analyze-run, review-run, review-settlements, compare-nfl-prior or compare-sportsbook-research.');
+    'Choose a version 1 JSON file from analyze-run, review-run, review-settlements, compare-nfl-prior, compare-nfl-context or compare-sportsbook-research.');
   if (data.mode === 'paper_research') {
-    if (data.experiment === 'nfl_pregame_midpoint') return nflComparison(data);
+    if (data.experiment === 'nfl_pregame_midpoint' || data.experiment === 'nfl_play_context') return nflComparison(data);
     return research(data);
   }
   if (Array.isArray(data.by_event)) return gameReport(data);
@@ -261,6 +296,31 @@ export function parsePaperReport(value: unknown) {
   number(object(data.performance).net_pnl_usd);
   number(object(data.risk).deployed_usd);
   return { kind: 'metrics' as const, data };
+}
+
+function recordingCoverage(data: ObjectValue) {
+  if (data.recording_coverage === undefined) return null;
+  const raw = object(data.recording_coverage);
+  const status = text(raw.status), gaps = count(raw.gap_count);
+  const longest = count(raw.longest_gap_ms), missing = count(raw.time_in_long_gaps_ms);
+  const scheduled = count(raw.scheduled_window_ms), delay = count(raw.finalization_delay_ms);
+  const threshold = count(raw.gap_threshold_ms), trailing = count(raw.trailing_gap_ms);
+  requireField((gaps > 0) === (status === 'recording_gaps') && missing <= scheduled && trailing <= longest
+    && (gaps > 0 ? missing >= longest && longest > threshold : missing === 0 && longest <= threshold),
+  'Recording gaps conflict with the session window.');
+  return { status, gaps, longest, missing, scheduled, delay, threshold, trailing };
+}
+
+export function parsePaperReport(value: unknown) {
+  const data = object(value);
+  const decoded = decodeReport(data);
+  const coverage = recordingCoverage(data);
+  const status = decoded.kind === 'games' || decoded.kind === 'nfl' ? decoded.status : data.session_status;
+  const partial = status === 'interrupted' || status === 'processing_error'
+    || (coverage !== null && coverage.status !== 'covered')
+    || object(data.run).recording_coverage === 'recording_gaps'
+    || (decoded.kind === 'games' && decoded.outage);
+  return { ...decoded, coverage, partial };
 }
 
 export type PaperReport = ReturnType<typeof parsePaperReport>;

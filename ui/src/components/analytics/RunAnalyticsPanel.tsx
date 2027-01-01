@@ -78,6 +78,32 @@ function exposureRows(value: unknown, kind: 'market' | 'event' | 'strategy') {
   });
 }
 
+function duration(ms: number) {
+  const seconds = Math.round(ms / 1_000);
+  const hours = Math.floor(seconds / 3_600);
+  const minutes = Math.floor(seconds % 3_600 / 60);
+  return [hours && hours + 'h', minutes && minutes + 'm', seconds % 60 && seconds % 60 + 's']
+    .filter(Boolean).join(' ') || '0s';
+}
+
+function CoverageNotice({ report }: { report: PaperReport }) {
+  const { partial, coverage } = report;
+  const late = coverage && coverage.delay > coverage.threshold;
+  if (!partial && !late) return null;
+  return <Alert color={partial ? 'yellow' : 'blue'} title={partial ? 'Partial recording' : 'Delayed finalization'}>
+    <Stack gap={4}>
+      {partial && <Text size="sm">P&amp;L covers recorded events only. Missing time can change which orders would have filled.</Text>}
+      {report.kind === 'games' && report.outage && <Text size="sm">Market data was unavailable during the run.</Text>}
+      {coverage && coverage.gaps > 0 && <Text size="sm">
+        {duration(coverage.missing)} missing from {duration(coverage.scheduled)} scheduled
+        {' · '}{coverage.gaps} {coverage.gaps === 1 ? 'gap' : 'gaps'} · Longest {duration(coverage.longest)}
+        {coverage.trailing > coverage.threshold && ' · Last ' + duration(coverage.trailing) + ' missing'}
+      </Text>}
+      {late && <Text size="sm">Finalized {duration(coverage.delay)} after the deadline. This delay is outside the recording window.</Text>}
+    </Stack>
+  </Alert>;
+}
+
 export function RunAnalyticsPanel() {
   const [loaded, setLoaded] = useState<{ report: PaperReport; name: string; selection: number } | null>(null);
   const report = loaded?.report.kind === 'metrics' ? loaded.report.data : null;
@@ -138,6 +164,7 @@ export function RunAnalyticsPanel() {
       </Group>
       {loaded && <Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{loaded.name}</Text>}
       {error && <Alert color="red" role="alert">{error}</Alert>}
+      {loaded && <CoverageNotice report={loaded.report} />}
       {!loaded && <Paper withBorder p="lg" radius="md">
         <Stack gap="xs">
           <Title order={3}>Review a paper session</Title>
@@ -147,13 +174,14 @@ export function RunAnalyticsPanel() {
           <Text size="sm"><code>review-settlements</code> · Last marks and projected payouts</Text>
           <Text size="sm"><code>compare-sportsbook-research</code> · Pregame forecasts and paper entries</Text>
           <Text size="sm"><code>compare-nfl-prior</code> · Replay NFL trades with and without a pregame price</Text>
+          <Text size="sm"><code>compare-nfl-context</code> · Check whether possession and field position change NFL orders</Text>
         </Stack>
       </Paper>}
       {loaded && loaded.report.kind !== 'metrics' && <ShortRunReport key={loaded.selection} report={loaded.report} />}
       {report && (
         <>
           <Text size="sm" c="dimmed">
-            {String(report.run_id)} · {String(report.session_status)} · replay verified
+            {String(report.run_id)} · {loaded?.report.partial ? 'partial coverage' : String(report.session_status)} · replay verified
           </Text>
           <MetricGroup title="Performance" data={object(report.performance)} metrics={performance} />
           <MetricGroup title="Risk" data={riskData} metrics={risk} />

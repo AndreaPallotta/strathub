@@ -65,16 +65,11 @@ function GameReport({ report }: { report: Extract<Report, { kind: 'games' }> }) 
   return (
     <Stack gap="md">
       <Group gap="xs">
-        <Badge variant="light" color={report.status === 'completed' ? 'teal' : 'yellow'}>{label(report.status)}</Badge>
+        <Badge variant="light" color={report.partial ? 'yellow' : 'teal'}>{report.partial ? 'Partial coverage' : label(report.status)}</Badge>
         <Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>
           {report.runId}{report.lastAt !== null && ' · Last recorded ' + new Date(report.lastAt).toLocaleString()}
         </Text>
       </Group>
-      {(report.status === 'interrupted' || report.outage) && (
-        <Alert color="yellow" title="Partial recording">
-          This review covers the recorded events only. {report.outage && 'The run had a market data outage.'}
-        </Alert>
-      )}
       <LeagueFilter leagues={report.rows.map((row) => row.league)} value={selected} onChange={setSelected} />
       <SimpleGrid cols={{ base: 2, md: 4 }}>
         <Metric title="Last marked P&L" detail="Includes open positions" tone={color(totals.marked)}>
@@ -231,14 +226,14 @@ const contracts = (n: number) => n.toLocaleString(undefined, { maximumFractionDi
 const cents = (n: number) => (n * 100).toLocaleString(undefined, { maximumFractionDigits: 2 }) + '¢';
 const percent = (n: number) => (n * 100).toFixed(1) + '%';
 
-function ReplaySide({ row, adjusted }: { row: NflRow; adjusted: boolean }) {
+function ReplaySide({ row, adjusted, title }: { row: NflRow; adjusted: boolean; title: string }) {
   const metrics = adjusted ? row.market : row.score;
   const { first } = metrics;
   const team = first?.outcome === 'yes' ? row.yes : row.yes === row.home ? row.away : row.home;
   const forecast = adjusted ? row.adjusted : row.base;
   return (
     <Paper withBorder p="sm" radius="md" style={{ display: 'flex', flexDirection: 'column' }}>
-      <Text size="sm" fw={600}>{adjusted ? 'With pregame price' : 'Score and clock'}</Text>
+      <Text size="sm" fw={600}>{title}</Text>
       <Group align="baseline" gap="sm">
         <Text fz="xl" fw={650}>{forecast === null ? 'Unpaired' : row.home + ' ' + percent(forecast)}</Text>
         {forecast !== null && <Text size="sm" c="dimmed">{row.away} {percent(1 - forecast)}</Text>}
@@ -250,6 +245,8 @@ function ReplaySide({ row, adjusted }: { row: NflRow; adjusted: boolean }) {
       {first && <Text size="xs" c="dimmed" title={first.ticker}>
         First fill · {first.venue === 'polymarket' ? 'Polymarket' : 'Kalshi'} · {new Date(first.at).toLocaleTimeString()} · {cents(first.fee)} fee
       </Text>}
+      {row.play && first && row.forecast !== null && first.at < row.forecast &&
+        <Text size="xs" c="dimmed">This fill preceded the first complete play input.</Text>}
       <Group justify="space-between" mt="auto" pt="sm" gap="xs">
         <Text size="sm">Net at last mark</Text><Net amount={metrics.marked} />
       </Group>
@@ -270,20 +267,31 @@ const reasonText: Record<string, string> = {
   no_synchronized_live_books: 'No simultaneous live quotes',
   session_started_before_holdout: 'Recording started before cutoff',
   incomplete_session: 'Recording ended early',
+  no_usable_play_context: 'No complete play input',
+  changed_market_mapping: 'Contract mapping changed during the recording',
+  recording_gap_before_final: 'Gap before the final score',
+  recording_gaps: 'Recording gaps',
 };
 
 function NflComparison({ report }: { report: NflReport }) {
-  const extra = report.blockers.filter((reason) => !['incomplete_game_comparison', 'no_scored_games'].includes(reason));
+  const extra = report.blockers.filter((reason) => !['incomplete_game_comparison', 'no_scored_games', report.coverage?.status].includes(reason));
+  const context = report.trained !== null;
+  const baseline = report.shared ? 'Score, clock and pregame price' : 'Score and clock';
+  const candidate = context ? 'With play context' : 'With pregame price';
   return (
     <Stack gap="md" style={{ fontVariantNumeric: 'tabular-nums' }}>
       <Group gap="sm"><Title order={3}>NFL in-game replay</Title><Badge variant="light">Paper research</Badge></Group>
       <Text size="sm" c="dimmed">
-        The same recording ran twice with NFL In-Game alone. Changes show the effect of adding the pregame price.
+        The same recording ran twice with NFL In-Game alone. Changes show the effect of adding {context ? 'play context' : 'the pregame price'}.
         Both runs include fees. The cutoff was {new Date(report.cutoff).toLocaleString()}.
+        {report.shared && ' Both runs used the same pregame price when available.'}
       </Text>
+      {report.trained && <Text size="sm" c="dimmed">
+        Trained on {report.trained.games} games. Missing play inputs use the baseline forecast.
+      </Text>}
       <SimpleGrid cols={{ base: 2, md: 4 }}>
         <Metric title="Paired games" detail={report.scored + ' with verified finals'}>{report.matched} of {report.rows.length}</Metric>
-        <Metric title="Paper fills" detail="Baseline → with price">{report.score.fills} → {report.market.fills}</Metric>
+        <Metric title="Paper fills" detail={context ? 'Baseline → with play' : 'Baseline → with price'}>{report.score.fills} → {report.market.fills}</Metric>
         <Metric title="Marked P&L change" tone={color(report.marked)} detail="Includes open positions">
           {report.marked === null ? 'Unpaired' : dollars(report.marked)}
         </Metric>
@@ -309,12 +317,19 @@ function NflComparison({ report }: { report: NflReport }) {
             Kalshi priced {row.yes} at {percent(row.prior.midpoint)} ({cents(row.prior.bid)} bid / {cents(row.prior.ask)} ask)
             {' '}{((row.kickoff - row.prior.received) / 1000).toFixed(2)}s before kickoff.
           </Text>}
+          {row.play && <Text size="sm" mt={4}>
+            Play context on {row.play.complete} of {row.play.total} fresh updates.
+          </Text>}
           {row.forecast !== null && <Text size="sm" c="dimmed" mt={4}>
-            First forecast for {row.home} at {new Date(row.forecast).toLocaleTimeString()}.
+            {context ? 'First complete input' : 'First forecast for ' + row.home} at {new Date(row.forecast).toLocaleTimeString()}.
+            {row.play?.input && <> {row.play.input.homePossession ? row.home : row.away} possession
+              {' · '}Down {row.play.input.down} · {row.play.input.yards} {row.play.input.yards === 1 ? 'yard' : 'yards'} to go
+              {' · '}{row.play.input.distance} to the end zone
+              {' · '}Timeouts {row.away} {row.play.input.awayTimeouts}, {row.home} {row.play.input.homeTimeouts}</>}
           </Text>}
           <SimpleGrid cols={{ base: 1, sm: 2 }} my="sm">
-            <ReplaySide row={row} adjusted={false} />
-            <ReplaySide row={row} adjusted />
+            <ReplaySide row={row} adjusted={false} title={baseline} />
+            <ReplaySide row={row} adjusted title={candidate} />
           </SimpleGrid>
           {!!row.blockers.length && <Text size="sm" c="yellow.4">{row.blockers.map((reason) => reasonText[reason] || label(reason)).join(' · ')}</Text>}
         </Paper>

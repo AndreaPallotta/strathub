@@ -558,8 +558,10 @@ without starting the engine, open `ui/dist/reports.html` directly in a browser.
 The dashboard build includes this standalone file. To build just the viewer
 after installing UI dependencies, run `npm --prefix ui run build:reports`.
 Choose **Open report** or drop one JSON file into the viewer. It accepts
-`analyze-run`, `review-run`, `review-settlements`, `compare-nfl-prior` and `compare-sportsbook-research`
-outputs. It makes no network requests and contains no recordings.
+`analyze-run`, `review-run`, `review-settlements`, `compare-nfl-prior`,
+`compare-nfl-context` and `compare-sportsbook-research` outputs. It makes no
+network requests and contains no recordings. New reports show coverage gaps
+even when an earlier recorder labeled the session completed.
 
 The `analyze-run` report verifies replay,
 then reconstructs performance, drawdown, return on

@@ -25,6 +25,19 @@ const settlement = {
 };
 
 describe('local paper reviews', () => {
+  it('warns on missing time even when the recorder reported completion', () => {
+    const recording = { status: 'recording_gaps', scheduled_window_ms: 300_000, gap_count: 2,
+      time_in_long_gaps_ms: 95_000, longest_gap_ms: 70_000, trailing_gap_ms: 25_000, gap_threshold_ms: 15_000,
+      finalization_delay_ms: 900_000 };
+    const data = { ...settlement, session_status: 'completed', final_summary_present: true, recording_coverage: recording };
+    expect(parsePaperReport(data)).toMatchObject({ partial: true, coverage: { gaps: 2, missing: 95_000, delay: 900_000 } });
+    expect(() => parsePaperReport({ ...data, recording_coverage: { ...recording, status: 'covered' } })).toThrow(/gaps/);
+    expect(() => parsePaperReport({ ...data, recording_coverage: { ...recording, time_in_long_gaps_ms: 350_000 } })).toThrow(/gaps/);
+    const delayed = { ...recording, status: 'covered', gap_count: 0, longest_gap_ms: 5000,
+      trailing_gap_ms: 3000, time_in_long_gaps_ms: 0 };
+    expect(parsePaperReport({ ...data, recording_coverage: delayed })).toMatchObject({ partial: false });
+  });
+
   it('retains verified prefixes, missing results and exact filtered values', () => {
     const parsed = parsePaperReport(review);
     if (parsed.kind !== 'games') throw new Error('wrong report type');
@@ -65,7 +78,7 @@ describe('local paper reviews', () => {
   it('preserves the existing analytics importer', () => {
     const metrics = { schema_version: 1, mode: 'paper', run_id: 'original', replay_verified: true,
       execution: { attempt_coverage_complete: false }, risk: { deployed_usd: 0 }, performance: { net_pnl_usd: 0 } };
-    expect(parsePaperReport(metrics)).toEqual({ kind: 'metrics', data: metrics });
+    expect(parsePaperReport(metrics)).toEqual({ kind: 'metrics', data: metrics, coverage: null, partial: false });
   });
 });
 
@@ -112,6 +125,26 @@ describe('NFL midpoint replays', () => {
     score_clock: baseline, with_midpoint: candidate, games: [game], matched_games: 1, scored_games: 1,
     score_clock_brier: 0.25, with_midpoint_brier: 0.0289, closed_comparison_blockers: [],
     session_delta_marked_pnl_usd: 0.9, holdout_delta_closed_pnl_usd: 0.9 };
+
+  it('checks chronology and compares a complete play with the correct baseline', () => {
+    const model = { model: 'score_clock_with_fitted_play_context', train_games: 50, train_rows: 900,
+      training_label_timing_verified: true, holdout_start_ms: 100, latest_training_label_bound_ms: 99,
+      context_only_weights: [0.1, 0, 0.25, 0.2, 0.1, 0.01] };
+    const row = { ...game, play_coverage: { complete_play_updates: 1, fresh_updates: 2 },
+      first_play_input: { home_has_possession: true, down: 2, yards_to_go: 4, yards_to_end_zone: 30,
+        home_timeouts: 1, away_timeouts: 3 },
+      context_home_probability: 0.83, with_play_context: candidate };
+    const plain = { ...report, experiment: 'nfl_play_context', benchmark: model, shared_pregame_midpoint: false,
+      games: [{ ...row, pregame_midpoint: null }], with_play_context: candidate, with_play_context_brier: 0.0289 };
+    expect(parsePaperReport(plain)).toMatchObject({ trained: { games: 50 }, shared: false,
+      rows: [{ play: { complete: 1, total: 2, input: { down: 2 } } }] });
+    const shared = { ...plain, shared_pregame_midpoint: true,
+      session_delta_marked_pnl_usd: 0, holdout_delta_closed_pnl_usd: 0, games: [row] };
+    expect(parsePaperReport(shared)).toMatchObject({ shared: true, marked: 0, closed: 0 });
+    expect(() => parsePaperReport({ ...plain, shared_pregame_midpoint: true })).toThrow();
+    expect(() => parsePaperReport({ ...plain, benchmark: { ...model, latest_training_label_bound_ms: 100 } })).toThrow();
+    expect(() => parsePaperReport({ ...plain, games: [{ ...row, first_play_input: null }] })).toThrow(/coverage/);
+  });
 
   it('reconciles marked and closed results and displays both sides of the same game', () => {
     const parsed = parsePaperReport(report);
