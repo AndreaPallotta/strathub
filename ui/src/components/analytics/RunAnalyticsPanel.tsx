@@ -79,22 +79,32 @@ function exposureRows(value: unknown, kind: 'market' | 'event' | 'strategy') {
 }
 
 export function RunAnalyticsPanel() {
-  const [loaded, setLoaded] = useState<{ report: PaperReport; selection: number } | null>(null);
+  const [loaded, setLoaded] = useState<{ report: PaperReport; name: string; selection: number } | null>(null);
   const report = loaded?.report.kind === 'metrics' ? loaded.report.data : null;
   const [error, setError] = useState('');
   const latestSelection = useRef(0);
+  const resetFile = useRef<() => void>(null);
+
+  function clear() {
+    latestSelection.current++;
+    resetFile.current?.();
+    setLoaded(null);
+    setError('');
+  }
 
   async function load(file: File | null) {
     if (!file) return;
-    const selection = ++latestSelection.current;
+    clear();
+    const selection = latestSelection.current;
     try {
+      if (!file.name.toLowerCase().endsWith('.json') && file.type !== 'application/json') {
+        throw new Error('Choose a JSON report exported from the CLI. Raw recordings cannot be opened here.');
+      }
       const parsed = parsePaperReport(JSON.parse(await file.text()));
       if (selection !== latestSelection.current) return;
-      setLoaded({ report: parsed, selection });
-      setError('');
+      setLoaded({ report: parsed, name: file.name, selection });
     } catch (problem) {
       if (selection !== latestSelection.current) return;
-      setLoaded(null);
       setError(problem instanceof SyntaxError
         ? 'The selected file is not valid JSON.'
         : problem instanceof Error ? problem.message : 'Unable to read the selected file.');
@@ -106,18 +116,32 @@ export function RunAnalyticsPanel() {
   const counts = object(executionData.recorded_counts);
   const blocks = Object.entries(object(counts.risk_blocks_by_limit));
   return (
-    <Stack gap="lg">
+    <Stack gap="lg" onDragOver={(event) => {
+      if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+    }} onDrop={(event) => {
+      event.preventDefault();
+      if (event.dataTransfer.files.length !== 1) {
+        clear();
+        setError('Open one JSON report at a time.');
+        return;
+      }
+      void load(event.dataTransfer.files[0]);
+    }}>
       <Group justify="space-between">
         <Title order={2}>Paper Run Analytics</Title>
-        <FileButton accept=".json,application/json" onChange={(file) => void load(file)}>
-          {(props) => <Button {...props}>Open report</Button>}
-        </FileButton>
+        <Group gap="xs">
+          {loaded && <Button variant="subtle" color="gray" onClick={clear}>Close</Button>}
+          <FileButton accept=".json,application/json" resetRef={resetFile} onChange={(file) => void load(file)}>
+            {(props) => <Button {...props}>Open report</Button>}
+          </FileButton>
+        </Group>
       </Group>
+      {loaded && <Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{loaded.name}</Text>}
       {error && <Alert color="red" role="alert">{error}</Alert>}
       {!loaded && <Paper withBorder p="lg" radius="md">
         <Stack gap="xs">
           <Title order={3}>Review a paper session</Title>
-          <Text c="dimmed">Open a local JSON report. Your file stays in this browser.</Text>
+          <Text c="dimmed">Open a local JSON report or drop it here. Your file stays in this browser.</Text>
           <Text size="sm"><code>analyze-run</code> · Performance, risk and execution</Text>
           <Text size="sm"><code>review-run</code> · Game results, including interrupted sessions</Text>
           <Text size="sm"><code>review-settlements</code> · Last marks and projected payouts</Text>

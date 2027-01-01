@@ -82,5 +82,14 @@ it('shows unscored research separately from a verified no-trade', () => {
   expect(parsed.rows[0].net).toBeNull();
   expect(parsed.credits).toBeNull();
   expect(parsed.skipped[0].name).toBe('two');
+  const policy = { minimum_edge_usd: 0.02 };
+  const home = { ...sample, game: { ...closed.game, kalshi_yes_team: 'HOU' },
+    sportsbook_execution: { ...sample.sportsbook_execution, outcome: 'no', edge_usd: 0.0031 } };
+  const threshold = parsePaperReport({ ...report, policy, rows: [home] });
+  if (threshold.kind !== 'research') throw new Error('wrong report type');
+  expect(threshold.minimumEdge).toBe(0.02);
+  expect(threshold.rows[0].team).toBe('LAL');
+  expect(() => parsePaperReport({ ...report, policy, rows: [{ ...home,
+    sportsbook_execution: { ...home.sportsbook_execution, edge_usd: 0.03 } }] })).toThrow(/minimum edge/);
   expect(() => parsePaperReport({ ...report, rows: [{ ...sample, sportsbook_execution: { ...sample.sportsbook_execution, net_pnl_usd: 0 } }] })).toThrow();
 });

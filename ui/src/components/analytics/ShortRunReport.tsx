@@ -57,6 +57,7 @@ function GameReport({ report }: { report: Extract<Report, { kind: 'games' }> }) 
   const [sort, setSort] = useState('marked');
   const rows = report.rows.filter((row) => !selected.length || selected.includes(row.league));
   const totals = summarizeGames(rows);
+  const groupName = rows.some((row) => row.league === 'unclassified') ? 'group' : 'game';
   const byHeld = sort === 'held';
   const value = (row: typeof rows[number]) => byHeld ? row.held : row.marked;
   rows.sort((a, b) => (value(a) ?? Infinity) - (value(b) ?? Infinity));
@@ -84,7 +85,7 @@ function GameReport({ report }: { report: Extract<Report, { kind: 'games' }> }) 
           {totals.held === null ? 'Pending' : dollars(totals.held)}
         </Metric>
         <Metric title="Fees" detail="Included in both totals">{dollars(totals.fees)}</Metric>
-        <Metric title="Paper fills" detail={rows.length + ' game or market groups'}>{totals.fills.toLocaleString()}</Metric>
+        <Metric title="Paper fills" detail={rows.length + ' ' + groupName + (rows.length === 1 ? '' : 's')}>{totals.fills.toLocaleString()}</Metric>
       </SimpleGrid>
       {report.checkedAt !== null ? (
         <Text size="sm" c="dimmed">
@@ -103,12 +104,12 @@ function GameReport({ report }: { report: Extract<Report, { kind: 'games' }> }) 
           ]} />
         </Group>
         {!rows.length ? <Text c="dimmed">No trades were recorded.</Text> : (
-          <Table.ScrollContainer minWidth={600} maxHeight={500}>
-            <Table striped highlightOnHover stickyHeader verticalSpacing="sm" style={{ fontVariantNumeric: 'tabular-nums' }}>
+          <Table.ScrollContainer minWidth={270} maxHeight={500}>
+            <Table striped highlightOnHover stickyHeader verticalSpacing="sm" horizontalSpacing="xs" style={{ fontVariantNumeric: 'tabular-nums' }}>
               <Table.Thead>
-                <Table.Tr><Table.Th>Game</Table.Th><Table.Th ta="right">Fills</Table.Th>
-                  <Table.Th ta="right">Fees</Table.Th><Table.Th ta="right">Last marks</Table.Th>
-                  <Table.Th ta="right">If held</Table.Th><Table.Th w="20%">{byHeld ? 'If held' : 'Last marks'}</Table.Th>
+                <Table.Tr><Table.Th>Game</Table.Th><Table.Th ta="right" visibleFrom="sm">Fills</Table.Th>
+                  <Table.Th ta="right" visibleFrom="sm">Fees</Table.Th><Table.Th ta="right">Last marks</Table.Th>
+                  <Table.Th ta="right">If held</Table.Th><Table.Th w="20%" visibleFrom="sm">Relative P&amp;L</Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
@@ -120,11 +121,15 @@ function GameReport({ report }: { report: Extract<Report, { kind: 'games' }> }) 
                       <Table.Td title={row.markets.join(', ')}>
                         <Text size="sm" fw={600}>{row.name}</Text>
                         <Text size="xs" c="dimmed">{leagueLabel(row.league)}</Text>
+                        <Text size="xs" c="dimmed" hiddenFrom="sm">
+                          {row.fills} {row.fills === 1 ? 'fill' : 'fills'} · {dollars(row.fees)} fees
+                        </Text>
                       </Table.Td>
-                      <Table.Td ta="right">{row.fills}</Table.Td><Table.Td ta="right">{dollars(row.fees)}</Table.Td>
+                      <Table.Td ta="right" visibleFrom="sm">{row.fills}</Table.Td>
+                      <Table.Td ta="right" visibleFrom="sm">{dollars(row.fees)}</Table.Td>
                       <Table.Td ta="right"><Net amount={row.marked} /></Table.Td>
                       <Table.Td ta="right"><Net amount={row.held} /></Table.Td>
-                      <Table.Td>
+                      <Table.Td visibleFrom="sm">
                         {net !== null && (
                           <Box pos="relative" h={18} aria-hidden>
                             <Box pos="absolute" left="50%" w={1} h="100%" bg="gray.6" />
@@ -161,12 +166,13 @@ function ResearchReport({ report }: { report: Extract<Report, { kind: 'research'
         <Metric title="Matched" detail={skipped.length + ' unpaired fixture observations'}>{rows.length}</Metric>
         <Metric title="Scored" detail="Venue and final score agree">{scored}</Metric>
         <Metric title="Simulated fills" detail="One contract per entry">{rows.filter((row) => row.status === 'filled').length}</Metric>
-        <Metric title="Credits used" detail={'All ' + report.verified + ' verified runs'}>{report.credits ?? 'Unknown'}</Metric>
+        <Metric title="Credits used" detail={report.verified === 1 ? '1 verified run' : 'All ' + report.verified + ' verified runs'}>{report.credits ?? 'Unknown'}</Metric>
       </SimpleGrid>
       {rows.length > 0 && <Paper withBorder radius="md" p="md">
         <Title order={4} mb="xs">Forecasts and outcomes</Title>
         <Text size="sm" c="dimmed" mb="xs">
-          Probabilities refer to the home team. Entry edge includes taker fees and slippage. Each row uses the first paired observation.
+          Probabilities refer to the home team at the first paired observation. Edge includes taker fees and slippage.
+          {report.minimumEdge !== null && ' An entry requires at least ' + (report.minimumEdge * 100).toFixed(2) + '¢ per contract.'}
         </Text>
         <Table.ScrollContainer minWidth={690} maxHeight={420}>
           <Table stickyHeader highlightOnHover>
@@ -179,7 +185,8 @@ function ResearchReport({ report }: { report: Extract<Report, { kind: 'research'
                   <Table.Td title={row.ticker}><Text size="sm" fw={600}>{row.name}</Text><Text size="xs" c="dimmed">{leagueLabel(row.league)}</Text></Table.Td>
                   <Table.Td>{percent(row.forecast)}</Table.Td><Table.Td>{percent(row.midpoint)}</Table.Td>
                   <Table.Td>{(row.edge * 100).toFixed(2)}¢</Table.Td>
-                  <Table.Td>{row.status === 'filled' ? 'Bought ' + row.outcome.toUpperCase() : label(row.status)}</Table.Td>
+                  <Table.Td>{row.status === 'filled' ? 'Bought ' + (row.team ?? row.outcome.toUpperCase())
+                    : row.status === 'no_edge' ? 'Below threshold' : label(row.status)}</Table.Td>
                   <Table.Td>{row.net === null
                     ? <Text size="xs" c={row.label === 'conflicting_results' ? 'red.4' : 'dimmed'}>
                         {row.label === 'corroborated' ? 'Missing execution data' : label(row.label)}

@@ -549,7 +549,15 @@ A finalized paper bundle can also produce a versioned JSON metrics report.
 cargo run -p strathub-cli -- analyze-run PATH_TO_RUN.bundle > paper-metrics.json
 ```
 
-Open the JSON from **Run Analytics** in the dashboard. The report verifies replay,
+Open the JSON from **Run Analytics** in the dashboard. To review saved reports
+without starting the engine, open `ui/dist/reports.html` directly in a browser.
+The dashboard build includes this standalone file. To build just the viewer
+after installing UI dependencies, run `npm --prefix ui run build:reports`.
+Choose **Open report** or drop one JSON file into the viewer. It accepts
+`analyze-run`, `review-run`, `review-settlements` and `compare-sportsbook-research`
+outputs. It makes no network requests and contains no recordings.
+
+The `analyze-run` report verifies replay,
 then reconstructs performance, drawdown, return on
 peak deployed capital, exposure by venue market, event and strategy, limit
 utilization, and execution outcomes from the recorded events. Closed-trade

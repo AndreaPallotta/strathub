@@ -111,6 +111,8 @@ function probability(value: unknown) {
 
 function research(data: ObjectValue) {
   requireField(Array.isArray(data.rows) && Array.isArray(data.snapshots) && Array.isArray(data.coverage));
+  const minimumEdge = optional(object(data.policy).minimum_edge_usd ?? null);
+  requireField(minimumEdge === null || minimumEdge >= 0 && minimumEdge <= 1);
   const rows = data.rows.map((entry) => {
     const row = object(entry);
     const game = matchup(row.game);
@@ -121,11 +123,19 @@ function research(data: ObjectValue) {
       && (settled || net === null) && (row.label_status === 'corroborated') === settled);
     const outcome = text(trade.outcome);
     requireField(outcome === 'yes' || outcome === 'no');
+    const status = text(trade.status);
+    const edge = number(trade.edge_usd);
+    // Use the same rounding tolerance as the Rust paper entry check.
+    requireField(minimumEdge === null || (status === 'no_edge') === (edge + 1e-9 < minimumEdge),
+      'The simulated entry disagrees with the minimum edge in this report.');
+    const { home_team, away_team, kalshi_yes_team } = object(row.game);
+    const team = kalshi_yes_team === home_team || kalshi_yes_team === away_team
+      ? text((kalshi_yes_team === home_team) === (outcome === 'yes') ? home_team : away_team)
+      : null;
     return {
       ...game, forecast: probability(row.sportsbook_home_probability),
       midpoint: probability(row.market_home_probability),
-      label: text(row.label_status), status: text(trade.status), outcome, net,
-      edge: number(trade.edge_usd), ticker: text(row.market_id),
+      label: text(row.label_status), status, outcome, team, net, edge, ticker: text(row.market_id),
     };
   });
   const leagues = Object.entries(object(data.leagues)).map(([league, value]) => {
@@ -150,7 +160,7 @@ function research(data: ObjectValue) {
   const costs = data.snapshots.map((sample) => optional(object(object(sample).quota).cost));
   const credits = costs.some((cost) => cost === null) ? null
     : costs.reduce<number>((total, value) => total + (value ?? 0), 0);
-  return { kind: 'research' as const, rows, leagues, credits, skipped, verified: count(data.verified_runs) };
+  return { kind: 'research' as const, rows, leagues, credits, skipped, minimumEdge, verified: count(data.verified_runs) };
 }
 
 export function parsePaperReport(value: unknown) {
