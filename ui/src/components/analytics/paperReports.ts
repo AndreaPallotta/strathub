@@ -283,9 +283,86 @@ function nflComparison(data: ObjectValue) {
     scored: scored.length, baseBrier: brier('base'), adjustedBrier: brier('adjusted'), score, market, cutoff };
 }
 
+function passiveGame(value: unknown, limit: number, cap: number | null) {
+  const game = object(value), status = text(game.status), samples = count(game.samples);
+  const ticker = text(game.ticker), league = text(game.league);
+  const reasons = Object.entries(object(game.decisions)).map(([reason, n]) => ({ reason, n: count(n) }));
+  requireField(samples <= limit && reasons.reduce((sum, item) => sum + item.n, 0) === samples,
+    'Passive sample counts disagree with the recorded decisions.');
+  const signal = game.signal === null ? null : object(game.signal);
+  const bid = signal ? count(signal.bid_cents) : null;
+  const passed = status === 'quote_recheck_passed';
+  if (signal && bid !== null) {
+    const time = count(signal.decision_at_ms), quote = count(signal.quote_at_ms);
+    requireField(bid >= 1 && bid <= (cap ?? 99) && samples >= 2 && quote <= time && time - quote <= 5000
+      && time === count(game.last_sample_at_ms) && quote >= count(game.subscribed_at_ms),
+    'Passive signal exceeds its cap or has inconsistent timestamps.');
+    if (passed) {
+      const recheck = count(signal.recheck_received_at_ms);
+      requireField(count(signal.recheck_entry) > count(signal.entry) && recheck > time && recheck - quote <= 15000,
+        'A qualifying bid needs an independent, timely recheck.');
+    }
+  } else {
+    requireField(!passed, 'Missing passive bid for a successful recheck.');
+  }
+  const outcome = game.result;
+  requireField(outcome === null || outcome === 'yes' || outcome === 'no');
+  const after = game.result_source === 'public_after_capture';
+  if (outcome !== null) {
+    requireField(after || game.result_source === 'recorded_settlement');
+    const last = passed ? signal?.recheck_received_at_ms : game.last_sample_at_ms;
+    requireField(count(game.result_at_ms) > (last === null ? 0 : count(last)));
+  }
+  const net = optional(game.if_fully_filled_net_cents);
+  requireField((net !== null) === (passed && outcome !== null),
+    'Only rechecked bids with a final result can show a full-fill estimate.');
+  if (net !== null && bid !== null) {
+    // This profile uses the Kalshi one-contract maker schedule, rounded up to a cent.
+    const price = bid / 100, fee = Math.ceil(1.75 * price * (1 - price));
+    requireField(net === (outcome === 'yes' ? 100 : 0) - bid - fee, 'Passive full-fill estimate conflicts with the bid.');
+  }
+  const first = game.first_forecast === null ? null : object(game.first_forecast);
+  const forecast = first ? { model: probability(first.prior_ema), market: probability(first.midpoint) } : null;
+  const name = game.away_team === undefined && game.home_team === undefined ? null
+    : text(game.away_team) + ' at ' + text(game.home_team);
+  return { name, ticker, team: text(game.yes_team), league, samples, bid, passed, status, reasons, outcome, after, net,
+    forecast, event: text(game.event_key), entry: signal ? count(signal.entry) : null };
+}
+
+export function passiveBrier(rows: ReturnType<typeof passiveGame>[]) {
+  const forecasts = rows.flatMap(({ forecast, outcome }) => forecast && outcome !== null
+    ? [{ ...forecast, y: outcome === 'yes' ? 1 : 0 }] : []);
+  const error = (side: 'model' | 'market') => forecasts.length
+    ? forecasts.reduce((sum, f) => sum + (f[side] - f.y) ** 2, 0) / forecasts.length : null;
+  return { games: forecasts.length, model: error('model'), market: error('market') };
+}
+
+function passiveComparison(data: ObjectValue) {
+  const source = object(data.candidate), comparison = object(data.comparison);
+  requireField(data.replay_verified === true && data.release_evidence === false && data.order_submitted === false
+    && data.fills === null && data.net_pnl_usd === null && source.venue === 'kalshi'
+    && source.strategy_id === 'mean_reversion_mm' && source.execution_profile === 'post_only_yes_one_contract_v1',
+  'Expected a verified passive quote replay without orders, fills or actual P&L.');
+  const limit = count(data.samples_per_fixture);
+  const cap = data.max_bid_cents === null ? null : count(data.max_bid_cents);
+  requireField(limit >= 2 && limit <= 900 && (cap === null || (cap > 0 && cap < 100)) && Array.isArray(comparison.games));
+  const rows = comparison.games.map((row) => passiveGame(row, limit, cap));
+  const brier = passiveBrier(rows), score = object(comparison.calibration);
+  requireField(rows.length === count(comparison.fixtures)
+    && new Set(rows.map((row) => row.ticker)).size === rows.length
+    && new Set(rows.map((row) => row.league + '/' + row.event)).size === rows.length
+    && rows.filter((row) => row.bid !== null).length === count(comparison.signals)
+    && rows.filter((row) => row.outcome !== null).length === count(comparison.resolved)
+    && brier.games === count(score.games) && sameMoney(brier.model, optional(score.prior_ema_brier))
+    && sameMoney(brier.market, optional(score.midpoint_brier)),
+  'Passive replay totals or calibration disagree with the listed games.');
+  return { kind: 'passive' as const, limit, cap, rows };
+}
+
 function decodeReport(data: ObjectValue) {
   requireField(data.schema_version === 1,
-    'Choose a version 1 JSON file from analyze-run, review-run, review-settlements, compare-nfl-prior, compare-nfl-context or compare-sportsbook-research.');
+    'Choose a version 1 JSON file from analyze-run, review-run, review-settlements, compare-nfl-prior, compare-nfl-context, compare-passive-entry or compare-sportsbook-research.');
+  if (data.report === 'passive_entry_comparison') return passiveComparison(data);
   if (data.mode === 'paper_research') {
     if (data.experiment === 'nfl_pregame_midpoint' || data.experiment === 'nfl_play_context') return nflComparison(data);
     return research(data);

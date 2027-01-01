@@ -43,6 +43,8 @@ struct Trial {
     kickoff_ms: i64,
     ticker: String,
     yes_team: String,
+    away_team: String,
+    home_team: String,
     subscribed_at_ms: i64,
     samples: u16,
     last_sample_at_ms: Option<i64>,
@@ -71,6 +73,8 @@ impl Trial {
             kickoff_ms: pair.kickoff_ms,
             ticker: pair.kalshi_market_id.clone(),
             yes_team: pair.kalshi_yes_team.clone(),
+            away_team: pair.away_team.clone(),
+            home_team: pair.home_team.clone(),
             subscribed_at_ms: now,
             samples: 0,
             last_sample_at_ms: None,
@@ -228,6 +232,8 @@ impl Slate {
                 if trial.league != pair.sport
                     || trial.event_key != pair.event_key
                     || trial.yes_team != pair.kalshi_yes_team
+                    || trial.away_team != pair.away_team
+                    || trial.home_team != pair.home_team
                     || trial.kickoff_ms != pair.kickoff_ms
                 {
                     return Err("Kalshi fixture identity changed during the recording".into());
@@ -356,7 +362,7 @@ pub(crate) async fn compare(
     }
     let report = json!({
         "schema_version":1, "report":"passive_entry_comparison",
-        "run_id":manifest.run_id, "capture_revision":manifest.git_revision,
+        "run_id":manifest.run_id, "capture_revision":manifest.git_revision, "session_status":summary.status,
         "candidate":candidate(REVISION), "replay_verified":true,
         "recording_coverage":coverage.report(Some(summary.finished_at_ms)),
         "samples_per_fixture": samples, "max_bid_cents":cap, "checked_public_results":check_results,

@@ -92,7 +92,9 @@ function CoverageNotice({ report }: { report: PaperReport }) {
   if (!partial && !late) return null;
   return <Alert color={partial ? 'yellow' : 'blue'} title={partial ? 'Partial recording' : 'Delayed finalization'}>
     <Stack gap={4}>
-      {partial && <Text size="sm">P&amp;L covers recorded events only. Missing time can change which orders would have filled.</Text>}
+      {partial && <Text size="sm">{report.kind === 'passive'
+        ? 'The replay uses only recorded quotes. A gap may hide a signal or prevent a bid recheck.'
+        : 'P&L covers recorded events only. Missing time can change which orders would have filled.'}</Text>}
       {report.kind === 'games' && report.outage && <Text size="sm">Market data was unavailable during the run.</Text>}
       {coverage && coverage.gaps > 0 && <Text size="sm">
         {duration(coverage.missing)} missing from {duration(coverage.scheduled)} scheduled
@@ -172,6 +174,7 @@ export function RunAnalyticsPanel() {
           <Text size="sm"><code>analyze-run</code> · Performance, risk and execution</Text>
           <Text size="sm"><code>review-run</code> · Game results, including interrupted sessions</Text>
           <Text size="sm"><code>review-settlements</code> · Last marks and projected payouts</Text>
+          <Text size="sm"><code>compare-passive-entry</code> · Kalshi bids and quote rechecks by game</Text>
           <Text size="sm"><code>compare-sportsbook-research</code> · Pregame forecasts and paper entries</Text>
           <Text size="sm"><code>compare-nfl-prior</code> · Replay NFL trades with and without a pregame price</Text>
           <Text size="sm"><code>compare-nfl-context</code> · Check whether possession and field position change NFL orders</Text>

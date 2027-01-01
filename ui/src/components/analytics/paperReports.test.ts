@@ -187,3 +187,49 @@ describe('NFL midpoint replays', () => {
     }
   });
 });
+
+describe('passive quote replays', () => {
+  const bid = {
+    league: 'ncaa_football', ticker: 'KXNCAAFGAME-ABC-DEF', event_key: 'espn-123', yes_team: 'DEF',
+    samples: 2, decisions: { seed: 1, eligible: 1 }, subscribed_at_ms: 100, last_sample_at_ms: 1400,
+    signal: { bid_cents: 44, entry: 2, decision_at_ms: 1400, quote_at_ms: 1300, recheck_entry: 4, recheck_received_at_ms: 2600 },
+    result: 'yes', result_source: 'public_after_capture', result_at_ms: 5000, if_fully_filled_net_cents: 55,
+    first_forecast: { prior_ema: 0.5, midpoint: 0.6 }, status: 'quote_recheck_passed',
+  };
+  const report = {
+    schema_version: 1, report: 'passive_entry_comparison', replay_verified: true, release_evidence: false,
+    order_submitted: false, fills: null, net_pnl_usd: null, samples_per_fixture: 30, max_bid_cents: 50,
+    candidate: { venue: 'kalshi', strategy_id: 'mean_reversion_mm', execution_profile: 'post_only_yes_one_contract_v1' },
+    comparison: {
+      games: [bid], fixtures: 1, signals: 1, resolved: 1,
+      calibration: { games: 1, prior_ema_brier: 0.25, midpoint_brier: 0.16 },
+    },
+  };
+  function withBid(fields: Record<string, unknown>) {
+    return { ...report, comparison: { ...report.comparison, games: [{ ...bid, ...fields }] } };
+  }
+
+  it('keeps a conditional payout separate from a fill', () => {
+    expect(parsePaperReport(report)).toMatchObject({
+      kind: 'passive', rows: [{ passed: true, after: true, bid: 44, net: 55, entry: 2 }],
+    });
+    for (const fields of [{ fills: 1 }, { net_pnl_usd: 0.55 }, { order_submitted: true }, { release_evidence: true }]) {
+      expect(() => parsePaperReport({ ...report, ...fields })).toThrow();
+    }
+  });
+
+  it('rejects unsupported claims, stale rechecks and inconsistent forecast totals', () => {
+    for (const fields of [
+      { status: 'missing_recheck' }, { samples: 1 }, { result: 'no' }, { if_fully_filled_net_cents: 56 },
+      { signal: { ...bid.signal, bid_cents: 55 } }, { signal: { ...bid.signal, recheck_entry: 2 } },
+      { signal: { ...bid.signal, recheck_received_at_ms: 18000 } },
+      { first_forecast: { prior_ema: 0.1, midpoint: 0.6 } },
+    ]) expect(() => parsePaperReport(withBid(fields))).toThrow();
+  });
+
+  it('retains no-bid observations in calibration without showing economic results', () => {
+    const quiet = withBid({ signal: null, status: 'subscription_ended', if_fully_filled_net_cents: null });
+    quiet.comparison.signals = 0;
+    expect(parsePaperReport(quiet)).toMatchObject({ kind: 'passive', rows: [{ bid: null, net: null, passed: false }] });
+  });
+});

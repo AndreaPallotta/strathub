@@ -3,7 +3,7 @@ import {
   Alert, Badge, Box, Button, Group, Paper, SegmentedControl, SimpleGrid, Stack, Table, Text, Title,
 } from '@mantine/core';
 import { leagueLabel } from '../filters/leagues';
-import { type PaperReport, summarizeGames } from './paperReports';
+import { type PaperReport, passiveBrier, summarizeGames } from './paperReports';
 
 const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
 const dollars = (amount: number) => money.format(Math.abs(amount) < 0.000001 ? 0 : amount);
@@ -338,7 +338,108 @@ function NflComparison({ report }: { report: NflReport }) {
   );
 }
 
+const passiveStatus: Record<string, string> = {
+  quote_recheck_passed: 'Quote confirmed',
+  no_eligible_bid: 'No eligible bid',
+  book_no_longer_supports_bid: 'Quote moved or lost depth',
+  missing_recheck: 'No follow-up quote',
+  invalid_recheck_time: 'Stale or future quote',
+  signal_expired: 'Signal expired',
+  insufficient_samples: 'Sample limit not reached',
+  subscription_ended: 'Subscription ended',
+  settled_before_completion: 'Settled before completion',
+};
+
+function PassiveReport({ report }: { report: Extract<Report, { kind: 'passive' }> }) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const [view, setView] = useState('all');
+  const rows = report.rows.filter((row) => !selected.length || selected.includes(row.league));
+  const bids = rows.filter((row) => row.bid !== null);
+  const passed = bids.filter((row) => row.passed);
+  const visible = Array.from(view === 'bids' ? bids : rows).sort((a, b) =>
+    Number(b.passed) - Number(a.passed) || Number(b.bid !== null) - Number(a.bid !== null));
+  const scores = passiveBrier(rows);
+  return (
+    <Stack gap="md">
+      <Group><Title order={3}>Kalshi passive bids</Title><Badge variant="light">Quote replay</Badge></Group>
+      <Text size="sm" c="dimmed">
+        One YES contract per game · Up to {report.limit} samples
+        {report.cap !== null && ' · ' + report.cap + '¢ bid cap'}
+      </Text>
+      <LeagueFilter leagues={report.rows.map((row) => row.league)} value={selected} onChange={setSelected} />
+      <SimpleGrid cols={{ base: 2, md: 4 }}>
+        <Metric title="Games" detail={rows.filter((row) => row.outcome !== null).length + ' final results'}>{rows.length}</Metric>
+        <Metric title="Bids" detail={rows.length - bids.length + ' games without a bid'}>{bids.length}</Metric>
+        <Metric title="Quote confirmed" detail="Next independent quote still supports the bid">{passed.length}</Metric>
+        <Metric title="Unconfirmed" detail="Quote changed, expired or missing">{bids.length - passed.length}</Metric>
+      </SimpleGrid>
+      <Alert color="blue" title="No orders were sent">
+        Cancellation starts when the venue acknowledges a bid. Quotes cannot tell us whether it would have filled.
+        The last column estimates one full fill at the bid after maker fees. An unfilled bid earns $0.
+      </Alert>
+      <Paper withBorder p="md" radius="md">
+        <Group justify="space-between" mb="sm">
+          <Title order={4}>Decisions by game</Title>
+          <SegmentedControl size="xs" value={view} onChange={setView} data={[
+            { value: 'all', label: 'All games' }, { value: 'bids', label: 'Bids only' },
+          ]} />
+        </Group>
+        {!visible.length ? <Text c="dimmed">{view === 'bids' ? 'No bids in this selection.' : 'No subscribed games.'}</Text> : (
+          <Table.ScrollContainer minWidth={258} maxHeight={500}>
+            <Table stickyHeader highlightOnHover horizontalSpacing={5} verticalSpacing="sm" style={{ tableLayout: 'fixed' }}>
+              <Table.Thead>
+                <Table.Tr><Table.Th w="44%">YES contract</Table.Th><Table.Th>Bid</Table.Th>
+                  <Table.Th visibleFrom="sm">Outcome</Table.Th><Table.Th ta="right">If filled</Table.Th></Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {visible.map((row) => (
+                  <Table.Tr key={row.ticker}>
+                    <Table.Td style={{ overflowWrap: 'anywhere' }}>
+                      <Text size="sm" fw={600}>{row.name ?? row.team}</Text>
+                      <Text size="xs" c="dimmed">{row.name && row.team + ' YES · '}{leagueLabel(row.league)}</Text>
+                      <Text size="xs" c={row.passed ? 'teal.4' : 'dimmed'}>{passiveStatus[row.status] ?? label(row.status)}</Text>
+                      <details style={{ fontSize: 'var(--mantine-font-size-xs)' }}>
+                        <summary style={{ cursor: 'pointer' }}>{row.samples} samples</summary>
+                        <Text size="xs" mt={4}>{row.ticker}</Text>
+                        {row.entry !== null && <Text size="xs">Signal at entry {row.entry}</Text>}
+                        {row.reasons.map(({ reason, n }) => <Text size="xs" key={reason}>{n} × {reason}</Text>)}
+                        {row.forecast && <Text size="xs">Moving average {percent(row.forecast.model)} · Midpoint {percent(row.forecast.market)}</Text>}
+                        {row.outcome !== null && <Text size="xs">{row.after ? 'Checked after capture' : 'Recorded settlement'}</Text>}
+                      </details>
+                    </Table.Td>
+                    <Table.Td>{row.bid === null ? '—' : row.bid + '¢'}
+                      <Text hiddenFrom="sm" size="xs" c="dimmed">{row.outcome ? 'Final ' + row.outcome.toUpperCase() : 'Pending'}</Text>
+                    </Table.Td>
+                    <Table.Td visibleFrom="sm">{row.outcome?.toUpperCase() ?? 'Pending'}
+                      {row.outcome !== null && <Text size="xs" c="dimmed">{row.after ? 'Checked later' : 'Recorded'}</Text>}
+                    </Table.Td>
+                    <Table.Td ta="right">{row.passed ? <Net amount={row.net === null ? null : row.net / 100} /> : '—'}</Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
+        )}
+      </Paper>
+      <Paper withBorder p="md" radius="md">
+        <Title order={4}>Forecast accuracy</Title>
+        {scores.model === null || scores.market === null
+          ? <Text size="sm">No game in this selection has both a forecast and a final result.</Text>
+          : <>
+            <Group gap="xl" my="xs">
+              <Text fw={600}>Moving average {scores.model.toFixed(4)}</Text>
+              <Text fw={600}>Midpoint {scores.market.toFixed(4)}</Text>
+            </Group>
+            <Text size="sm" c="dimmed">First paired forecast in {scores.games} resolved {scores.games === 1 ? 'game' : 'games'} across
+              the selected leagues, including games without bids. Lower Brier scores are better.</Text>
+          </>}
+      </Paper>
+    </Stack>
+  );
+}
+
 export function ShortRunReport({ report }: { report: Report }) {
+  if (report.kind === 'passive') return <PassiveReport report={report} />;
   if (report.kind === 'nfl') return <NflComparison report={report} />;
   return report.kind === 'games' ? <GameReport report={report} /> : <ResearchReport report={report} />;
 }
