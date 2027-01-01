@@ -68,6 +68,10 @@ impl NflFair {
         self.pending.clear();
     }
 
+    pub(crate) fn clear_venue(&mut self, venue: Venue) {
+        self.pending.retain(|(v, _, _), _| *v != venue);
+    }
+
     pub(crate) fn clear_pending_entries(&mut self) {
         self.pending
             .retain(|_, (_, _, side)| *side != OrderSide::Buy);

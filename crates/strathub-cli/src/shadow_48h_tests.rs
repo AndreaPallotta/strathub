@@ -25,6 +25,7 @@ fn audits_48_recorded_hours_across_restart_rotation_and_settlement() -> BundleRe
         max_quote_age_ms: 5_000,
         slippage_bps: 50.0,
         kalshi_poll_interval_ms: 1_000,
+        polymarket_depth_sample_ms: None,
         sportsbook_prior: true,
         markets: serde_json::from_value(json!({
             "type": "sports", "pairs": [], "fair_value": true, "paper_fills": true,

@@ -434,6 +434,7 @@ fn assumptions(manifest: &Manifest) -> Value {
         "engine_version": manifest.engine_version,
         "git_revision": manifest.git_revision,
         "delay_ms": manifest.delay_ms,
+        "polymarket_depth_sample_ms": manifest.polymarket_depth_sample_ms,
         "max_quote_age_ms": manifest.max_quote_age_ms,
         "slippage_bps": manifest.slippage_bps,
         "initial_cash_usd": manifest.initial_cash_usd,
@@ -477,6 +478,10 @@ fn benchmark_run(
     for entry in timeline(path)? {
         let entry = entry?;
         match entry.event {
+            Event::Gap { source } if source == crate::shadow_bundle::POLYMARKET_RESET => {
+                // Every candidate here needs both venues and a continuous pair.
+                model.reset();
+            }
             Event::MarketsUpdated { pairs: next } => {
                 model.reset();
                 pairs = next;

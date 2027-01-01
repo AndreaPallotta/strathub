@@ -589,6 +589,28 @@ ambiguous position or no traded games leaves the league total null. Later
 lookups never count as settlements witnessed by the running simulator.
 The original bundles stay unchanged. Without the flag the audit is offline.
 
+### Polymarket paper feed
+
+The [public market stream](https://docs.polymarket.com/market-data/realtime-data)
+starts each outcome with a depth snapshot. StratHub applies all changes in
+sequence and removes levels at zero size. A batch produces at most one updated
+book per outcome. The source timestamp determines quote age. A heartbeat alone
+never makes a quote fresh.
+
+Paper runs publish changes to best prices and decreases in displayed top
+size immediately. Other depth changes are grouped by outcome for up to
+250 ms. The last actual quote in the interval keeps its original timestamp.
+Set `--polymarket-depth-sample-ms 0` to publish every batch. Values through
+1,000 ms are supported. The run manifest stores this setting. Older manifests
+without it continue to use full snapshots without incremental changes on
+resume. The standalone recorder always keeps all normalized batches.
+
+A sequence gap, publisher restart, invalid batch or lost connection triggers a
+fresh subscription. The paper journal records `polymarket_ws_reset` before new
+books can be used. The simulator and replay both discard the affected prices
+and pending signals while retaining the portfolio. These changes apply to new
+captures. Older recordings cannot recover changes missed during collection.
+
 ### Supervise a paper run on Linux
 
 For a 48-hour trial on a Linux desktop with systemd, prepare a new snapshot

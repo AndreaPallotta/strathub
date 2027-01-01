@@ -418,82 +418,16 @@ pub fn build_clob_ws_subscribe_payload(asset_ids: &[String]) -> String {
     .to_string()
 }
 
-/// Parses a Polymarket CLOB WebSocket text frame (single object or array) into [`FeedEvent`]s.
+mod books;
+mod depth;
+
+/// Parses a single public frame. Only deltas with a preceding snapshot in the
+/// same frame can be reconstructed here. Live readers retain books across frames.
 pub fn parse_clob_ws_message(
     text: &str,
     token_map: &HashMap<String, (String, Outcome)>,
 ) -> Result<Vec<FeedEvent>, FeedError> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("PONG") {
-        return Ok(Vec::new());
-    }
-    let root: Value = serde_json::from_str(trimmed).map_err(|e| FeedError::Json(e.to_string()))?;
-    let items: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![&root],
-        _ => return Ok(Vec::new()),
-    };
-
-    let mut events = Vec::new();
-    for item in items {
-        let Some(event_type) = item.get("event_type").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(asset_id) = item.get("asset_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some((market_id, outcome)) = token_map.get(asset_id) else {
-            continue;
-        };
-        let timestamp_ms = parse_timestamp_value(item.get("timestamp"));
-        match event_type {
-            "book" => {
-                let bids = parse_clob_levels(item.get("bids"))?;
-                let asks = parse_clob_levels(item.get("asks"))?;
-                let book = OrderBook::new(
-                    Venue::Polymarket,
-                    market_id.clone(),
-                    *outcome,
-                    timestamp_ms,
-                    bids,
-                    asks,
-                )?;
-                events.push(FeedEvent::OrderBookSnapshot(book));
-            }
-            "last_trade_price" => {
-                let Some(price_val) = item.get("price") else {
-                    continue;
-                };
-                let price = Price::new(parse_f64_value(price_val)?)?;
-                let size = item
-                    .get("size")
-                    .map(parse_f64_value)
-                    .transpose()?
-                    .unwrap_or(0.0);
-                let taker_side = match item
-                    .get("side")
-                    .and_then(Value::as_str)
-                    .map(str::to_ascii_uppercase)
-                    .as_deref()
-                {
-                    Some("BUY") => Some(OrderSide::Buy),
-                    Some("SELL") => Some(OrderSide::Sell),
-                    _ => None,
-                };
-                events.push(FeedEvent::TradeTick(TradeTick {
-                    venue: Venue::Polymarket,
-                    market_id: market_id.clone(),
-                    outcome: *outcome,
-                    price,
-                    size,
-                    taker_side,
-                    timestamp_ms,
-                }));
-            }
-            _ => {}
-        }
-    }
-    Ok(events)
+    books::StreamBooks::default().parse(text, token_map)
 }
 
 /// Async public REST client for Polymarket Gamma metadata and CLOB market data.
@@ -795,10 +729,18 @@ pub struct PolymarketWsFeed {
     ws_url: String,
     token_map: HashMap<String, (String, Outcome)>,
     buffer: VecDeque<FeedEvent>,
+    books: books::StreamBooks,
+    depth: depth::Samples,
+    snapshots_only: bool,
+    heartbeat: tokio::time::Instant,
+    awaiting_pong: bool,
+    reconnect_internally: bool,
     reconnect_attempt: u32,
 }
 
 impl PolymarketWsFeed {
+    const HEARTBEAT: Duration = Duration::from_secs(10);
+
     pub async fn connect(
         ws_url: &str,
         token_map: HashMap<String, (String, Outcome)>,
@@ -809,8 +751,80 @@ impl PolymarketWsFeed {
             ws_url: ws_url.to_string(),
             token_map,
             buffer: VecDeque::new(),
+            books: books::StreamBooks::default(),
+            depth: depth::Samples::default(),
+            snapshots_only: false,
+            heartbeat: tokio::time::Instant::now() + Self::HEARTBEAT,
+            awaiting_pong: false,
+            reconnect_internally: true,
             reconnect_attempt: 0,
         })
+    }
+
+    /// Give a supervising paper recorder responsibility for logging a gap
+    /// and opening a fresh connection when continuity is lost.
+    /// Legacy runs without a sampling policy use only full snapshots.
+    pub fn supervised(mut self, sample: Option<Duration>) -> Self {
+        self.reconnect_internally = false;
+        self.snapshots_only = sample.is_none();
+        self.depth = depth::Samples::new(sample.unwrap_or_default());
+        self
+    }
+
+    async fn receive(&mut self) -> Result<(), FeedError> {
+        if tokio::time::Instant::now() >= self.heartbeat {
+            if self.awaiting_pong {
+                return Err(FeedError::WebSocket("Polymarket heartbeat expired".into()));
+            }
+            tokio::time::timeout(
+                Self::HEARTBEAT,
+                self.socket.send(Message::Text("PING".into())),
+            )
+            .await
+            .map_err(|_| FeedError::WebSocket("Polymarket heartbeat timed out".into()))?
+            .map_err(|e| FeedError::WebSocket(e.to_string()))?;
+            self.awaiting_pong = true;
+            self.heartbeat = tokio::time::Instant::now() + Self::HEARTBEAT;
+        }
+        let wake = self
+            .depth
+            .deadline()
+            .map_or(self.heartbeat, |due| due.min(self.heartbeat));
+        let Ok(frame) = tokio::time::timeout_at(wake, self.socket.next()).await else {
+            return Ok(());
+        };
+        match frame {
+            Some(Ok(Message::Text(text))) if text.trim().eq_ignore_ascii_case("PONG") => {
+                self.awaiting_pong = false;
+            }
+            Some(Ok(Message::Text(text))) => {
+                let events = if self.snapshots_only {
+                    self.books.snapshots(text.as_str(), &self.token_map)?
+                } else {
+                    self.books.parse(text.as_str(), &self.token_map)?
+                };
+                if !events.is_empty() {
+                    self.reconnect_attempt = 0;
+                    let now = tokio::time::Instant::now();
+                    self.buffer.extend(
+                        events
+                            .into_iter()
+                            .filter_map(|event| self.depth.observe(event, now)),
+                    );
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => self
+                .socket
+                .send(Message::Pong(payload))
+                .await
+                .map_err(|e| FeedError::WebSocket(e.to_string()))?,
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(FeedError::WebSocket("Polymarket stream closed".into()))
+            }
+            Some(Err(e)) => return Err(FeedError::WebSocket(e.to_string())),
+            Some(Ok(_)) => {}
+        }
+        Ok(())
     }
 
     async fn open_socket(
@@ -839,6 +853,8 @@ impl PolymarketWsFeed {
             match Self::open_socket(&self.ws_url, &self.token_map).await {
                 Ok(socket) => {
                     self.socket = socket;
+                    self.heartbeat = tokio::time::Instant::now() + Self::HEARTBEAT;
+                    self.awaiting_pong = false;
                     return;
                 }
                 Err(_) => eprintln!("Polymarket market feed reconnect failed; retrying"),
@@ -858,25 +874,17 @@ impl MarketFeed for PolymarketWsFeed {
             if let Some(evt) = self.buffer.pop_front() {
                 return Ok(Some(evt));
             }
-            match self.socket.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    self.reconnect_attempt = 0;
-                    for evt in parse_clob_ws_message(text.as_str(), &self.token_map)? {
-                        self.buffer.push_back(evt);
-                    }
+            if let Some(event) = self.depth.take_due(tokio::time::Instant::now()) {
+                return Ok(Some(event));
+            }
+            if let Err(error) = self.receive().await {
+                self.books = books::StreamBooks::default();
+                self.depth.clear();
+                if !self.reconnect_internally {
+                    return Err(error);
                 }
-                Some(Ok(Message::Ping(payload))) => {
-                    self.socket
-                        .send(Message::Pong(payload))
-                        .await
-                        .map_err(|e| FeedError::WebSocket(e.to_string()))?;
-                }
-                Some(Ok(Message::Close(_))) | None => self.reconnect().await,
-                Some(Ok(_)) => continue,
-                Some(Err(_)) => {
-                    eprintln!("Polymarket market feed disconnected; reconnecting");
-                    self.reconnect().await;
-                }
+                eprintln!("Polymarket market feed interrupted; reconnecting for fresh snapshots");
+                self.reconnect().await;
             }
         }
     }

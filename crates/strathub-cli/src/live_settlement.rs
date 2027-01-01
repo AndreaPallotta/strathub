@@ -1,14 +1,15 @@
+use crate::shadow_inputs::{FeedInput, FeedMessage};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 use strathub_core::{Outcome, SettlementEvent, Venue};
 use strathub_engine::EngineHandle;
-use strathub_feeds::{FeedError, FeedEvent, KalshiClient, PolymarketClient};
+use strathub_feeds::{FeedEvent, KalshiClient, PolymarketClient};
 use tokio::sync::mpsc;
 
 pub(crate) async fn poll(
     engine: EngineHandle,
     tokens: HashMap<String, (String, Outcome)>,
-    sender: mpsc::Sender<(i64, Result<Option<FeedEvent>, FeedError>)>,
+    sender: mpsc::Sender<FeedMessage>,
 ) {
     let (Ok(kalshi), Ok(polymarket)) = (KalshiClient::new(), PolymarketClient::new()) else {
         eprintln!("Could not initialize public settlement polling");
@@ -58,7 +59,7 @@ pub(crate) async fn poll(
                             winning_outcome,
                             timestamp_ms: now,
                         });
-                        if sender.send((now, Ok(Some(event)))).await.is_err() {
+                        if sender.send((now, FeedInput::Market(event))).await.is_err() {
                             return;
                         }
                         published.insert(key);

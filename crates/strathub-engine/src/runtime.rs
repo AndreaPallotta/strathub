@@ -927,6 +927,29 @@ impl EngineHandle {
         }
     }
 
+    /// Drop executable prices and pending signals after a venue loses book
+    /// continuity. Preserve positions, marks, other venues and game inputs.
+    pub fn invalidate_shadow_venue(&self, venue: Venue, timestamp_ms: i64) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let inner = &mut *inner;
+        inner.latest_books.retain(|(v, _, _), _| *v != venue);
+        inner.execution_books.retain(|(v, _, _), _| *v != venue);
+        for strategy in inner.nfl_strategies.values_mut() {
+            strategy.clear_venue(venue);
+        }
+        let retained: Vec<_> = inner
+            .latest_books
+            .keys()
+            .map(|(v, market, _)| (*v, market.as_str()))
+            .collect();
+        for registration in inner.strategies.values_mut() {
+            registration.strategy.on_market_rotation(&retained);
+        }
+        if inner.feed_watchdog_enabled && inner.update_feed_holds(timestamp_ms) {
+            self.emit_strategy_statuses(inner);
+        }
+    }
+
     /// Retains paper accounting and controls but requires fresh venue quotes before routing.
     pub fn prepare_shadow_restart(&self, timestamp_ms: i64) {
         let mut inner = self.inner.lock().expect("engine mutex poisoned");
@@ -1763,6 +1786,43 @@ impl EngineHandle {
 #[cfg(test)]
 mod routing_gate_tests {
     use super::*;
+
+    #[test]
+    fn losing_a_stream_removes_only_its_executable_depth_and_holds_new_entries() {
+        use strathub_core::{Price, PriceLevel};
+        let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+        engine.start_shadow_session_at(60_000, 1_000);
+        let publish = |venue, now| {
+            let level = |p| PriceLevel::new(Price::new(p).unwrap(), 10.0).unwrap();
+            let book = OrderBook::new(
+                venue,
+                "test",
+                Outcome::Yes,
+                now,
+                vec![level(0.45)],
+                vec![level(0.55)],
+            )
+            .unwrap();
+            engine
+                .process_feed_event_at(FeedEvent::OrderBookSnapshot(book), now)
+                .unwrap();
+        };
+        publish(Venue::Kalshi, 1_100);
+        publish(Venue::Polymarket, 1_101);
+        engine.check_shadow_feed_health_at(1_102);
+        assert!(engine.inner.lock().unwrap().market_feed_hold.is_none());
+        engine.invalidate_shadow_venue(Venue::Polymarket, 1_103);
+        {
+            let inner = engine.inner.lock().unwrap();
+            assert!(inner.market_feed_hold.is_some());
+            for books in [&inner.latest_books, &inner.execution_books] {
+                assert_eq!(books.len(), 1);
+                assert_eq!(books.values().next().unwrap().venue, Venue::Kalshi);
+            }
+        }
+        publish(Venue::Polymarket, 1_104);
+        assert!(engine.inner.lock().unwrap().market_feed_hold.is_none());
+    }
 
     #[test]
     fn kalshi_only_baseball_warmup_does_not_wait_for_a_polymarket_book() {

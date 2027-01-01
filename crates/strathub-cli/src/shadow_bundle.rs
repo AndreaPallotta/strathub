@@ -20,6 +20,7 @@ pub(crate) fn analytics(path: &Path) -> BundleResult<String> {
 }
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const POLYMARKET_RESET: &str = "polymarket_ws_reset";
 type BundleResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,6 +146,8 @@ pub(crate) struct Manifest {
     pub max_quote_age_ms: u64,
     pub slippage_bps: f64,
     pub kalshi_poll_interval_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polymarket_depth_sample_ms: Option<u64>,
     pub markets: Markets,
     #[serde(default)]
     pub sportsbook_prior: bool,
@@ -998,6 +1001,9 @@ fn replay_observed(
                 prior_coverage.quota_exhausted = true;
                 engine.stop_sportsbook_for_quota();
             }
+            Event::Gap { source } if source == POLYMARKET_RESET => {
+                engine.invalidate_shadow_venue(strathub_core::Venue::Polymarket, received_at_ms);
+            }
             Event::Gap { .. } | Event::CollegeDiscovery { .. } => {}
             Event::Control { control } => {
                 // Rejected requests were journaled before applying, too.
@@ -1095,6 +1101,7 @@ mod tests {
             max_quote_age_ms: 5_000,
             slippage_bps: 50.0,
             kalshi_poll_interval_ms: 1_000,
+            polymarket_depth_sample_ms: None,
             sportsbook_prior: true,
             markets: serde_json::from_value(json!({
                 "type": "sports",
@@ -1231,6 +1238,7 @@ mod tests {
             max_quote_age_ms: 5_000,
             slippage_bps: 50.0,
             kalshi_poll_interval_ms: 1_000,
+            polymarket_depth_sample_ms: None,
             sportsbook_prior: false,
             markets: Markets::Manual {
                 kalshi: "kalshi-game".into(),
@@ -1456,6 +1464,7 @@ mod tests {
             max_quote_age_ms: 5_000,
             slippage_bps: 0.0,
             kalshi_poll_interval_ms: 1_000,
+            polymarket_depth_sample_ms: None,
             sportsbook_prior: true,
             markets: serde_json::from_value(serde_json::json!({
                 "type": "sports",

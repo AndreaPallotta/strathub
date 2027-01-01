@@ -432,6 +432,9 @@ enum Command {
         duration_minutes: u64,
         #[arg(long, default_value_t = 1_000)]
         kalshi_poll_interval_ms: u64,
+        /// Batch Polymarket size updates per outcome. Zero keeps every update.
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(..=1000))]
+        polymarket_depth_sample_ms: u64,
         #[arg(long, default_value_t = 10_000.0)]
         initial_cash_usd: f64,
         #[arg(long, default_value_t = 5_000.0)]
@@ -927,6 +930,7 @@ async fn run_shadow(
     sample_sportsbook: Vec<Sport>,
     duration_minutes: u64,
     kalshi_poll_interval_ms: u64,
+    polymarket_depth_sample_ms: u64,
     initial_cash_usd: f64,
     max_exposure_usd: f64,
     max_market_exposure_usd: f64,
@@ -1032,6 +1036,7 @@ async fn run_shadow(
         max_quote_age_ms,
         slippage_bps,
         kalshi_poll_interval_ms,
+        polymarket_depth_sample_ms: Some(polymarket_depth_sample_ms),
         markets,
         sportsbook_prior,
     };
@@ -1181,10 +1186,9 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     };
     let mut active = engine.active_shadow_games();
     let mut inputs = shadow_inputs::ShadowInputs::start(
-        &manifest.markets,
+        &manifest,
         active.clone(),
         engine.clone(),
-        manifest.kalshi_poll_interval_ms,
         sportsbook.as_ref(),
     )?;
     let market_summary = match &manifest.markets {
@@ -1307,8 +1311,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 );
                 if next != active {
                     let updated = shadow_inputs::ShadowInputs::start(
-                        &manifest.markets, next.clone(), engine.clone(),
-                        manifest.kalshi_poll_interval_ms, sportsbook.as_ref(),
+                        &manifest, next.clone(), engine.clone(), sportsbook.as_ref(),
                     )?;
                     bundle.append(now, BundleEvent::MarketsUpdated { pairs: next.clone() })
                         .map_err(|error| error.to_string())?;
@@ -1344,8 +1347,17 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 }
                 bundle.append(received_at_ms, scoreboard).map_err(|e| e.to_string())?;
             }
-            Some((received_at_ms, Ok(Some(event)))) = inputs.feed.recv() => {
+            Some((received_at_ms, input)) = inputs.feed.recv() => {
                 if deadline.elapsed() { break; }
+                let shadow_inputs::FeedInput::Market(event) = input else {
+                    bundle.append(received_at_ms, BundleEvent::Gap {
+                        source: shadow_bundle::POLYMARKET_RESET.into(),
+                    }).map_err(|e| e.to_string())?;
+                    engine.invalidate_shadow_venue(strathub_core::Venue::Polymarket, received_at_ms);
+                    activity.reset_venue(strathub_core::Venue::Polymarket);
+                    eprintln!("Polymarket book continuity lost. Waiting for fresh snapshots.");
+                    continue;
+                };
                 stop_exhausted_sportsbook(&mut sportsbook, &mut bundle, &engine, received_at_ms)?;
                 let source_at_ms = strathub_feeds::event_timestamp_ms(&event);
                 writer.write_event(event.clone()).map_err(|e| e.to_string())?;
@@ -2178,6 +2190,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             polymarket_no_token,
             duration_minutes,
             kalshi_poll_interval_ms,
+            polymarket_depth_sample_ms,
             initial_cash_usd,
             max_exposure_usd,
             max_market_exposure_usd,
@@ -2214,6 +2227,7 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
                 sample_sportsbook,
                 duration_minutes,
                 kalshi_poll_interval_ms,
+                polymarket_depth_sample_ms,
                 initial_cash_usd,
                 max_exposure_usd,
                 max_market_exposure_usd,

@@ -108,6 +108,10 @@ impl RunActivity {
         self.quotes.clear();
     }
 
+    pub fn reset_venue(&mut self, venue: Venue) {
+        self.quotes.remove(&venue);
+    }
+
     pub fn observe_market(&mut self, event: &FeedEvent, reports: &[ExecutionReport]) {
         if let FeedEvent::OrderBookSnapshot(book) = event {
             if book.best_bid().is_some() && book.best_ask().is_some() {

@@ -139,6 +139,9 @@ pub(crate) fn compare(
                 running = new_state;
             }
             Event::MarketsUpdated { .. } => execution_books.clear(),
+            Event::Gap { source } if source == crate::shadow_bundle::POLYMARKET_RESET => {
+                execution_books.retain(|(venue, _, _), _| *venue != Venue::Polymarket);
+            }
             Event::Restart => {
                 execution_books.clear();
                 restart_at_ms = Some(received_at_ms);

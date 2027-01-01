@@ -24,6 +24,7 @@ fn manual_manifest() -> Manifest {
         max_quote_age_ms: 5_000,
         slippage_bps: 50.0,
         kalshi_poll_interval_ms: 1_000,
+        polymarket_depth_sample_ms: None,
         sportsbook_prior: false,
         markets: Markets::Manual {
             kalshi: "kalshi".into(),
@@ -97,6 +98,45 @@ fn record_quote(
         },
     )?;
     Ok(fills)
+}
+
+#[test]
+fn replay_never_matches_a_cross_venue_entry_against_a_disconnected_book() -> BundleResult<()> {
+    let root = std::env::temp_dir().join(format!(
+        "strathub-disconnect-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mut manifest = manual_manifest();
+    let engine = manifest.engine()?;
+    let mut writer = BundleWriter::create(&root.join("paper.ndjson.gz"), &mut manifest)?;
+    assert_eq!(
+        record_quote(&mut writer, &engine, Venue::Polymarket, START + 10)?,
+        0
+    );
+    writer.append(
+        START + 11,
+        Event::Gap {
+            source: POLYMARKET_RESET.into(),
+        },
+    )?;
+    engine.invalidate_shadow_venue(Venue::Polymarket, START + 11);
+    assert_eq!(
+        record_quote(&mut writer, &engine, Venue::Kalshi, START + 20)?,
+        0
+    );
+    let fills = record_quote(&mut writer, &engine, Venue::Polymarket, START + 30)?;
+    assert!(fills > 0);
+    engine.finish_shadow_session_at("completed", START + 60_000);
+    let path = writer.finish(Summary::from_engine(&engine, false, 0, fills)?)?;
+    let result: serde_json::Value = serde_json::from_str(&replay(&path)?)?;
+    assert_eq!(result["verified"], true);
+    let journal = path.join("timeline.jsonl");
+    let without_reset = fs::read_to_string(&journal)?.replace(POLYMARKET_RESET, "legacy_gap");
+    fs::write(&journal, without_reset)?;
+    assert!(replay(&path).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 fn write_open_paper_positions_then_wait(directory: &Path) -> BundleResult<()> {
