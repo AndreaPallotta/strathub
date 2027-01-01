@@ -364,8 +364,12 @@ cargo run -p strathub-cli -- shadow --mode nfl-paper --max-games 12 --duration-m
 The scan compares available NFL game winner books by matchup and kickoff date.
 Shadow refreshes sports discovery every minute, including when no games are available.
 It subscribes within 45 minutes of kickoff and considers games up to four hours
-past kickoff. Games with open positions retain their subscriptions until the
-position is closed or settled. The dashboard shows the ESPN scoreboard
+past kickoff. With NFL In-Game enabled, a selected NFL game keeps its original
+market and YES team until a final score or the end of that window. A temporary
+loss of liquidity leaves scoreboard tracking active. Quote age, depth and
+pricing checks still apply to orders. The game counts toward `--max-games`.
+Games with open positions retain their subscriptions until the position is
+closed or settled, even after a final score. The dashboard shows the ESPN scoreboard
 and a ranked list of paper candidates. The same list is available as JSON at
 `http://127.0.0.1:8765/api/nfl-candidates`.
 

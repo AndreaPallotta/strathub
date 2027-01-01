@@ -195,9 +195,9 @@ impl ShadowSelection {
 fn select_shadow_games(
     mut games: Vec<strathub_feeds::SportsMarketPair>,
     limit: usize,
+    mut leagues: BTreeSet<Sport>,
 ) -> Vec<strathub_feeds::SportsMarketPair> {
     games.sort_by_key(|pair| pair.kickoff_ms);
-    let mut leagues = BTreeSet::new();
     let (first_per_league, other_games): (Vec<_>, Vec<_>) = games
         .into_iter()
         .partition(|pair| leagues.insert(pair.sport));
@@ -1328,6 +1328,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                 let next = rolling_games::select(
                     update, &active, &engine.snapshot().positions, &engine.finished_sports_games(), now,
                     usize::from(rolling.expect("discovery is enabled").max_games),
+                    matches!(manifest.markets, Markets::Sports { in_game: true, .. }),
                 );
                 if next != active {
                     let updated = shadow_inputs::ShadowInputs::start(
@@ -1340,7 +1341,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     activity.reset_quotes();
                     active = next;
                     inputs = updated;
-                    println!("Tracking {} eligible or held games", active.len());
+                    println!("Tracking {} games", active.len());
                 }
                 for mut scan in college_scans {
                     scan.record_subscriptions(&active);
@@ -2968,7 +2969,7 @@ mod tests {
             game(Sport::Nba, "nba-second", 101),
             game(Sport::Nfl, "nfl-first", 200),
         ];
-        let selected = select_shadow_games(games, 2);
+        let selected = select_shadow_games(games, 2, BTreeSet::new());
         let keys: Vec<_> = selected
             .iter()
             .map(|game| game.event_key.as_str())

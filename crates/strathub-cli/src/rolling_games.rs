@@ -119,6 +119,7 @@ pub(crate) fn select(
     finished: &BTreeSet<(Sport, String)>,
     now_ms: i64,
     limit: usize,
+    nfl_in_game: bool,
 ) -> Vec<SportsMarketPair> {
     let mut pairs: Vec<_> = current
         .iter()
@@ -135,6 +136,22 @@ pub(crate) fn select(
         .map(|pair| (pair.sport, pair.event_key.clone()))
         .collect();
     let window = subscription_window(now_ms);
+    // A discovery scan is a point-in-time liquidity check. Losing a quote
+    // must not disconnect the scoreboard, discard a pregame input or change
+    // which team YES represents halfway through an NFL paper experiment.
+    // Held positions stay first, even beyond the ordinary subscription window.
+    if nfl_in_game {
+        for pair in current.iter().filter(|p| p.sport == Sport::Nfl) {
+            let key = (pair.sport, pair.event_key.clone());
+            if pairs.len() < limit
+                && window.contains(&pair.kickoff_ms)
+                && !finished.contains(&key)
+                && keys.insert(key)
+            {
+                pairs.push(pair.clone());
+            }
+        }
+    }
     let mut candidates: Vec<_> = current
         .iter()
         .filter(|pair| update.unavailable.contains(&pair.sport))
@@ -161,9 +178,11 @@ pub(crate) fn select(
         let key = (pair.sport, pair.event_key.clone());
         window.contains(&pair.kickoff_ms) && !finished.contains(&key) && keys.insert(key)
     });
+    let represented = pairs.iter().map(|pair| pair.sport).collect();
     pairs.extend(select_shadow_games(
         candidates,
         limit.saturating_sub(pairs.len()),
+        represented,
     ));
     pairs.sort_by(|a, b| {
         (a.kickoff_ms, a.sport, &a.event_key).cmp(&(b.kickoff_ms, b.sport, &b.event_key))
@@ -214,10 +233,11 @@ mod tests {
             &finished,
             later,
             2,
+            true,
         );
         assert_eq!(active, vec![first, next.clone()]);
         assert_eq!(
-            select(discovery(), &active, &[], &finished, later, 2),
+            select(discovery(), &active, &[], &finished, later, 2, true),
             vec![next.clone()]
         );
         let unavailable = DiscoveryUpdate {
@@ -226,10 +246,79 @@ mod tests {
             college_scans: Vec::new(),
         };
         assert_eq!(
-            select(unavailable, &active, &[], &finished, later, 2),
+            select(unavailable, &active, &[], &finished, later, 2, true),
             vec![next.clone()]
         );
         finished.insert((Sport::Nfl, next.event_key.clone()));
-        assert!(select(discovery(), &active, &[], &finished, later, 2).is_empty());
+        assert!(select(discovery(), &active, &[], &finished, later, 2, true).is_empty());
+    }
+
+    #[test]
+    fn in_game_preserves_the_original_pair_through_quote_loss_and_opposite_listings() {
+        let original = pair("event", 0);
+        let mut opposite = original.clone();
+        opposite.kalshi_market_id = "opposite".into();
+        opposite.kalshi_yes_team = original.away_team.clone();
+        let scan = |eligible| DiscoveryUpdate {
+            eligible,
+            unavailable: BTreeSet::new(),
+            college_scans: Vec::new(),
+        };
+        let active = std::slice::from_ref(&original);
+        let mut finals = BTreeSet::new();
+        for now in [-MINUTE_MS, 5 * MINUTE_MS, 240 * MINUTE_MS] {
+            assert_eq!(
+                select(scan(vec![]), active, &[], &finals, now, 1, true),
+                active
+            );
+            assert_eq!(
+                select(
+                    scan(vec![opposite.clone()]),
+                    active,
+                    &[],
+                    &finals,
+                    now,
+                    1,
+                    true
+                ),
+                active
+            );
+        }
+        assert!(select(scan(vec![]), active, &[], &finals, 0, 1, false).is_empty());
+        assert!(select(
+            scan(vec![]),
+            active,
+            &[],
+            &finals,
+            240 * MINUTE_MS + 1,
+            1,
+            true
+        )
+        .is_empty());
+        finals.insert((Sport::Nfl, original.event_key.clone()));
+        assert!(select(
+            scan(vec![opposite]),
+            active,
+            &[],
+            &finals,
+            10 * MINUTE_MS,
+            1,
+            true
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_retained_nfl_game_uses_one_slot_and_gives_other_leagues_priority() {
+        let active = vec![pair("active", 0)];
+        let mut nba = pair("basketball", 2 * MINUTE_MS);
+        nba.sport = Sport::Nba;
+        let scan = DiscoveryUpdate {
+            eligible: vec![pair("second", MINUTE_MS), nba.clone()],
+            unavailable: BTreeSet::new(),
+            college_scans: Vec::new(),
+        };
+        let selected = select(scan, &active, &[], &BTreeSet::new(), 0, 2, true);
+        assert_eq!(selected, vec![active[0].clone(), nba]);
     }
 }
