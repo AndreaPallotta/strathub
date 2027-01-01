@@ -93,3 +93,64 @@ it('shows unscored research separately from a verified no-trade', () => {
     sportsbook_execution: { ...home.sportsbook_execution, edge_usd: 0.03 } }] })).toThrow(/minimum edge/);
   expect(() => parsePaperReport({ ...report, rows: [{ ...sample, sportsbook_execution: { ...sample.sportsbook_execution, net_pnl_usd: 0 } }] })).toThrow();
 });
+
+describe('NFL midpoint replays', () => {
+  const first = { side: 'buy', outcome: 'yes', venue: 'kalshi', price: 0.17, quantity: 5,
+    market_id: 'K', fee_usd: 0.05, received_at_ms: 1_350 };
+  const baseline = { attempts: 1, fills: 1, fees_usd: 0.05, open_contracts: 0,
+    first_fill: first, net_marked_pnl_usd: -0.9 };
+  const candidate = { attempts: 0, fills: 0, fees_usd: 0, open_contracts: 0,
+    first_fill: null, net_marked_pnl_usd: 0 };
+  const quote = { source_at_ms: 850, received_at_ms: 900, yes_bid: 0.16, yes_ask: 0.18,
+    bid_size: 2, ask_size: 4, home_probability: 0.83 };
+  const game = { game_id: 'game', home_team: 'CIN', away_team: 'BAL', kalshi_yes_team: 'BAL',
+    market_id: 'K', kickoff_ms: 1_000, forecast_at_ms: 1_100, home_won: true, paired: true,
+    score_clock_home_probability: 0.5, midpoint_home_probability: 0.83, pregame_midpoint: quote,
+    score_clock: baseline, with_midpoint: candidate, synchronized_quote_samples: 5, closed_comparison_blockers: [] };
+  const report = { schema_version: 1, experiment: 'nfl_pregame_midpoint', mode: 'paper_research',
+    session_status: 'completed', replay_verified: true, holdout_start_ms: 100,
+    score_clock: baseline, with_midpoint: candidate, games: [game], matched_games: 1, scored_games: 1,
+    score_clock_brier: 0.25, with_midpoint_brier: 0.0289, closed_comparison_blockers: [],
+    session_delta_marked_pnl_usd: 0.9, holdout_delta_closed_pnl_usd: 0.9 };
+
+  it('reconciles marked and closed results and displays both sides of the same game', () => {
+    const parsed = parsePaperReport(report);
+    if (parsed.kind !== 'nfl') throw new Error('wrong report type');
+    expect(parsed.adjustedBrier).toBeCloseTo(0.0289);
+    expect(parsed.rows[0].prior?.midpoint).toBeCloseTo(0.17);
+    expect(parsed.score.first?.fee).toBe(0.05);
+    expect(parsed.market.first).toBeNull();
+    expect(parsed.closed).toBe(0.9);
+  });
+
+  it('keeps incomplete results separate from a closed P&L change', () => {
+    const open = { ...baseline, open_contracts: 5 };
+    const incomplete = { ...report, score_clock: open, scored_games: 0,
+      games: [{ ...game, score_clock: open, home_won: null, closed_comparison_blockers: ['residual_exposure'] }],
+      closed_comparison_blockers: ['no_scored_games'], score_clock_brier: null,
+      with_midpoint_brier: null, holdout_delta_closed_pnl_usd: null };
+    expect(parsePaperReport(incomplete)).toMatchObject({ kind: 'nfl', closed: null, marked: 0.9 });
+    expect(() => parsePaperReport({ ...incomplete, holdout_delta_closed_pnl_usd: 0.9 })).toThrow(/closed NFL/);
+    expect(() => parsePaperReport({ ...report, score_clock: open, games: [{ ...game, score_clock: open }] })).toThrow(/closed NFL/);
+  });
+
+  it('accepts an unmatched replay without imputing a probability or profit difference', () => {
+    const missing = { ...report, with_midpoint: baseline, matched_games: 0, scored_games: 0,
+      games: [{ ...game, with_midpoint: baseline, paired: false, pregame_midpoint: null, midpoint_home_probability: null,
+        closed_comparison_blockers: ['no_eligible_pregame_midpoint'] }],
+      score_clock_brier: null, with_midpoint_brier: null, closed_comparison_blockers: ['no_scored_games'],
+      session_delta_marked_pnl_usd: null, holdout_delta_closed_pnl_usd: null };
+    expect(parsePaperReport(missing)).toMatchObject({ kind: 'nfl', matched: 0, marked: null });
+    expect(() => parsePaperReport({ ...missing, session_delta_marked_pnl_usd: 0 })).toThrow();
+  });
+
+  it('rejects stale or mislabeled evidence and inconsistent totals', () => {
+    for (const change of [{ home_probability: 0.17 }, { received_at_ms: 1_000 }, { bid_size: 0.5 }, { yes_bid: 0.2 }]) {
+      expect(() => parsePaperReport({ ...report, games: [{ ...game, pregame_midpoint: { ...quote, ...change } }] })).toThrow(/midpoint/);
+    }
+    for (const change of [{ scored_games: 0 }, { score_clock_brier: 0.24 }, { score_clock: candidate },
+      { replay_verified: false }, { session_delta_marked_pnl_usd: 0.89 }]) {
+      expect(() => parsePaperReport({ ...report, ...change })).toThrow();
+    }
+  });
+});

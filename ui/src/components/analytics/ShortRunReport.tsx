@@ -225,6 +225,105 @@ function ResearchReport({ report }: { report: Extract<Report, { kind: 'research'
   );
 }
 
+type NflReport = Extract<Report, { kind: 'nfl' }>;
+type NflRow = NflReport['rows'][number];
+const contracts = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+const cents = (n: number) => (n * 100).toLocaleString(undefined, { maximumFractionDigits: 2 }) + '¢';
+const percent = (n: number) => (n * 100).toFixed(1) + '%';
+
+function ReplaySide({ row, adjusted }: { row: NflRow; adjusted: boolean }) {
+  const metrics = adjusted ? row.market : row.score;
+  const { first } = metrics;
+  const team = first?.outcome === 'yes' ? row.yes : row.yes === row.home ? row.away : row.home;
+  const forecast = adjusted ? row.adjusted : row.base;
+  return (
+    <Paper withBorder p="sm" radius="md" style={{ display: 'flex', flexDirection: 'column' }}>
+      <Text size="sm" fw={600}>{adjusted ? 'With pregame price' : 'Score and clock'}</Text>
+      <Group align="baseline" gap="sm">
+        <Text fz="xl" fw={650}>{forecast === null ? 'Unpaired' : row.home + ' ' + percent(forecast)}</Text>
+        {forecast !== null && <Text size="sm" c="dimmed">{row.away} {percent(1 - forecast)}</Text>}
+      </Group>
+      <Text size="sm" mt="xs" fw={500}>
+        {first ? [first.side === 'buy' ? 'Bought' : 'Sold', contracts(first.quantity), team, 'at', cents(first.price)].join(' ')
+          : metrics.attempts ? 'No fills' : 'No orders'}
+      </Text>
+      {first && <Text size="xs" c="dimmed" title={first.ticker}>
+        First fill · {first.venue === 'polymarket' ? 'Polymarket' : 'Kalshi'} · {new Date(first.at).toLocaleTimeString()} · {cents(first.fee)} fee
+      </Text>}
+      <Group justify="space-between" mt="auto" pt="sm" gap="xs">
+        <Text size="sm">Net at last mark</Text><Net amount={metrics.marked} />
+      </Group>
+      <Text size="xs" c="dimmed">
+        {metrics.fills} {metrics.fills === 1 ? 'fill' : 'fills'} · {dollars(metrics.fees)} fees · {contracts(metrics.open)} open
+      </Text>
+    </Paper>
+  );
+}
+
+const reasonText: Record<string, string> = {
+  no_eligible_pregame_midpoint: 'No usable quote before kickoff',
+  no_paired_forecast: 'Missing a matching live forecast',
+  incomplete_game_capture: 'Incomplete game coverage',
+  no_verified_final: 'No verified final score',
+  residual_exposure: 'Open contracts remain',
+  before_holdout: 'Kickoff before cutoff',
+  no_synchronized_live_books: 'No simultaneous live quotes',
+  session_started_before_holdout: 'Recording started before cutoff',
+  incomplete_session: 'Recording ended early',
+};
+
+function NflComparison({ report }: { report: NflReport }) {
+  const extra = report.blockers.filter((reason) => !['incomplete_game_comparison', 'no_scored_games'].includes(reason));
+  return (
+    <Stack gap="md" style={{ fontVariantNumeric: 'tabular-nums' }}>
+      <Group gap="sm"><Title order={3}>NFL in-game replay</Title><Badge variant="light">Paper research</Badge></Group>
+      <Text size="sm" c="dimmed">
+        The same recording ran twice with NFL In-Game alone. Changes show the effect of adding the pregame price.
+        Both runs include fees. The cutoff was {new Date(report.cutoff).toLocaleString()}.
+      </Text>
+      <SimpleGrid cols={{ base: 2, md: 4 }}>
+        <Metric title="Paired games" detail={report.scored + ' with verified finals'}>{report.matched} of {report.rows.length}</Metric>
+        <Metric title="Paper fills" detail="Baseline → with price">{report.score.fills} → {report.market.fills}</Metric>
+        <Metric title="Marked P&L change" tone={color(report.marked)} detail="Includes open positions">
+          {report.marked === null ? 'Unpaired' : dollars(report.marked)}
+        </Metric>
+        <Metric title="Closed P&L change" tone={color(report.closed)} detail="Complete holdout only">
+          {report.closed === null ? 'Unavailable' : dollars(report.closed)}
+        </Metric>
+      </SimpleGrid>
+      {extra.length > 0 && <Alert color="yellow">{extra.map((reason) => reasonText[reason] || label(reason)).join(' · ')}</Alert>}
+      {report.baseBrier !== null && report.adjustedBrier !== null && <Text size="sm">
+        Brier score across paired finals · {report.baseBrier.toFixed(4)} → {report.adjustedBrier.toFixed(4)} · Lower is better.
+      </Text>}
+      {!report.rows.length && <Text c="dimmed">No NFL games were tracked.</Text>}
+      {report.rows.map((row) => (
+        <Paper withBorder p="md" radius="md" key={row.id}>
+          <Group gap="sm" justify="space-between">
+            <Title order={4}>{row.away} at {row.home}</Title>
+            <Badge variant="light" color={row.won === null ? 'gray' : 'teal'}>
+              {row.won === null ? 'Unscored' : (row.won ? row.home : row.away) + ' won'}
+            </Badge>
+          </Group>
+          <Text size="sm" c="dimmed" mt={4}>Kickoff {new Date(row.kickoff).toLocaleString()} · {row.synced.toLocaleString()} synchronized samples</Text>
+          {row.prior && <Text size="sm" mt={4} title={row.ticker}>
+            Kalshi priced {row.yes} at {percent(row.prior.midpoint)} ({cents(row.prior.bid)} bid / {cents(row.prior.ask)} ask)
+            {' '}{((row.kickoff - row.prior.received) / 1000).toFixed(2)}s before kickoff.
+          </Text>}
+          {row.forecast !== null && <Text size="sm" c="dimmed" mt={4}>
+            First forecast for {row.home} at {new Date(row.forecast).toLocaleTimeString()}.
+          </Text>}
+          <SimpleGrid cols={{ base: 1, sm: 2 }} my="sm">
+            <ReplaySide row={row} adjusted={false} />
+            <ReplaySide row={row} adjusted />
+          </SimpleGrid>
+          {!!row.blockers.length && <Text size="sm" c="yellow.4">{row.blockers.map((reason) => reasonText[reason] || label(reason)).join(' · ')}</Text>}
+        </Paper>
+      ))}
+    </Stack>
+  );
+}
+
 export function ShortRunReport({ report }: { report: Report }) {
+  if (report.kind === 'nfl') return <NflComparison report={report} />;
   return report.kind === 'games' ? <GameReport report={report} /> : <ResearchReport report={report} />;
 }

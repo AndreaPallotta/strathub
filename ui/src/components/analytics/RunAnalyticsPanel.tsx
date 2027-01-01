@@ -146,6 +146,7 @@ export function RunAnalyticsPanel() {
           <Text size="sm"><code>review-run</code> · Game results, including interrupted sessions</Text>
           <Text size="sm"><code>review-settlements</code> · Last marks and projected payouts</Text>
           <Text size="sm"><code>compare-sportsbook-research</code> · Pregame forecasts and paper entries</Text>
+          <Text size="sm"><code>compare-nfl-prior</code> · Replay NFL trades with and without a pregame price</Text>
         </Stack>
       </Paper>}
       {loaded && loaded.report.kind !== 'metrics' && <ShortRunReport key={loaded.selection} report={loaded.report} />}

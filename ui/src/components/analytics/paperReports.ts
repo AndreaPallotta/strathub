@@ -163,11 +163,98 @@ function research(data: ObjectValue) {
   return { kind: 'research' as const, rows, leagues, credits, skipped, minimumEdge, verified: count(data.verified_runs) };
 }
 
+function reasons(value: unknown) {
+  requireField(Array.isArray(value));
+  return value.map(text);
+}
+
+function firstFill(value: unknown) {
+  if (value === null) return null;
+  const fill = object(value);
+  const { side, outcome } = fill;
+  const quantity = number(fill.quantity);
+  requireField((side === 'buy' || side === 'sell') && (outcome === 'yes' || outcome === 'no') && quantity > 0);
+  return {
+    side, outcome, quantity, price: probability(fill.price), venue: text(fill.venue),
+    fee: number(fill.fee_usd), at: count(fill.received_at_ms), ticker: text(fill.market_id),
+  };
+}
+
+function replayMetrics(value: unknown) {
+  const record = object(value);
+  const first = firstFill(record.first_fill);
+  const fills = count(record.fills), attempts = count(record.attempts);
+  const open = number(record.open_contracts), fees = number(record.fees_usd);
+  requireField((fills === 0) === (first === null) && open >= 0 && fees >= 0 && attempts >= fills);
+  return { first, fills, attempts, open, fees, marked: number(record.net_marked_pnl_usd) };
+}
+
+function nflComparison(data: ObjectValue) {
+  requireField(data.replay_verified === true && Array.isArray(data.games));
+  const cutoff = count(data.holdout_start_ms);
+  const rows = data.games.map((entry) => {
+    const game = object(entry);
+    const home = text(game.home_team), away = text(game.away_team), yes = text(game.kalshi_yes_team);
+    const kickoff = count(game.kickoff_ms), forecast = optional(game.forecast_at_ms);
+    const base = optional(game.score_clock_home_probability), adjusted = optional(game.midpoint_home_probability);
+    const { paired, home_won: won } = game;
+    const blockers = reasons(game.closed_comparison_blockers);
+    requireField((yes === home || yes === away) && home !== away && (won === null || typeof won === 'boolean')
+      && typeof paired === 'boolean' && paired === (adjusted !== null));
+    if (base !== null) probability(base);
+    if (adjusted !== null) probability(adjusted);
+    let prior = null;
+    if (game.pregame_midpoint !== null) {
+      const raw = object(game.pregame_midpoint);
+      const received = count(raw.received_at_ms), source = count(raw.source_at_ms);
+      const bid = probability(raw.yes_bid), ask = probability(raw.yes_ask);
+      const midpoint = (bid + ask) / 2;
+      requireField(source <= received && received < kickoff && kickoff - source <= 300_000
+        && ask > bid && ask - bid <= 0.10 + 1e-12 && number(raw.bid_size) >= 1 && number(raw.ask_size) >= 1
+        && sameMoney(probability(raw.home_probability), yes === home ? midpoint : 1 - midpoint),
+      'The pregame midpoint has an inconsistent quote, timestamp or team.');
+      prior = { received, bid, ask, midpoint };
+    }
+    requireField(!paired || (prior && kickoff >= cutoff && forecast !== null && forecast >= kickoff && base !== null),
+      'A paired NFL forecast is missing its pregame input or decision time.');
+    const score = replayMetrics(game.score_clock), market = replayMetrics(game.with_midpoint);
+    return { id: text(game.game_id), home, away, yes, kickoff, prior, forecast, base, adjusted, paired, won,
+      blockers, score, market, ticker: text(game.market_id), synced: count(game.synchronized_quote_samples) };
+  });
+  const score = replayMetrics(data.score_clock), market = replayMetrics(data.with_midpoint);
+  const matched = rows.filter((game) => game.paired);
+  const scored = matched.filter((game) => game.won !== null);
+  const blockers = reasons(data.closed_comparison_blockers);
+  const closed = optional(data.holdout_delta_closed_pnl_usd);
+  const marked = optional(data.session_delta_marked_pnl_usd);
+  const status = text(data.session_status);
+  const brier = (key: 'base' | 'adjusted') => scored.length
+    ? scored.reduce((total, row) => total + (Number(row[key]) - Number(row.won)) ** 2, 0) / scored.length : null;
+  const reconciles = (key: 'score' | 'market', totals: typeof score) =>
+    (['fills', 'attempts', 'fees', 'marked', 'open'] as const).every((name) =>
+      sameMoney(rows.reduce((sum, row) => sum + row[key][name], 0), totals[name]));
+  requireField(matched.length === count(data.matched_games) && scored.length === count(data.scored_games)
+    && sameMoney(brier('base'), optional(data.score_clock_brier))
+    && sameMoney(brier('adjusted'), optional(data.with_midpoint_brier))
+    && reconciles('score', score) && reconciles('market', market)
+    && sameMoney(marked, matched.length ? market.marked - score.marked : null),
+  'NFL replay totals or forecasts do not reconcile with the games.');
+  requireField((closed === null) === (blockers.length > 0) && (closed === null || (
+    sameMoney(marked, closed) && scored.length > 0 && scored.length === rows.length && status === 'completed'
+    && rows.every((r) => r.blockers.length === 0 && r.synced > 0 && r.score.open <= 1e-9 && r.market.open <= 1e-9)
+  )), 'A closed NFL result requires complete games and no open positions.');
+  return { kind: 'nfl' as const, rows, status, blockers, closed, marked, matched: matched.length,
+    scored: scored.length, baseBrier: brier('base'), adjustedBrier: brier('adjusted'), score, market, cutoff };
+}
+
 export function parsePaperReport(value: unknown) {
   const data = object(value);
   requireField(data.schema_version === 1,
-    'Choose a version 1 JSON file from analyze-run, review-run, review-settlements or compare-sportsbook-research.');
-  if (data.mode === 'paper_research') return research(data);
+    'Choose a version 1 JSON file from analyze-run, review-run, review-settlements, compare-nfl-prior or compare-sportsbook-research.');
+  if (data.mode === 'paper_research') {
+    if (data.experiment === 'nfl_pregame_midpoint') return nflComparison(data);
+    return research(data);
+  }
   if (Array.isArray(data.by_event)) return gameReport(data);
   requireField(data.mode === 'paper' && data.replay_verified === true && typeof data.run_id === 'string'
     && typeof object(data.execution).attempt_coverage_complete === 'boolean');
