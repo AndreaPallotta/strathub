@@ -375,13 +375,20 @@ pub(crate) fn compare(path: &Path, cutoff: Option<i64>) -> BundleResult<String> 
     if cutoff > manifest.started_at_ms {
         blockers.push("session_started_before_holdout");
     }
+    let brier = |sum: f64| {
+        if scored == 0 {
+            None
+        } else {
+            Some(sum / scored as f64)
+        }
+    };
     Ok(serde_json::to_string_pretty(&json!({
         "schema_version":1, "mode":"paper_research", "experiment":"nfl_pregame_midpoint",
         "run_id":manifest.run_id, "replay_verified":true, "session_status":expected.status,
         "scope":"isolated_nfl_in_game_on_recorded_subscriptions_and_outcomes",
         "holdout_start_ms":cutoff, "matched_games":matched, "scored_games":scored,
-        "score_clock_brier":(scored > 0).then(|| base_error / scored as f64),
-        "with_midpoint_brier":(scored > 0).then(|| variant_error / scored as f64),
+        "score_clock_brier":brier(base_error),
+        "with_midpoint_brier":brier(variant_error),
         "score_clock":baseline, "with_midpoint":candidate,
         "session_delta_marked_pnl_usd":(matched > 0).then_some(delta),
         "holdout_delta_closed_pnl_usd":blockers.is_empty().then_some(delta),
