@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
 import { Alert, Button, FileButton, Group, Paper, SimpleGrid, Stack, Table, Text, Title } from '@mantine/core';
+import { object, parsePaperReport, type PaperReport } from './paperReports';
+import { ShortRunReport } from './ShortRunReport';
 
 type Format = 'money' | 'percent' | 'count' | 'milliseconds' | 'cents';
 type Metric = readonly [key: string, label: string, format: Format];
@@ -29,10 +31,6 @@ const execution: Metric[] = [
   ['mean_quote_age_ms', 'Mean quote age', 'milliseconds'],
   ['mean_local_processing_ms', 'Mean local processing', 'milliseconds'],
 ];
-
-function object(value: unknown): Value {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Value : {};
-}
 
 const usd = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
 const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 2 });
@@ -81,7 +79,8 @@ function exposureRows(value: unknown, kind: 'market' | 'event' | 'strategy') {
 }
 
 export function RunAnalyticsPanel() {
-  const [report, setReport] = useState<Value | null>(null);
+  const [loaded, setLoaded] = useState<{ report: PaperReport; selection: number } | null>(null);
+  const report = loaded?.report.kind === 'metrics' ? loaded.report.data : null;
   const [error, setError] = useState('');
   const latestSelection = useRef(0);
 
@@ -89,19 +88,13 @@ export function RunAnalyticsPanel() {
     if (!file) return;
     const selection = ++latestSelection.current;
     try {
-      const parsed = object(JSON.parse(await file.text()));
-      if (parsed.schema_version !== 1 || parsed.mode !== 'paper' || parsed.replay_verified !== true
-        || typeof parsed.run_id !== 'string'
-        || typeof object(parsed.performance).net_pnl_usd !== 'number'
-        || typeof object(parsed.risk).deployed_usd !== 'number'
-        || typeof object(parsed.execution).attempt_coverage_complete !== 'boolean') {
-        throw new Error('Choose a version 1 paper metrics JSON file exported by analyze-run.');
-      }
+      const parsed = parsePaperReport(JSON.parse(await file.text()));
       if (selection !== latestSelection.current) return;
-      setReport(parsed);
+      setLoaded({ report: parsed, selection });
       setError('');
     } catch (problem) {
       if (selection !== latestSelection.current) return;
+      setLoaded(null);
       setError(problem instanceof SyntaxError
         ? 'The selected file is not valid JSON.'
         : problem instanceof Error ? problem.message : 'Unable to read the selected file.');
@@ -121,7 +114,17 @@ export function RunAnalyticsPanel() {
         </FileButton>
       </Group>
       {error && <Alert color="red" role="alert">{error}</Alert>}
-      {!report && <Text c="dimmed">Open a JSON report produced by <code>strathub analyze-run</code>.</Text>}
+      {!loaded && <Paper withBorder p="lg" radius="md">
+        <Stack gap="xs">
+          <Title order={3}>Review a paper session</Title>
+          <Text c="dimmed">Open a local JSON report. Your file stays in this browser.</Text>
+          <Text size="sm"><code>analyze-run</code> · Performance, risk and execution</Text>
+          <Text size="sm"><code>review-run</code> · Game results, including interrupted sessions</Text>
+          <Text size="sm"><code>review-settlements</code> · Last marks and projected payouts</Text>
+          <Text size="sm"><code>compare-sportsbook-research</code> · Pregame forecasts and paper entries</Text>
+        </Stack>
+      </Paper>}
+      {loaded && loaded.report.kind !== 'metrics' && <ShortRunReport key={loaded.selection} report={loaded.report} />}
       {report && (
         <>
           <Text size="sm" c="dimmed">
