@@ -10,14 +10,81 @@ Run `cargo run -p strathub-cli -- benchmark-nfl-model observations.json` to
 fit a logistic adjustment to the score-and-clock baseline. It uses pregame
 strength, possession, field position, down and distance, and timeouts. A
 chronological split by kickoff keeps every observation of a game in one split.
-The training split excludes games whose observed completion falls on or after
-the cutoff. Recorded bundles include the completion timestamp. Legacy
-observations without it are identified as having unverified training label
-timing, and games with late observations are still excluded.
+The training split excludes games whose outcome was observed or first bounded
+on or after the cutoff. Recorded bundles include the observed completion
+timestamp. An archived season can supply an upper bound on label availability.
+Legacy observations lacking both are flagged for unverified training label
+timing. Games with late observations are still excluded.
 The report compares game-weighted Brier scores on identical holdout rows.
 It fits a second play-context model with the pregame input omitted to measure
 the prior's incremental contribution. It also includes an optional matched
 comparison to nflfastR.
+
+## Reproduce a historical benchmark
+
+Save the [nflverse play-by-play release](https://github.com/nflverse/nflverse-data/releases/tag/pbp)
+metadata and compressed CSVs together. This example uses a December 18, 2026
+UTC cutoff. New releases can replace the assets under the same names. Retain
+the original metadata and files to repeat a result.
+
+```bash
+set -eo pipefail
+umask 077
+work=$(mktemp -d data/shadow/nfl-benchmark.XXXXXXXX)
+gh api repos/nflverse/nflverse-data/releases/tags/pbp > "$work/release.json"
+for year in 2024 2025 2026; do
+  gh release download pbp --repo nflverse/nflverse-data \
+    --pattern "play_by_play_$year.csv.gz" --dir "$work"
+done
+python3 scripts/import-nflverse.py --release "$work/release.json" \
+  --holdout-start-ms 1797552000000 "$work"/play_by_play_*.csv.gz > "$work/observations.json"
+cargo run -p strathub-cli -- benchmark-nfl-model "$work/observations.json" > "$work/benchmark.json"
+```
+
+The importer runs offline. It checks the release identity, file length and
+SHA-256 against the supplied metadata, then reads non-deleted regular-season
+run and pass plays in regulation. It requires an opening kickoff, an end marker
+and a non-tie final score. The [pre-play score](https://github.com/nflverse/nflfastR/blob/master/R/helper_add_nflscrapr_mutations.R)
+comes from the possession and defense scores. The reference uses `home_wp`
+only when it agrees with the home-oriented possession probability. The
+published reference model's training cutoff is unknown.
+
+The play timestamp is a historical event clock. It cannot establish when
+a live feed delivered the information. The 2024 end markers lack timestamps,
+so the importer records the later of release publication and file update as
+`label_available_by_ms`. It never substitutes that value for a game's final
+whistle. Only archives available strictly before the cutoff contribute training
+games. If refreshed assets are too recent, use a saved release or set a new
+cutoff and capture later games. The report records the digests, exclusions,
+row counts, calibration by probability range and per-game paired uncertainty.
+
+To train from archived seasons and evaluate only on recorded games, pass
+`--paper-holdout observations-from-export.json` to the importer with the
+same cutoff used in `export-nfl-model`. The paper rows replace the historical
+holdout. The importer supplies no pregame strength for historical training.
+With zero training priors the model cannot learn a price coefficient. Use
+the separate price replay below to measure its effect.
+
+### December 2026 historical check
+
+The December 17 uploads for 2024 and 2025 (asset IDs 896858927 and 896856941)
+provided 65,659 plays from 543 games. The December 31 file for 2026
+(977275708) supplied 3,782 evaluation plays from 31 later games. Another 207
+games lacked a sufficiently early release for training. Three tied games were
+excluded across the three seasons.
+
+| Forecast | Game-weighted holdout Brier |
+| --- | ---: |
+| Score and clock | 0.18533 |
+| Fitted play context | 0.18386 |
+| Published nflfastR reference | 0.18234 |
+
+The paired change for play context was −0.00147, with an approximate 95%
+interval from −0.00799 to +0.00504. The interval includes zero. The
+game-weighted calibration error across ten equal probability ranges rose
+from 7.74 to 9.37 percentage points with play context. Some ranges contain
+few distinct games. This historical comparison contains no executable prices
+or trading results.
 
 To export input rows from completed paper recordings, repeat `--bundle` for
 each verified run and supply the frozen holdout cutoff as Unix milliseconds:

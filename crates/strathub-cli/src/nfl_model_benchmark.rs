@@ -21,6 +21,8 @@ const WIDTH: usize = 6;
 #[derive(Deserialize, Serialize)]
 struct Input {
     holdout_start_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_import: Option<serde_json::Value>,
     rows: Vec<Observation>,
 }
 
@@ -32,6 +34,10 @@ struct Observation {
     decision_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_at_ms: Option<i64>,
+    // A digest-matched historical archive gives an upper bound for knowing
+    // the outcome. This is distinct from a live observation of the final.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label_available_by_ms: Option<i64>,
     home_won: bool,
     home_score_margin: i16,
     game_seconds_remaining: u16,
@@ -66,6 +72,10 @@ struct Play {
 }
 
 impl Observation {
+    fn label_time(&self) -> Option<i64> {
+        self.label_available_by_ms.or(self.completed_at_ms)
+    }
+
     fn baseline(&self) -> f64 {
         let time = (f64::from(self.game_seconds_remaining) / 3_600.0).sqrt();
         f64::from(self.home_score_margin) / (3.0 + 6.0 * time)
@@ -98,6 +108,12 @@ impl Observation {
             && self
                 .completed_at_ms
                 .is_none_or(|completed| self.decision_at_ms < completed)
+            && self.label_available_by_ms.is_none_or(|available| {
+                self.decision_at_ms < available
+                    && self
+                        .completed_at_ms
+                        .is_none_or(|completed| completed <= available)
+            })
             && self.game_seconds_remaining <= 3_600
             && self.play.as_ref().is_none_or(|play| {
                 (1..=4).contains(&play.down)
@@ -139,19 +155,21 @@ fn score(row: &Observation, weights: &[f64; WIDTH], features: &[f64; WIDTH]) -> 
 }
 
 fn fit(games: &BTreeMap<&str, Vec<&Observation>>, include_pregame: bool) -> [f64; WIDTH] {
+    let samples: Vec<_> = games
+        .values()
+        .flat_map(|rows| {
+            let weight = 1.0 / (games.len() * rows.len()) as f64;
+            rows.iter()
+                .filter_map(move |row| Some((*row, row.features(include_pregame)?, weight)))
+        })
+        .collect();
     let mut weights = [0.0; WIDTH];
     for _ in 0..600 {
         let mut gradient = [0.0; WIDTH];
-        for rows in games.values() {
-            let weight = 1.0 / (games.len() * rows.len()) as f64;
-            for row in rows {
-                let Some(features) = row.features(include_pregame) else {
-                    continue;
-                };
-                let error = score(row, &weights, &features) - f64::from(row.home_won);
-                for (g, x) in gradient.iter_mut().zip(features) {
-                    *g += weight * error * x;
-                }
+        for &(row, features, weight) in &samples {
+            let error = score(row, &weights, &features) - f64::from(row.home_won);
+            for (g, x) in gradient.iter_mut().zip(features) {
+                *g += weight * error * x;
             }
         }
         for (w, g) in weights.iter_mut().zip(gradient) {
@@ -177,6 +195,58 @@ fn mean_game_brier(
             .sum::<f64>()
             / games.len() as f64
     })
+}
+
+/// Give each game one unit of total weight, just as in the Brier comparison.
+/// Show the number of distinct games behind each bin to expose sparse buckets.
+fn calibration(
+    games: &BTreeMap<&str, Vec<&Observation>>,
+    forecast: impl Fn(&Observation) -> f64,
+) -> serde_json::Value {
+    #[derive(Default, Clone, Copy)]
+    struct Bin {
+        games: usize,
+        observations: usize,
+        weight: f64,
+        predicted: f64,
+        wins: f64,
+    }
+    let mut bins = [Bin::default(); 10];
+    for rows in games.values() {
+        let mut seen = [false; 10];
+        let weight = 1.0 / rows.len() as f64;
+        for row in rows {
+            let p = forecast(row);
+            let i = ((p * 10.0) as usize).min(9);
+            let bin = &mut bins[i];
+            bin.games += usize::from(!seen[i]);
+            seen[i] = true;
+            bin.observations += 1;
+            bin.weight += weight;
+            bin.predicted += p * weight;
+            bin.wins += f64::from(row.home_won) * weight;
+        }
+    }
+    let absolute_error = bins
+        .iter()
+        .map(|bin| (bin.predicted - bin.wins).abs())
+        .sum::<f64>()
+        / games.len() as f64;
+    let buckets: Vec<_> = bins
+        .into_iter()
+        .enumerate()
+        .filter(|(_, bin)| bin.observations > 0)
+        .map(|(i, bin)| {
+            serde_json::json!({
+                "from": i as f64 / 10.0, "to": (i+1) as f64 / 10.0,
+                "games": bin.games, "observations": bin.observations,
+                "share_of_weight": bin.weight / games.len() as f64,
+                "mean_home_probability": bin.predicted / bin.weight,
+                "home_win_rate": bin.wins / bin.weight,
+            })
+        })
+        .collect();
+    serde_json::json!({"expected_calibration_error":absolute_error,"bins":buckets})
 }
 
 fn paired_brier_delta(
@@ -229,7 +299,12 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             )
             .into());
         }
-        let label = (row.kickoff_ms, row.home_won, row.completed_at_ms);
+        let label = (
+            row.kickoff_ms,
+            row.home_won,
+            row.completed_at_ms,
+            row.label_available_by_ms,
+        );
         if labels
             .insert(row.game_id.as_str(), label)
             .is_some_and(|previous| previous != label)
@@ -237,7 +312,7 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             return Err(format!("inconsistent kickoff or outcome for {}", row.game_id).into());
         }
         if row.kickoff_ms < input.holdout_start_ms
-            && row.completed_at_ms.unwrap_or(row.decision_at_ms) >= input.holdout_start_ms
+            && row.label_time().unwrap_or(row.decision_at_ms) >= input.holdout_start_ms
         {
             crossing_cutoff.insert(row.game_id.as_str());
         }
@@ -266,7 +341,18 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
         );
     }
     let weights = fit(&train, true);
-    let context_only_weights = fit(&train, false);
+    let train_with_prior = train
+        .values()
+        .filter(|rows| {
+            rows.iter()
+                .any(|row| row.pregame_home_probability.is_some())
+        })
+        .count();
+    let context_only_weights = if train_with_prior == 0 {
+        weights
+    } else {
+        fit(&train, false)
+    };
     let predict = |row: &Observation, weights: &[f64; WIDTH], include_pregame| {
         score(
             row,
@@ -283,9 +369,15 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
         "model": "score_clock_with_fitted_play_context",
         "holdout_start_ms": input.holdout_start_ms,
         "train_games": train.len(), "holdout_games": holdout.len(),
+        "train_rows": train.values().map(Vec::len).sum::<usize>(),
+        "holdout_rows": holdout.values().map(Vec::len).sum::<usize>(),
+        "historical_import": input.historical_import,
+        "training_games_with_pregame_prior": train_with_prior,
         "pre_holdout_games_excluded_for_label_timing": crossing_cutoff.len(),
         "training_games_without_completion_time": train_games_without_completion_time,
-        "training_label_timing_verified": train_games_without_completion_time == 0,
+        "training_games_with_release_bound": train.values().filter(|rows| rows[0].label_available_by_ms.is_some()).count(),
+        "training_label_timing_verified": train.values().all(|rows| rows[0].label_time().is_some()),
+        "latest_training_label_bound_ms": train.values().filter_map(|rows| rows[0].label_time()).max(),
         "rows_without_context": missing_context,
         "holdout_games_with_pregame_prior": holdout.values().filter(|rows| {
             rows.iter().any(|row| row.pregame_home_probability.is_some())
@@ -298,6 +390,10 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
             "play_context_without_pregame": mean_game_brier(&holdout, context_only),
         },
         "paired_holdout_brier_delta": paired_brier_delta(&holdout, baseline, model),
+        "holdout_game_weighted_calibration": {
+            "score_clock": calibration(&holdout, baseline),
+            "play_context": calibration(&holdout, model),
+        },
         "matched_nflfastr_comparison": {
             "games": reference.len(),
             "score_clock": mean_game_brier(&reference, baseline),
@@ -429,6 +525,7 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
     }
     let mut output = serde_json::to_value(Input {
         holdout_start_ms,
+        historical_import: None,
         rows,
     })?;
     output["capture_evidence"] = serde_json::json!({
@@ -510,6 +607,7 @@ fn recorded_observation(
         observed_at_ms: state.observed_at_ms,
         decision_at_ms: now,
         completed_at_ms: None,
+        label_available_by_ms: None,
         home_won,
         home_score_margin: i16::try_from(score_margin).ok()?,
         game_seconds_remaining: seconds,
@@ -521,7 +619,7 @@ fn recorded_observation(
 }
 
 pub(crate) fn benchmark(path: &Path) -> BenchmarkResult<String> {
-    let input = serde_json::from_reader(std::fs::File::open(path)?)?;
+    let input = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
     Ok(serde_json::to_string_pretty(&evaluate(&input)?)?)
 }
 
@@ -555,6 +653,42 @@ mod tests {
         assert_eq!(report["holdout_games"], 1);
         assert_eq!(report["pre_holdout_games_excluded_for_label_timing"], 2);
         assert_eq!(report["training_label_timing_verified"], true);
+    }
+
+    #[test]
+    fn release_bound_is_never_treated_as_an_exact_final_time() {
+        let row = |id, start, known_by, won| {
+            serde_json::json!({
+                "game_id":id,"kickoff_ms":start,"decision_at_ms":start+1,
+                "observed_at_ms":start+1,"label_available_by_ms":known_by,"home_won":won,
+                "home_score_margin":0,"game_seconds_remaining":1200,
+                "play":{"home_has_possession":true,"yards_to_end_zone":25,"down":2,
+                    "yards_to_go":5,"home_timeouts":3,"away_timeouts":2}
+            })
+        };
+        let mut input: Input = serde_json::from_value(serde_json::json!({
+            "holdout_start_ms":500,
+            "rows":[row("early",100,490,true),row("late",200,500,true),
+                row("test",600,700,false),row("test",600,700,false),row("other",650,750,true)]
+        }))
+        .unwrap();
+        let report = evaluate(&input).unwrap();
+        assert_eq!(report["train_games"], 1);
+        assert_eq!(report["training_games_with_release_bound"], 1);
+        assert_eq!(report["training_games_without_completion_time"], 1);
+        assert_eq!(report["training_label_timing_verified"], true);
+        assert_eq!(report["pre_holdout_games_excluded_for_label_timing"], 1);
+        let calibration = &report["holdout_game_weighted_calibration"]["score_clock"];
+        assert_eq!(calibration["expected_calibration_error"], 0.0);
+        let bucket = &calibration["bins"][0];
+        assert_eq!(bucket["observations"], 3);
+        assert_eq!(bucket["games"], 2);
+        assert_eq!(bucket["home_win_rate"], 0.5);
+        input.rows[0].completed_at_ms = Some(491);
+        assert!(evaluate(&input).is_err());
+        input.rows[0].completed_at_ms = None;
+        input.rows[0].label_available_by_ms = Some(100);
+        assert!(evaluate(&input).is_err());
     }
 
     #[test]
