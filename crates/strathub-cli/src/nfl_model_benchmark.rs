@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use strathub_engine::sports::PregameMidpoint;
+use strathub_engine::sports::{NflPlayInput as Play, PregameMidpoint};
 use strathub_feeds::{
     game_state::{GameState, GameStatus},
     sportsbook::SportsbookQuote,
@@ -61,16 +61,6 @@ enum PregameSource {
     KalshiMidpoint,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Play {
-    home_has_possession: bool,
-    yards_to_end_zone: u8,
-    down: u8,
-    yards_to_go: u8,
-    home_timeouts: u8,
-    away_timeouts: u8,
-}
-
 impl Observation {
     fn label_time(&self) -> Option<i64> {
         self.label_available_by_ms.or(self.completed_at_ms)
@@ -83,7 +73,6 @@ impl Observation {
 
     fn features(&self, include_pregame: bool) -> Option<[f64; WIDTH]> {
         let p = self.play.as_ref()?;
-        let side = if p.home_has_possession { 1.0 } else { -1.0 };
         let prior = self
             .pregame_home_probability
             .filter(|_| include_pregame)
@@ -91,14 +80,7 @@ impl Observation {
                 let prob = prior.probability.clamp(0.01, 0.99);
                 (prob / (1.0 - prob)).ln()
             });
-        Some([
-            1.0,
-            prior * (f64::from(self.game_seconds_remaining) / 3_600.0).sqrt(),
-            side,
-            side * (0.5 - f64::from(p.yards_to_end_zone) / 100.0),
-            side * ((4.0 - f64::from(p.down)) / 3.0 - f64::from(p.yards_to_go.min(30)) / 30.0),
-            (f64::from(p.home_timeouts) - f64::from(p.away_timeouts)) / 3.0,
-        ])
+        Some(p.features(prior * (f64::from(self.game_seconds_remaining) / 3_600.0).sqrt()))
     }
 
     fn validate(&self) -> bool {
@@ -115,13 +97,7 @@ impl Observation {
                         .is_none_or(|completed| completed <= available)
             })
             && self.game_seconds_remaining <= 3_600
-            && self.play.as_ref().is_none_or(|play| {
-                (1..=4).contains(&play.down)
-                    && play.yards_to_end_zone <= 100
-                    && play.yards_to_go <= 100
-                    && play.home_timeouts <= 3
-                    && play.away_timeouts <= 3
-            })
+            && self.play.as_ref().is_none_or(Play::valid)
             && [
                 &self.pregame_home_probability,
                 &self.nflfastr_home_probability,
@@ -382,7 +358,8 @@ fn evaluate(input: &Input) -> BenchmarkResult<serde_json::Value> {
         "holdout_games_with_pregame_prior": holdout.values().filter(|rows| {
             rows.iter().any(|row| row.pregame_home_probability.is_some())
         }).count(),
-        "feature_order": ["intercept","decayed_pregame_log_odds","possession","field_position","down_and_distance","timeouts"],
+        "feature_order": Play::FEATURES,
+        "context_only_weights": context_only_weights,
         "weights": weights,
         "holdout_game_weighted_brier": {
             "score_clock": mean_game_brier(&holdout, baseline),
@@ -583,23 +560,7 @@ fn recorded_observation(
     if seconds == 0 {
         return None;
     }
-    let play = state.nfl_situation.as_ref().and_then(|situation| {
-        let home_has_possession = if situation.possession_team == state.home_team {
-            true
-        } else if situation.possession_team == state.away_team {
-            false
-        } else {
-            return None;
-        };
-        Some(Play {
-            home_has_possession,
-            yards_to_end_zone: situation.yards_to_end_zone?,
-            down: situation.down?,
-            yards_to_go: situation.yards_to_go?,
-            home_timeouts: situation.home_timeouts?,
-            away_timeouts: situation.away_timeouts?,
-        })
-    });
+    let play = Play::from_state(state);
     let score_margin = i32::from(state.home_score?) - i32::from(state.away_score?);
     let row = Observation {
         game_id: game_id.into(),

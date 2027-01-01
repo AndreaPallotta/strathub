@@ -64,6 +64,77 @@ fn market(time: i64, venue: Venue) -> Entry {
     }
 }
 
+fn play(time: i64) -> Entry {
+    let mut entry = score(time, "in_progress");
+    if let Event::GameStates { states, .. } = &mut entry.event {
+        states[0].nfl_situation = Some(
+            serde_json::from_value(json!({
+                "possession_team":"BUF", "yards_to_end_zone":30, "down":2, "yards_to_go":4,
+                "home_timeouts":2,"away_timeouts":1
+            }))
+            .unwrap(),
+        );
+    }
+    entry
+}
+
+fn model() -> ContextBenchmark {
+    serde_json::from_value(json!({
+        "schema_version":1, "model":"score_clock_with_fitted_play_context",
+        "feature_order":NflPlayInput::FEATURES, "train_games":10, "train_rows":100,
+        "training_label_timing_verified":true, "latest_training_label_bound_ms":100,
+        "holdout_start_ms":101, "context_only_weights":[0.0,0.0,1.6,0.0,0.0,0.0]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn context_requires_compatible_weights_and_prior_training_labels() {
+    let mut m = model();
+    m.validate(START, 101).unwrap();
+    assert!(m.validate(START, 100).is_err());
+    assert!(m.validate(100, 101).is_err());
+    m.latest_training_label_bound_ms = 101;
+    assert!(m.validate(START, 101).is_err());
+    m.latest_training_label_bound_ms = 99;
+    m.training_label_timing_verified = false;
+    assert!(m.validate(START, 101).is_err());
+    m.training_label_timing_verified = true;
+    m.context_only_weights[1] = 0.2;
+    assert!(m.validate(START, 101).is_err());
+    m.context_only_weights[1] = 0.0;
+    m.feature_order.swap(2, 3);
+    assert!(m.validate(START, 101).is_err());
+}
+
+#[test]
+fn an_incomplete_update_clears_the_previous_play_signal() -> BundleResult<()> {
+    let engine = manifest().engine()?;
+    for (entry, complete) in [
+        (play(START), true),
+        (score(START + 2, "in_progress"), false),
+    ] {
+        let Event::GameStates { keys, states } = entry.event else {
+            unreachable!()
+        };
+        let now = entry.received_at_ms;
+        engine.update_game_states(&keys, &states);
+        assert_eq!(engine.nfl_in_game_home_forecasts(now, &keys)[0].1, 0.5);
+        let inputs = engine.replay_nfl_context(&keys, now, Some(&model().context_only_weights));
+        assert_eq!(inputs.contains_key("game"), complete);
+        let forecast = engine.nfl_in_game_home_forecasts(now, &keys)[0].1;
+        if complete {
+            assert!(forecast > 0.8);
+        } else {
+            assert_eq!(forecast, 0.5);
+        }
+        assert!(engine
+            .nfl_in_game_home_forecasts_with_sportsbook_prior(now, &keys)
+            .is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn schedule_must_be_current_unique_and_never_have_gone_live() {
     let mut tracker = PregameBooks::new(&manifest());
@@ -124,6 +195,7 @@ fn paired_settled_replay_uses_same_execution_delay_fees_and_home_orientation() -
         score(START - 1_000, "scheduled"),
         market(START - 500, Venue::Kalshi),
         score(START, "in_progress"),
+        play(START + 1),
         market(START + 10, Venue::Kalshi),
         market(START + 20, Venue::Polymarket),
         market(START + 259, Venue::Kalshi),
@@ -176,6 +248,28 @@ fn paired_settled_replay_uses_same_execution_delay_fees_and_home_orientation() -
     assert_eq!(
         export["rows"][0]["pregame_home_probability"]["probability"],
         report["games"][0]["pregame_midpoint"]["home_probability"]
+    );
+    let benchmark = temp.join("context.json");
+    std::fs::write(&benchmark, serde_json::to_string(&model())?)?;
+    let context: Value = serde_json::from_str(&compare_context(&path, &benchmark, false, None)?)?;
+    assert_eq!(context["games"][0]["play_coverage"]["fresh_updates"], 2);
+    assert_eq!(
+        context["games"][0]["play_coverage"]["complete_play_updates"],
+        1
+    );
+    assert_eq!(context["games"][0]["forecast_at_ms"], START + 1);
+    assert_eq!(context["games"][0]["first_play_input"]["down"], 2);
+    assert_eq!(context["score_clock"]["fills"], 1);
+    assert_eq!(context["with_play_context"]["fills"], 0);
+    assert_eq!(
+        context["holdout_delta_closed_pnl_usd"],
+        report["holdout_delta_closed_pnl_usd"]
+    );
+    let shared: Value = serde_json::from_str(&compare_context(&path, &benchmark, true, None)?)?;
+    assert_eq!(shared["with_midpoint"], report["with_midpoint"]);
+    assert_eq!(
+        shared["games"][0]["midpoint_home_probability"],
+        report["games"][0]["midpoint_home_probability"]
     );
     std::fs::remove_dir_all(temp)?;
     Ok(())

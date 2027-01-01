@@ -618,6 +618,45 @@ impl EngineHandle {
             .collect()
     }
 
+    /// Inspect fresh context at an offline replay decision. Supplying the
+    /// context-only coefficients applies them to this scoreboard update alone.
+    pub fn replay_nfl_context(
+        &self,
+        updated_keys: &[String],
+        now_ms: i64,
+        weights: Option<&[f64; 6]>,
+    ) -> BTreeMap<String, crate::sports::NflPlayInput> {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        let mut result = BTreeMap::new();
+        for game in inner.tracked_games.iter_mut().filter(|game| {
+            game.pair.sport == Sport::Nfl && updated_keys.contains(&game.pair.event_key)
+        }) {
+            game.replay_play_logit = None;
+            let Some(state) = &game.state else {
+                continue;
+            };
+            if state.observed_at_ms < game.pair.kickoff_ms
+                || state.clock_seconds.is_none_or(|clock| clock > 900)
+                || crate::nfl_fair::in_game_home_probability(game, now_ms).is_none()
+            {
+                continue;
+            }
+            let Some(play) = crate::sports::NflPlayInput::from_state(state) else {
+                continue;
+            };
+            if let Some(weights) = weights {
+                let offset = weights
+                    .iter()
+                    .zip(play.features(0.0))
+                    .map(|(w, x)| w * x)
+                    .sum::<f64>();
+                game.replay_play_logit = offset.is_finite().then_some(offset);
+            }
+            result.insert(game.pair.event_key.clone(), play);
+        }
+        result
+    }
+
     /// Reports the current in-game model forecasts on the caller's receipt clock.
     pub fn nfl_in_game_home_forecasts(
         &self,
@@ -985,6 +1024,7 @@ impl EngineHandle {
         inner.execution_books.clear();
         for game in &mut inner.tracked_games {
             game.state = None;
+            game.replay_play_logit = None;
             game.mapping = "waiting for scoreboard after restart";
             game.sportsbook_quote = None;
         }

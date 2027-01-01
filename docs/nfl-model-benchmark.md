@@ -156,6 +156,34 @@ settlement stays missing. Discovery, operator controls and available
 settlements follow the original timeline even if one strategy trades less.
 These conditional replays cannot qualify a strategy for funded routing.
 
+## Replay fitted play context against recorded prices
+
+Use a benchmark report with training outcomes bounded strictly before the
+holdout. Its cutoff must precede or equal the start of the paper capture.
+
+```sh
+strathub compare-nfl-context game.bundle --benchmark benchmark.json > context.json
+strathub compare-nfl-context game.bundle --benchmark benchmark.json \
+  --pregame-midpoint > context-with-price.json
+```
+
+The first command compares score and clock with the same model plus the
+fitted play adjustment. The second puts the same pregame Kalshi midpoint
+on both sides. Both commands use only the benchmark's `context_only_weights`,
+which were fitted with the price feature omitted. No model file is read by
+the shadow or order-routing commands. Keep the benchmark and its source
+inputs together so the fit can be reproduced.
+
+The first fresh observation with complete play context supplies the paired
+forecast. Each subsequent scoreboard update recomputes the adjustment.
+Incomplete inputs revert to the baseline for that decision. The coverage
+counts measure updates, which may repeat a play during a stopped clock.
+The paper simulator replays the full recorded timeline, including decisions
+before the first matched forecast. Both the pregame and context comparisons
+retain per-side costs for incomplete recordings while withholding the closed
+holdout delta. A changed contract mapping excludes that game from paired
+results.
+
 ## 2024 reference run
 
 On 33,161 regular-season run and pass observations from 272 games, the training

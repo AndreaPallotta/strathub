@@ -298,7 +298,9 @@ pub(crate) fn in_game_home_probability(
         let p = probability.clamp(0.01, 0.99);
         (p / (1.0 - p)).ln()
     });
-    let home = probability_from_logit(score_logit + prior_logit * remaining_fraction);
+    let home = probability_from_logit(
+        score_logit + prior_logit * remaining_fraction + game.replay_play_logit.unwrap_or_default(),
+    );
     let input_at_ms = prior.map_or(state.observed_at_ms, |(received, _)| {
         state.observed_at_ms.max(received)
     });

@@ -821,6 +821,11 @@ Look at the first fill and its fee in each replay. A session mark includes
 open contracts. Only `holdout_delta_closed_pnl_usd` measures the difference
 after both replays close all positions. Missing inputs and incomplete games
 appear in the [NFL comparison report](docs/nfl-model-benchmark.md).
+To isolate the effect of possession, field position, down, distance and
+timeouts, run `strathub compare-nfl-context game.bundle --benchmark benchmark.json`.
+Use `--pregame-midpoint` to give both sides the same pregame price.
+The [historical benchmark guide](docs/nfl-model-benchmark.md#reproduce-a-historical-benchmark)
+explains how to build the report from archived seasons.
 
 ### Short sportsbook research sessions
 

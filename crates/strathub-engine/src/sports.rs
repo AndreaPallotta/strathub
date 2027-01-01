@@ -1,10 +1,72 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strathub_core::{OrderBook, Outcome, Venue};
 use strathub_feeds::{
     game_state::{GameState, GameStatus, Sport},
     sportsbook::{SportsbookQuote, SPORTSBOOK_MAX_AGE_MS},
     SportsMarketPair,
 };
+
+/// Pre-play features shared by the historical benchmark and offline replay.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct NflPlayInput {
+    pub home_has_possession: bool,
+    pub yards_to_end_zone: u8,
+    pub down: u8,
+    pub yards_to_go: u8,
+    pub home_timeouts: u8,
+    pub away_timeouts: u8,
+}
+
+impl NflPlayInput {
+    pub const FEATURES: [&'static str; 6] = [
+        "intercept",
+        "decayed_pregame_log_odds",
+        "possession",
+        "field_position",
+        "down_and_distance",
+        "timeouts",
+    ];
+
+    pub fn from_state(state: &GameState) -> Option<Self> {
+        let play = state.nfl_situation.as_ref()?;
+        if state.sport != Sport::Nfl
+            || state.home_team == state.away_team
+            || (play.possession_team != state.home_team && play.possession_team != state.away_team)
+        {
+            return None;
+        }
+        let input = Self {
+            home_has_possession: play.possession_team == state.home_team,
+            yards_to_end_zone: play.yards_to_end_zone?,
+            down: play.down?,
+            yards_to_go: play.yards_to_go?,
+            home_timeouts: play.home_timeouts?,
+            away_timeouts: play.away_timeouts?,
+        };
+        input.valid().then_some(input)
+    }
+
+    pub fn valid(&self) -> bool {
+        (1..=4).contains(&self.down)
+            && self.yards_to_end_zone <= 100
+            && self.yards_to_go <= 100
+            && self.home_timeouts <= 3
+            && self.away_timeouts <= 3
+    }
+
+    pub fn features(&self, decayed_prior: f64) -> [f64; 6] {
+        let side = if self.home_has_possession { 1.0 } else { -1.0 };
+        [
+            1.0,
+            decayed_prior,
+            side,
+            side * (0.5 - f64::from(self.yards_to_end_zone) / 100.0),
+            side * ((4.0 - f64::from(self.down)) / 3.0
+                - f64::from(self.yards_to_go.min(30)) / 30.0),
+            (f64::from(self.home_timeouts) - f64::from(self.away_timeouts)) / 3.0,
+        ]
+    }
+}
 
 /// An observed pregame price for offline NFL comparisons. Never represents
 /// a sportsbook quote and cannot enable the pregame fair-value strategy.
@@ -73,6 +135,8 @@ pub struct TrackedGame {
     pub(crate) nfl_kickoff_prior: Option<SportsbookQuote>,
     #[serde(skip)]
     pub(crate) replay_midpoint: Option<PregameMidpoint>,
+    #[serde(skip)]
+    pub(crate) replay_play_logit: Option<f64>,
     pub mapping: &'static str,
 }
 
@@ -84,6 +148,7 @@ impl TrackedGame {
             sportsbook_quote: None,
             nfl_kickoff_prior: None,
             replay_midpoint: None,
+            replay_play_logit: None,
             mapping: "waiting for scoreboard",
         }
     }
@@ -113,6 +178,8 @@ impl TrackedGame {
     }
 
     pub(crate) fn update(&mut self, states: &[GameState]) {
+        // A missing or ambiguous update must not carry the preceding play forward.
+        self.replay_play_logit = None;
         let mut matches = states.iter().filter(|state| {
             state.sport == self.pair.sport
                 && state.away_team == self.pair.away_team

@@ -604,6 +604,19 @@ enum Command {
         #[arg(long)]
         holdout_start_ms: Option<i64>,
     },
+    /// Replay NFL In-Game with fitted play context from an earlier benchmark.
+    CompareNflContext {
+        path: PathBuf,
+        /// JSON report from benchmark-nfl-model with time-bounded training labels.
+        #[arg(long)]
+        benchmark: PathBuf,
+        /// Give both sides the same recorded pregame Kalshi price.
+        #[arg(long)]
+        pregame_midpoint: bool,
+        /// Optional stricter cutoff, in Unix milliseconds.
+        #[arg(long)]
+        holdout_start_ms: Option<i64>,
+    },
     /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
     CompareRun {
         path: PathBuf,
@@ -2310,6 +2323,18 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             path,
             holdout_start_ms,
         }) => shadow_bundle::nfl_prior::compare(&path, holdout_start_ms).map_err(|e| e.to_string()),
+        Some(Command::CompareNflContext {
+            path,
+            benchmark,
+            pregame_midpoint,
+            holdout_start_ms,
+        }) => shadow_bundle::nfl_prior::compare_context(
+            &path,
+            &benchmark,
+            pregame_midpoint,
+            holdout_start_ms,
+        )
+        .map_err(|e| e.to_string()),
         Some(Command::ComparePositionExits {
             path,
             strategy,
