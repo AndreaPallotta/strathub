@@ -597,6 +597,13 @@ enum Command {
         #[arg(long)]
         holdout_start_ms: Option<i64>,
     },
+    /// Replay NFL In-Game alone with and without the last usable pregame Kalshi midpoint.
+    CompareNflPrior {
+        path: PathBuf,
+        /// First eligible kickoff, in Unix milliseconds. Defaults to the session start.
+        #[arg(long)]
+        holdout_start_ms: Option<i64>,
+    },
     /// Compare hold, profit-edge, and cutoff exits from a completed paper run bundle.
     CompareRun {
         path: PathBuf,
@@ -2299,6 +2306,10 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             path,
             holdout_start_ms,
         }) => shadow_bundle::compare_signals(&path, holdout_start_ms).map_err(|e| e.to_string()),
+        Some(Command::CompareNflPrior {
+            path,
+            holdout_start_ms,
+        }) => shadow_bundle::nfl_prior::compare(&path, holdout_start_ms).map_err(|e| e.to_string()),
         Some(Command::ComparePositionExits {
             path,
             strategy,

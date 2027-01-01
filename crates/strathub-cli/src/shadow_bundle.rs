@@ -12,6 +12,7 @@ use strathub_feeds::sportsbook::{SportsbookQuota, SportsbookQuote};
 use strathub_feeds::{game_state::GameState, FeedEvent, NflMarketPair, SportsMarketPair};
 
 mod analytics;
+pub(crate) mod nfl_prior;
 mod settlement_review;
 pub(crate) use settlement_review::{review_settlements, SettlementReview};
 
@@ -798,6 +799,7 @@ struct RecoveredRun {
     prior_coverage: PriorCoverage,
     had_processing_error: bool,
     latest_receipt_ms: Option<i64>,
+    nfl_experiment: nfl_prior::Trace,
 }
 
 impl RecoveredRun {
@@ -893,6 +895,8 @@ enum ReplayMode {
     Verify,
     WithoutSportsbook,
     CompareQuoteHistory,
+    NflScoreClock,
+    NflPregameMidpoint,
 }
 
 fn replay_observed(
@@ -907,14 +911,21 @@ fn replay_observed(
     let mut total_fills = 0;
     let mut observations = 0;
     let mut prior_coverage = PriorCoverage::default();
+    let mut nfl_experiment = nfl_prior::Trace::default();
+    let mut books =
+        (mode == ReplayMode::NflPregameMidpoint).then(|| nfl_prior::PregameBooks::new(manifest));
     let mut had_processing_error = false;
     let mut latest_receipt_ms = None;
     for line in timeline(path)? {
+        let entry = line?;
+        if let Some((pair, quote)) = books.as_mut().and_then(|b| b.observe(&entry)) {
+            engine.apply_replay_midpoint(pair, quote);
+        }
         let Entry {
             id,
             received_at_ms,
             event,
-        } = line?;
+        } = entry;
         entries = id;
         latest_receipt_ms = latest_receipt_ms.max(Some(received_at_ms));
         match event {
@@ -927,6 +938,12 @@ fn replay_observed(
                 ..
             } => {
                 let actual = apply_market(&engine, event, received_at_ms);
+                if matches!(
+                    mode,
+                    ReplayMode::NflScoreClock | ReplayMode::NflPregameMidpoint
+                ) {
+                    nfl_experiment.record(id, received_at_ms, &actual);
+                }
                 had_processing_error |= actual.error.is_some();
                 let different_routes = execution_reports.is_some_and(|expected| {
                     expected.len() != actual.execution_reports.len()
@@ -990,7 +1007,7 @@ fn replay_observed(
                         .latest_source_at_ms
                         .max(Some(quote.source_at_ms));
                 }
-                if mode != ReplayMode::WithoutSportsbook {
+                if matches!(mode, ReplayMode::Verify | ReplayMode::CompareQuoteHistory) {
                     engine.update_sportsbook_quotes(&quotes);
                     let matches = engine.usable_sportsbook_matches_at(received_at_ms);
                     prior_coverage.usable_matches += matches;
@@ -1023,6 +1040,7 @@ fn replay_observed(
     }
     Ok(RecoveredRun {
         engine,
+        nfl_experiment,
         entries,
         total_fills,
         observations,
@@ -1215,6 +1233,19 @@ mod tests {
             position_exit["later_fills_suppressed_for_exited_positions"],
             3
         );
+        let comparison: serde_json::Value =
+            serde_json::from_str(&nfl_prior::compare(&path, None)?)?;
+        assert_eq!(comparison["matched_games"], 1);
+        assert_eq!(comparison["scored_games"], 0);
+        let game = &comparison["games"][0];
+        assert_eq!(game["pregame_midpoint"]["received_at_ms"], kickoff - 650);
+        assert_eq!(game["score_clock_home_probability"], 0.5);
+        assert!((game["midpoint_home_probability"].as_f64().unwrap() - 0.565).abs() < 1e-12);
+        assert!(comparison["holdout_delta_closed_pnl_usd"].is_null());
+        let late: serde_json::Value =
+            serde_json::from_str(&nfl_prior::compare(&path, Some(kickoff + 1))?)?;
+        assert_eq!(late["matched_games"], 0);
+        assert!(late["session_delta_marked_pnl_usd"].is_null());
         replay(&path)?;
         fs::remove_dir_all(temp)?;
         Ok(())
@@ -1572,6 +1603,16 @@ mod tests {
             comparison["sportsbook_coverage"]["refreshes_with_usable_matches"],
             1
         );
+        let no_midpoint: serde_json::Value =
+            serde_json::from_str(&nfl_prior::compare(&path, None)?)?;
+        assert_eq!(no_midpoint["matched_games"], 0);
+        assert_eq!(no_midpoint["score_clock"], no_midpoint["with_midpoint"]);
+        assert_eq!(no_midpoint["score_clock"]["fills"], 0);
+        assert!(no_midpoint["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|game| game["pregame_midpoint"].is_null()));
         fs::remove_dir_all(temp)?;
         assert_eq!(comparison["sportsbook_prior"]["fills"], 1);
         assert_eq!(comparison["scoreboard_only"]["fills"], 0);

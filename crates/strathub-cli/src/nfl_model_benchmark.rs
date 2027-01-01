@@ -1,17 +1,18 @@
 use crate::{
     nfl_holdout,
-    shadow_bundle::{read_manifest, replay_with_game_updates, timeline, Event},
+    shadow_bundle::{
+        nfl_prior::PregameBooks, read_manifest, replay_with_game_updates, timeline, Event,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use strathub_core::{OrderBook, Outcome, Venue};
+use strathub_engine::sports::PregameMidpoint;
 use strathub_feeds::{
     game_state::{GameState, GameStatus},
-    sportsbook::{SportsbookQuote, SPORTSBOOK_MAX_AGE_MS},
-    FeedEvent, SportsMarketPair,
+    sportsbook::SportsbookQuote,
 };
 
 type BenchmarkResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -325,12 +326,13 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
             .collect();
         completed += games.len();
         let mut matched_priors = BTreeMap::<String, SportsbookQuote>::new();
-        let mut market_priors = BTreeMap::<String, TimedProbability>::new();
+        let mut market_priors = PregameBooks::new(&manifest);
         let mut observed_live = BTreeSet::new();
         let mut duplicates = BTreeSet::new();
         let mut bundle_games = BTreeSet::new();
         for entry in timeline(path)? {
             let entry = entry?;
+            market_priors.observe(&entry);
             match entry.event {
                 Event::Sportsbook { quotes, .. } => {
                     for (key, game) in &games {
@@ -357,34 +359,6 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
                     }
                 }
                 Event::SportsbookQuotaExhausted => matched_priors.clear(),
-                Event::Market {
-                    event: FeedEvent::OrderBookSnapshot(book),
-                    processing_error: None,
-                    ..
-                } if book.venue == Venue::Kalshi && book.outcome == Outcome::Yes => {
-                    let mut candidates = games
-                        .iter()
-                        .filter(|(_, game)| game.pair.kalshi_market_id == book.market_id);
-                    let (Some((key, game)), None) = (candidates.next(), candidates.next()) else {
-                        continue;
-                    };
-                    if observed_live.contains(key) {
-                        continue;
-                    }
-                    let Some(prior) = kalshi_pregame_prior(
-                        &book,
-                        &game.pair,
-                        entry.received_at_ms,
-                        manifest.delay_ms,
-                        manifest.max_quote_age_ms,
-                    ) else {
-                        continue;
-                    };
-                    let previous = market_priors.entry(key.clone()).or_insert(prior);
-                    if previous.observed_at_ms <= prior.observed_at_ms {
-                        *previous = prior;
-                    }
-                }
                 Event::GameStates { keys, states } => {
                     for key in keys {
                         let Some(game) = games.get(&key) else {
@@ -411,7 +385,7 @@ pub(crate) fn export_bundles(paths: &[PathBuf], holdout_start_ms: i64) -> Benchm
                             matched_priors.get(&key),
                             game.pair.kickoff_ms,
                         )
-                        .or_else(|| market_priors.get(&key).copied());
+                        .or_else(|| market_priors.get(&key).map(TimedProbability::from));
                         let Some(mut row) = recorded_observation(
                             state,
                             &key,
@@ -482,39 +456,14 @@ fn sportsbook_pregame_prior(
     })
 }
 
-fn kalshi_pregame_prior(
-    book: &OrderBook,
-    pair: &SportsMarketPair,
-    received_at_ms: i64,
-    delay_ms: u64,
-    max_quote_age_ms: u64,
-) -> Option<TimedProbability> {
-    let until_kickoff = pair.kickoff_ms.saturating_sub(book.timestamp_ms);
-    let age = u64::try_from(received_at_ms.saturating_sub(book.timestamp_ms)).ok()?;
-    if received_at_ms >= pair.kickoff_ms
-        || !(1..=SPORTSBOOK_MAX_AGE_MS).contains(&until_kickoff)
-        || age.saturating_add(delay_ms) > max_quote_age_ms
-    {
-        return None;
+impl From<PregameMidpoint> for TimedProbability {
+    fn from(prior: PregameMidpoint) -> Self {
+        Self {
+            observed_at_ms: prior.received_at_ms,
+            probability: prior.home_probability,
+            source: Some(PregameSource::KalshiMidpoint),
+        }
     }
-    let (bid, ask) = (book.best_bid()?, book.best_ask()?);
-    let spread = ask.price.value() - bid.price.value();
-    if spread <= 0.0 || spread > 0.10 || bid.size < 1.0 || ask.size < 1.0 {
-        return None;
-    }
-    let midpoint = (bid.price.value() + ask.price.value()) / 2.0;
-    let probability = if pair.kalshi_yes_team == pair.home_team {
-        midpoint
-    } else if pair.kalshi_yes_team == pair.away_team {
-        1.0 - midpoint
-    } else {
-        return None;
-    };
-    Some(TimedProbability {
-        observed_at_ms: received_at_ms,
-        probability,
-        source: Some(PregameSource::KalshiMidpoint),
-    })
 }
 
 fn recorded_observation(
@@ -610,7 +559,11 @@ mod tests {
 
     #[test]
     fn market_prior_is_point_in_time_depth_checked_and_home_oriented() {
-        use strathub_core::{Price, PriceLevel};
+        use strathub_core::{OrderBook, Outcome, Price, PriceLevel, Venue};
+        use strathub_feeds::SportsMarketPair;
+        let kalshi_pregame_prior = |book: &OrderBook, pair: &SportsMarketPair, now, delay, age| {
+            PregameMidpoint::from_book(book, pair, now, delay, age).map(TimedProbability::from)
+        };
         let mut pair: SportsMarketPair = serde_json::from_value(serde_json::json!({
             "sport": "nfl", "event_key": "game", "kickoff_ms": 1_000_000,
             "home_team": "HOME", "away_team": "AWAY", "kalshi_yes_team": "AWAY",

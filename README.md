@@ -807,6 +807,21 @@ It counts completed games with no prior-backed forecast separately. Use it to
 measure how that prior changes trades and PnL. Compare the results across
 held-out games and include fees, unresolved positions, and quote gaps.
 
+For a key-free NFL experiment, record from before kickoff with NFL In-Game
+enabled. Compare the score-and-clock model against one that starts from the
+last usable pregame Kalshi midpoint. Both replays use the same recorded
+subscriptions, execution rules and venue settlements.
+
+```sh
+strathub compare-nfl-prior game.bundle --holdout-start-ms "$cutoff" > nfl-prior.json
+```
+
+The comparison runs offline and leaves the original strategy unchanged.
+Look at the first fill and its fee in each replay. A session mark includes
+open contracts. Only `holdout_delta_closed_pnl_usd` measures the difference
+after both replays close all positions. Missing inputs and incomplete games
+appear in the [NFL comparison report](docs/nfl-model-benchmark.md).
+
 ### Short sportsbook research sessions
 
 For NFL, NBA or NHL, use `--sample-sportsbook` to collect at most one

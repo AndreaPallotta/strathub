@@ -591,6 +591,33 @@ impl EngineHandle {
         inner.finished_sports_games.extend(finished);
     }
 
+    /// Used only by the isolated NFL paper replay. Full pair equality matters
+    /// because rotating a listing can change the orientation of the YES side.
+    pub fn apply_replay_midpoint(
+        &self,
+        pair: &strathub_feeds::SportsMarketPair,
+        quote: crate::sports::PregameMidpoint,
+    ) {
+        let mut inner = self.inner.lock().expect("engine mutex poisoned");
+        if let Some(game) = inner
+            .tracked_games
+            .iter_mut()
+            .find(|game| game.pair == *pair)
+        {
+            game.replay_midpoint = Some(quote);
+        }
+    }
+
+    pub fn replay_midpoints(&self) -> BTreeMap<String, crate::sports::PregameMidpoint> {
+        self.inner
+            .lock()
+            .expect("engine mutex poisoned")
+            .tracked_games
+            .iter()
+            .filter_map(|game| Some((game.pair.event_key.clone(), game.replay_midpoint?)))
+            .collect()
+    }
+
     /// Reports the current in-game model forecasts on the caller's receipt clock.
     pub fn nfl_in_game_home_forecasts(
         &self,
@@ -630,7 +657,7 @@ impl EngineHandle {
             .filter_map(|game| {
                 let (probability, input_ms, has_prior) =
                     crate::nfl_fair::in_game_home_probability(game, now_ms)?;
-                (!require_sportsbook_prior || has_prior)
+                (!require_sportsbook_prior || (has_prior && game.nfl_kickoff_prior.is_some()))
                     .then(|| (game.pair.event_key.clone(), probability, input_ms))
             })
             .collect()

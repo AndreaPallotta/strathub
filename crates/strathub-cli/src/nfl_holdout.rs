@@ -13,7 +13,7 @@ use strathub_core::{OrderBook, Outcome, Position, Venue};
 use strathub_feeds::{game_state::GameStatus, FeedEvent, Sport, SportsMarketPair};
 
 type EvidenceResult<T> = Result<T, Box<dyn std::error::Error>>;
-const MAX_IN_GAME_SCORE_AGE_MS: i64 = 30_000;
+pub(crate) const MAX_IN_GAME_SCORE_AGE_MS: i64 = 30_000;
 mod progress;
 pub(crate) use progress::progress;
 
@@ -39,6 +39,8 @@ pub(crate) struct Evidence {
     continuous_subscription_at_ms: Option<i64>,
     pub(crate) final_score_at_ms: Option<i64>,
     pub(crate) tracked_from_kickoff_to_final: bool,
+    #[serde(skip)]
+    pub(crate) remapped: bool,
     recording_gaps_before_final: u64,
     pub(crate) home_won: Option<bool>,
     pub(crate) in_game_quotes: BTreeMap<Venue, u64>,
@@ -72,6 +74,7 @@ impl Evidence {
             continuous_subscription_at_ms: Some(now),
             final_score_at_ms: None,
             tracked_from_kickoff_to_final: false,
+            remapped: false,
             recording_gaps_before_final: 0,
             home_won: None,
             in_game_quotes: BTreeMap::new(),
@@ -103,6 +106,7 @@ impl Evidence {
                 !self.tracked_from_kickoff_to_final,
                 "incomplete_game_capture",
             ),
+            (self.remapped, "changed_market_mapping"),
             (
                 self.recording_gaps_before_final > 0,
                 "recording_gap_before_final",
@@ -199,6 +203,7 @@ fn update_membership(
         if game.pair != pair {
             // A remapping interrupts coverage of the original contract and must be reviewed.
             game.tracked_from_kickoff_to_final = false;
+            game.remapped = true;
             game.continuous_subscription_at_ms = None;
             game.clear_quote_inputs();
             continue;
@@ -316,9 +321,10 @@ fn scan(
                         continue;
                     }
                     game.final_score_at_ms.get_or_insert(now);
-                    game.tracked_from_kickoff_to_final |= game
-                        .continuous_subscription_at_ms
-                        .is_some_and(|subscribed| subscribed <= game.pair.kickoff_ms)
+                    game.tracked_from_kickoff_to_final |= !game.remapped
+                        && game
+                            .continuous_subscription_at_ms
+                            .is_some_and(|subscribed| subscribed <= game.pair.kickoff_ms)
                         && now >= game.pair.kickoff_ms
                         && game.recording_gaps_before_final == 0;
                     game.home_won = state

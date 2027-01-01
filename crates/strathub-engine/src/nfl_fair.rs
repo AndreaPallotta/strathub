@@ -288,14 +288,19 @@ pub(crate) fn in_game_home_probability(
     let prior = game
         .nfl_kickoff_prior
         .as_ref()
-        .filter(|quote| quote.received_at_ms <= now_ms);
-    let prior_logit = prior.map_or(0.0, |quote| {
-        let p = quote.home_probability.clamp(0.01, 0.99);
+        .map(|quote| (quote.received_at_ms, quote.home_probability))
+        .or_else(|| {
+            game.replay_midpoint
+                .map(|quote| (quote.received_at_ms, quote.home_probability))
+        })
+        .filter(|(received, _)| *received <= now_ms);
+    let prior_logit = prior.map_or(0.0, |(_, probability)| {
+        let p = probability.clamp(0.01, 0.99);
         (p / (1.0 - p)).ln()
     });
     let home = probability_from_logit(score_logit + prior_logit * remaining_fraction);
-    let input_at_ms = prior.map_or(state.observed_at_ms, |quote| {
-        state.observed_at_ms.max(quote.received_at_ms)
+    let input_at_ms = prior.map_or(state.observed_at_ms, |(received, _)| {
+        state.observed_at_ms.max(received)
     });
     Some((home, input_at_ms, prior.is_some()))
 }
