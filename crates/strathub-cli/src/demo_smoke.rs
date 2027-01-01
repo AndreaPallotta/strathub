@@ -8,7 +8,10 @@ use strathub_feeds::kalshi_demo::{DemoCheckpoint, DemoFill, DemoOrderState, Kals
 
 mod routing;
 mod safety;
-pub(crate) use routing::{audit_settlement, enter, recovery_report, reduce, route, route_strategy};
+pub(crate) use routing::{
+    audit_settlement, enter, fresh_signal, passive_entry, recovery_report, reduce, route,
+    route_strategy,
+};
 use safety::Safety;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

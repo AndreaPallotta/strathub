@@ -15,6 +15,7 @@ mod recovery_report;
 mod risk;
 mod settlement;
 pub(crate) use recovery_report::recovery_report;
+pub(crate) use risk::{fresh as fresh_signal, passive_entry};
 pub(crate) use settlement::audit_settlement;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

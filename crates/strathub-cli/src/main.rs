@@ -593,6 +593,19 @@ enum Command {
     ReplayRun { path: PathBuf },
     /// Export verified performance, exposure and execution metrics from a paper bundle.
     AnalyzeRun { path: PathBuf },
+    /// Replay one passive Kalshi entry decision per paper fixture. No orders or assumed fills.
+    ComparePassiveEntry {
+        path: PathBuf,
+        /// Maximum single-session quote samples per fixture, matching the demo strategy.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(2..=900))]
+        samples: u16,
+        /// Reject bids above this whole-cent limit during the replay.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=99))]
+        max_bid_cents: Option<u8>,
+        /// Look up final outcomes for unresolved tickers on the public Kalshi endpoint.
+        #[arg(long)]
+        check_results: bool,
+    },
     /// Compare recorded sportsbook-assisted and scoreboard-only paper decisions.
     CompareSignals {
         path: PathBuf,
@@ -2121,6 +2134,14 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
         Some(Command::AnalyzeRun { path }) => {
             shadow_bundle::analytics(&path).map_err(|error| error.to_string())
         }
+        Some(Command::ComparePassiveEntry {
+            path,
+            samples,
+            max_bid_cents,
+            check_results,
+        }) => demo_strategy::paper::compare(&path, samples, max_bid_cents, check_results)
+            .await
+            .map_err(|error| error.to_string()),
         Some(Command::CompareSignals {
             path,
             holdout_start_ms,

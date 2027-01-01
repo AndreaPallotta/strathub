@@ -1,4 +1,5 @@
 use crate::{demo_checkpoint::write_new_json, demo_smoke};
+pub(crate) mod paper;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
@@ -83,6 +84,22 @@ impl Evaluation {
         })
     }
 
+    fn check_book(book: &OrderBook, ticker: &str, now: i64) -> Result<(), &'static str> {
+        if book.venue != Venue::Kalshi || book.outcome != Outcome::Yes || book.market_id != ticker {
+            return Err("demo book identity does not match the selected YES contract");
+        }
+        if !(0..=MAX_QUOTE_AGE_MS).contains(&now.saturating_sub(book.timestamp_ms)) {
+            return Err("demo book is stale or future-dated");
+        }
+        let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) else {
+            return Err("demo book has no two-sided quote");
+        };
+        if bid.price.value() >= ask.price.value() || bid.size < 1.0 || ask.size < 1.0 {
+            return Err("demo quote is crossed or has less than one contract of depth");
+        }
+        Ok(())
+    }
+
     fn evaluate(
         &mut self,
         book: &OrderBook,
@@ -96,18 +113,10 @@ impl Evaluation {
             bid_cents: None,
             reason: reason.into(),
         };
-        if book.venue != Venue::Kalshi || book.outcome != Outcome::Yes || book.market_id != ticker {
-            return reject("demo book identity does not match the selected YES contract");
+        if let Err(reason) = Self::check_book(book, ticker, now) {
+            return reject(reason);
         }
-        if !(0..=MAX_QUOTE_AGE_MS).contains(&now.saturating_sub(book.timestamp_ms)) {
-            return reject("demo book is stale or future-dated");
-        }
-        let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) else {
-            return reject("demo book has no two-sided quote");
-        };
-        if bid.price.value() >= ask.price.value() || bid.size < 1.0 || ask.size < 1.0 {
-            return reject("demo quote is crossed or has less than one contract of depth");
-        }
+        let bid = book.best_bid().expect("validated two-sided book");
         let context = StrategyContext {
             ledger: &self.ledger,
             now_ms: now,

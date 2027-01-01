@@ -11,7 +11,7 @@ const MAX_DAILY_RISK_CENTS: i64 = 300;
 pub(super) const FEE_RESERVE_CENTS: i64 = 5;
 const MIN_ROUTE_INTERVAL_MS: i64 = 2_000;
 
-pub(super) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
+pub(crate) fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
     let age = now - observed;
     if age < TimeDelta::zero() || age > TimeDelta::seconds(15) {
         return Err("Demo strategy signal is stale or future-dated".into());
@@ -55,7 +55,7 @@ pub(super) fn non_crossing(no_bids: &[(String, String)], bid: u8) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn passive_entry(book: &OrderBook, ticker: &str, cents: u8) -> Result<(), String> {
+pub(crate) fn passive_entry(book: &OrderBook, ticker: &str, cents: u8) -> Result<(), String> {
     let limit = Price::from_cents(cents).map_err(|error| error.to_string())?;
     let (Some(bid), Some(ask)) = (book.best_bid(), book.best_ask()) else {
         return Err("Strategy entry requires a fresh two-sided demo quote".into());

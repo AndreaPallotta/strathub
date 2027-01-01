@@ -227,6 +227,36 @@ Use `--samples 600` for about ten minutes of observation without resetting the
 moving average. An armed run can finish without a signal. The replay command
 reads the saved quotes and decisions offline.
 
+### Replay passive bids on a paper recording
+
+To investigate a quiet demo strategy, compare its signal logic on a completed
+sports bundle. This example uses a 50¢ price ceiling for analysis.
+
+```sh
+strathub compare-passive-entry game.bundle --samples 30 --max-bid-cents 50
+strathub compare-passive-entry game.bundle --samples 900 --max-bid-cents 50 --check-results > passive.json
+```
+
+The command first verifies the recorded paper replay. It runs the current
+demo evaluator from a flat account on the first subscribed Kalshi YES contract
+per fixture. Each sample must have been requested at least one second after
+the prior receipt. The first eligible bid gets one independent quote recheck.
+The report includes missing or rejected quotes, the sample count and timeline
+entry IDs. A gap, restart or subscription loss ends that observation.
+
+By default this is offline. `--check-results` looks up unresolved tickers using
+public Kalshi data after replay. The first decision with a prior moving average
+and a valid quote supplies one forecast per game. The Brier scores compare
+that prior with the contemporaneous midpoint on the same resolved games.
+No-signal games remain in the comparison.
+
+The demo router requests cancellation on acknowledgment. A later quote cannot
+show whether the bid filled before cancellation. For a successful quote
+recheck, `if_fully_filled_net_cents` estimates settlement of one contract at
+the bid after modeled maker fees. With no fill the result would be zero.
+Actual fills and net P&L stay null. This experiment doesn't verify account
+limits, live routing or release readiness.
+
 To test restart recovery against a flat, authenticated Kalshi demo account, use
 an open demo ticker:
 
