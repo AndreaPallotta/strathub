@@ -178,6 +178,7 @@ export function RunAnalyticsPanel() {
           <Text size="sm"><code>compare-sportsbook-research</code> · Pregame forecasts and paper entries</Text>
           <Text size="sm"><code>compare-nfl-prior</code> · Replay NFL trades with and without a pregame price</Text>
           <Text size="sm"><code>compare-nfl-context</code> · Check whether possession and field position change NFL orders</Text>
+          <Text size="sm"><code>audit-ncaa-cohort</code> · NCAA recorded settlement qualification and later venue results</Text>
         </Stack>
       </Paper>}
       {loaded && loaded.report.kind !== 'metrics' && <ShortRunReport key={loaded.selection} report={loaded.report} />}

@@ -622,7 +622,8 @@ The dashboard build includes this standalone file. To build just the viewer
 after installing UI dependencies, run `npm --prefix ui run build:reports`.
 Choose **Open report** or drop one JSON file into the viewer. It accepts
 `analyze-run`, `review-run`, `review-settlements`, `compare-nfl-prior`,
-`compare-nfl-context`, `compare-passive-entry` and `compare-sportsbook-research` outputs. It makes no
+`compare-nfl-context`, `compare-passive-entry`, `audit-ncaa-cohort` and
+`compare-sportsbook-research` outputs. It makes no
 network requests and contains no recordings. New reports show coverage gaps
 even when an earlier recorder labeled the session completed.
 

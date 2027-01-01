@@ -82,6 +82,49 @@ describe('local paper reviews', () => {
   });
 });
 
+describe('NCAA cohort qualification', () => {
+  const run = {
+    run_id: 'capture-1', started_at_ms: 1_800_000_000_000, session_status: 'completed',
+    recording_coverage: 'covered', market_data_coverage: 'covered', processing_error_recorded: false,
+    result: 'no_settlement_observations',
+    after_capture: { source: 'public_venue_results_after_capture', checked_at_ms: 1_800_000_100_000,
+      open_positions_at_stop: 2, unresolved_positions: 0, excluded_ambiguous_positions: 0,
+      traded_games: 1, net_pnl_if_held_to_settlement_usd: 3, by_event: [{}] },
+  };
+  const cohort = {
+    schema_version: 1, replay_verified_runs: 1, leagues_missing_complete_position_settlement_recording: ['ncaa_football'],
+    leagues: { ncaa_football: { position_settlement_in_complete_recording: false, runs: [run] } },
+  };
+
+  it('keeps post-capture results separate and does not let them qualify a league', () => {
+    expect(parsePaperReport(cohort)).toMatchObject({ kind: 'ncaa-cohort', missing: ['ncaa_football'],
+      leagues: [{ qualified: false, runs: [{ later: { net: 3 }, result: 'no_settlement_observations' }] }] });
+  });
+
+  it('recomputes qualification and validates counts, booleans and missing leagues', () => {
+    const qualifiedRun = { ...run, result: 'fill_and_settlement_observations', after_capture: null };
+    const qualified = { ...cohort, leagues_missing_complete_position_settlement_recording: [],
+      leagues: { ncaa_football: { position_settlement_in_complete_recording: true, runs: [qualifiedRun] } } };
+    expect(parsePaperReport(qualified)).toMatchObject({ kind: 'ncaa-cohort', missing: [], leagues: [{ qualified: true }] });
+    expect(() => parsePaperReport({ ...qualified, replay_verified_runs: 0 })).toThrow(/run count/);
+    expect(() => parsePaperReport({ ...qualified, leagues_missing_complete_position_settlement_recording: ['ncaa_football'] })).toThrow(/missing league list/);
+    expect(() => parsePaperReport({ ...qualified, leagues: { ncaa_football: {
+      position_settlement_in_complete_recording: false, runs: [qualifiedRun],
+    } } })).toThrow(/qualification summary/);
+  });
+
+  it('rejects duplicate league runs and inconsistent post-capture totals', () => {
+    expect(() => parsePaperReport({ ...cohort, leagues: { ncaa_football: {
+      position_settlement_in_complete_recording: false, runs: [run, run],
+    } } })).toThrow(/same run more than once/);
+    const inconsistent = { ...run, after_capture: { ...run.after_capture,
+      unresolved_positions: 1, net_pnl_if_held_to_settlement_usd: 3 } };
+    expect(() => parsePaperReport({ ...cohort, leagues: { ncaa_football: {
+      position_settlement_in_complete_recording: false, runs: [inconsistent],
+    } } })).toThrow(/settlement totals/);
+  });
+});
+
 it('shows unscored research separately from a verified no-trade', () => {
   const sample = { league: 'nba', game: closed.game, market_id: 'K', market_home_probability: 0.4,
     sportsbook_home_probability: 0.41, sportsbook_execution: { status: 'no_edge', outcome: 'yes', edge_usd: -0.02, net_pnl_usd: null },

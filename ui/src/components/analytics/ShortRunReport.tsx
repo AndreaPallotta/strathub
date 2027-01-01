@@ -4,6 +4,7 @@ import {
 } from '@mantine/core';
 import { leagueLabel } from '../filters/leagues';
 import { type PaperReport, passiveBrier, summarizeGames } from './paperReports';
+import { NcaaCohortReport } from './NcaaCohortReport';
 
 const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' });
 const dollars = (amount: number) => money.format(Math.abs(amount) < 0.000001 ? 0 : amount);
@@ -439,6 +440,7 @@ function PassiveReport({ report }: { report: Extract<Report, { kind: 'passive' }
 }
 
 export function ShortRunReport({ report }: { report: Report }) {
+  if (report.kind === 'ncaa-cohort') return <NcaaCohortReport report={report} />;
   if (report.kind === 'passive') return <PassiveReport report={report} />;
   if (report.kind === 'nfl') return <NflComparison report={report} />;
   return report.kind === 'games' ? <GameReport report={report} /> : <ResearchReport report={report} />;

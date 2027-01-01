@@ -283,6 +283,71 @@ function nflComparison(data: ObjectValue) {
     scored: scored.length, baseBrier: brier('base'), adjustedBrier: brier('adjusted'), score, market, cutoff };
 }
 
+const NCAA_LEAGUES = ['ncaa_football', 'ncaa_basketball', 'ncaa_womens_basketball', 'ncaa_baseball', 'ncaa_hockey', 'ncaa_soccer'];
+const NCAA_RESULTS = new Set([
+  'no_subscribed_fixture', 'discovery_unavailable', 'no_matching_markets_in_window',
+  'eligible_markets_not_subscribed', 'matched_markets_failed_quote_checks', 'no_fresh_two_sided_quotes',
+  'no_paper_fills', 'no_settlement_observations', 'settlements_without_matching_open_paper_position',
+  'fill_and_settlement_observations',
+]);
+
+function ncaaCohort(data: ObjectValue) {
+  requireField(data.replay_verified_runs !== undefined && Array.isArray(data.leagues_missing_complete_position_settlement_recording),
+    'This NCAA cohort report is incomplete or unsupported.');
+  const leagues = Object.entries(object(data.leagues)).map(([league, value]) => {
+    requireField(NCAA_LEAGUES.includes(league), 'The NCAA cohort contains an unknown league.');
+    const entry = object(value);
+    requireField(Array.isArray(entry.runs), 'The NCAA cohort is missing run observations.');
+    const identities = new Set<string>();
+    const runs = entry.runs.map((value) => {
+      const row = object(value);
+      const result = text(row.result);
+      const runId = text(row.run_id), startedAt = count(row.started_at_ms);
+      const identity = `${runId}/${startedAt}`;
+      requireField(!identities.has(identity), 'An NCAA league contains the same run more than once.');
+      identities.add(identity);
+      requireField(NCAA_RESULTS.has(result) && typeof row.session_status === 'string'
+        && typeof row.recording_coverage === 'string' && typeof row.market_data_coverage === 'string'
+        && typeof row.processing_error_recorded === 'boolean', 'An NCAA run observation is invalid.');
+      const laterRaw = row.after_capture;
+      let later = null;
+      if (laterRaw !== undefined && laterRaw !== null) {
+        const after = object(laterRaw);
+        requireField(after.source === 'public_venue_results_after_capture' && Array.isArray(after.by_event),
+          'Later venue results are malformed.');
+        const open = count(after.open_positions_at_stop), unresolved = count(after.unresolved_positions);
+        const excluded = count(after.excluded_ambiguous_positions), traded = count(after.traded_games);
+        const net = optional(after.net_pnl_if_held_to_settlement_usd);
+        requireField(unresolved <= open && traded === after.by_event.length
+          && (net !== null) === (traded > 0 && unresolved === 0 && excluded === 0),
+        'Later venue results have inconsistent settlement totals.');
+        later = { checkedAt: count(after.checked_at_ms), open, unresolved, excluded, traded,
+          net };
+      }
+      return {
+        runId, startedAt, sessionStatus: row.session_status,
+        recordingCoverage: row.recording_coverage, marketDataCoverage: row.market_data_coverage,
+        processingError: row.processing_error_recorded, result, later,
+      };
+    });
+    const qualified = runs.some((run) => run.sessionStatus === 'completed'
+      && run.recordingCoverage === 'covered' && run.marketDataCoverage === 'covered'
+      && run.processingError === false && run.result === 'fill_and_settlement_observations');
+    requireField(typeof entry.position_settlement_in_complete_recording === 'boolean'
+      && entry.position_settlement_in_complete_recording === qualified,
+    'NCAA qualification summary disagrees with its run observations.');
+    return { league, qualified, runs };
+  });
+  const missing = data.leagues_missing_complete_position_settlement_recording.map(text);
+  const expectedMissing = leagues.filter((league) => !league.qualified).map((league) => league.league).sort();
+  requireField(new Set(missing).size === missing.length && JSON.stringify([...missing].sort()) === JSON.stringify(expectedMissing),
+    'The NCAA missing league list disagrees with its run observations.');
+  const verifiedRuns = count(data.replay_verified_runs);
+  const observedRuns = new Set(leagues.flatMap((league) => league.runs.map((run) => run.runId + '/' + run.startedAt))).size;
+  requireField(verifiedRuns >= observedRuns, 'The NCAA replay run count is smaller than its observations.');
+  return { kind: 'ncaa-cohort' as const, verifiedRuns, missing, leagues };
+}
+
 function passiveGame(value: unknown, limit: number, cap: number | null) {
   const game = object(value), status = text(game.status), samples = count(game.samples);
   const ticker = text(game.ticker), league = text(game.league);
@@ -363,6 +428,7 @@ function decodeReport(data: ObjectValue) {
   requireField(data.schema_version === 1,
     'Choose a version 1 JSON file from analyze-run, review-run, review-settlements, compare-nfl-prior, compare-nfl-context, compare-passive-entry or compare-sportsbook-research.');
   if (data.report === 'passive_entry_comparison') return passiveComparison(data);
+  if (data.leagues_missing_complete_position_settlement_recording !== undefined) return ncaaCohort(data);
   if (data.mode === 'paper_research') {
     if (data.experiment === 'nfl_pregame_midpoint' || data.experiment === 'nfl_play_context') return nflComparison(data);
     return research(data);
