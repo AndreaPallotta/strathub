@@ -109,19 +109,38 @@ pub(crate) fn parse_college_game(
         .map(normalize)
         .filter(|name| !name.is_empty())
         .collect();
-        // These football markets use names absent from the ESPN scoreboard.
+        // These markets use names absent from the ESPN scoreboard.
         // Require the school's identity as well as its label. In particular,
         // "Miami (FL)" must never match Miami University in Ohio.
-        if league == Sport::NcaaFootball {
-            match (team["id"].as_str(), team["abbreviation"].as_str()) {
-                (Some("213"), Some("PSU")) if names.contains("penn state") => {
-                    names.insert(normalize("Penn St."));
-                }
-                (Some("2390"), Some("MIA")) if names.contains("miami hurricanes") => {
-                    names.insert(normalize("Miami (FL)"));
-                }
-                _ => {}
+        let alias = match (league, team["id"].as_str(), team["abbreviation"].as_str()) {
+            (Sport::NcaaFootball | Sport::NcaaWomensBasketball, Some("213"), Some("PSU"))
+                if names.contains("penn state") =>
+            {
+                Some("Penn St.")
             }
+            (Sport::NcaaFootball, Some("2390"), Some("MIA"))
+                if names.contains("miami hurricanes") =>
+            {
+                Some("Miami (FL)")
+            }
+            (Sport::NcaaBasketball, Some("2908"), Some("UPST"))
+                if names.contains("south carolina upstate") =>
+            {
+                Some("USC Upstate")
+            }
+            (Sport::NcaaBasketball, Some("328"), Some("USU")) if names.contains("utah state") => {
+                Some("Utah St.")
+            }
+            (Sport::NcaaHockey, Some("2349"), Some("UML")) if names.contains("umass lowell") => {
+                Some("Massachusetts Lowell")
+            }
+            (Sport::NcaaHockey, Some("193"), Some("M-OH")) if names.contains("miami oh") => {
+                Some("Miami")
+            }
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            names.insert(normalize(alias));
         }
         (!names.is_empty()).then_some(names)
     };
@@ -133,6 +152,11 @@ pub(crate) fn parse_college_game(
 }
 
 impl CollegeGame {
+    /// Expose the scoreboard identity without exposing the private matching aliases.
+    pub fn state(&self) -> &GameState {
+        &self.state
+    }
+
     /// Returns true for the home school and false for the away school.
     fn side(&self, name: &str) -> Option<bool> {
         let name = normalize(name);
@@ -577,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn football_aliases_require_the_correct_school_and_sport() {
+    fn college_aliases_require_the_correct_school_and_sport() {
         let fixture = |id: &str, code: &str, name: &str, league| {
             parse_college_game(&json!({
                 "id":"test","date":"2026-12-30T20:00Z",
@@ -592,6 +616,47 @@ mod tests {
         let penn = fixture("213", "PSU", "Penn State", football);
         assert_eq!(penn.side("Penn St."), Some(false));
         assert_eq!(penn.side("Penn"), None);
+        for (sport, id, code, name, alias) in [
+            (
+                Sport::NcaaWomensBasketball,
+                "213",
+                "PSU",
+                "Penn State",
+                "Penn St.",
+            ),
+            (
+                Sport::NcaaBasketball,
+                "2908",
+                "UPST",
+                "South Carolina Upstate",
+                "USC Upstate",
+            ),
+            (
+                Sport::NcaaBasketball,
+                "328",
+                "USU",
+                "Utah State",
+                "Utah St.",
+            ),
+            (
+                Sport::NcaaHockey,
+                "2349",
+                "UML",
+                "UMass Lowell",
+                "Massachusetts Lowell",
+            ),
+            (Sport::NcaaHockey, "193", "M-OH", "Miami (OH)", "Miami"),
+        ] {
+            assert_eq!(fixture(id, code, name, sport).side(alias), Some(false));
+            for mismatch in [
+                fixture("other", code, name, sport),
+                fixture(id, "X", name, sport),
+                fixture(id, code, "other", sport),
+                fixture(id, code, name, Sport::NcaaSoccer),
+            ] {
+                assert_eq!(mismatch.side(alias), None);
+            }
+        }
         let miami = fixture("2390", "MIA", "Miami Hurricanes", football);
         assert_eq!(miami.side("Miami (FL)"), Some(false));
         assert_eq!(miami.side("Miami (OH)"), None);

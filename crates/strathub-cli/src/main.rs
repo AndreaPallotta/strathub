@@ -40,6 +40,7 @@ mod polymarket_us_rehearsal;
 mod position_exit_compare;
 mod scorecard;
 mod scorecard_export;
+mod sports_scan;
 mod sportsbook_research;
 
 mod live_settlement;
@@ -454,6 +455,8 @@ enum Command {
         #[arg(long, default_value_t = 50.0)]
         slippage_bps: f64,
     },
+    /// Preview rolling paper subscriptions and upcoming fixtures using public data only.
+    SportsScan(sports_scan::Options),
     /// Discover matching, liquid NFL game-winner contracts on Kalshi and Polymarket.
     NflScan {
         #[arg(long, default_value_t = 50)]
@@ -1653,202 +1656,6 @@ async fn poll_sports_scores(
     }
 }
 
-#[derive(serde::Serialize)]
-struct NflScanRow {
-    #[serde(flatten)]
-    pair: strathub_feeds::NflMarketPair,
-    quotes: [Option<NflQuote>; 3],
-    usable: bool,
-}
-
-#[derive(serde::Serialize)]
-struct NflQuote {
-    bid: f64,
-    ask: f64,
-    ask_depth: f64,
-    age_ms: i64,
-}
-
-async fn scan_nfl(limit: usize, min_top_depth: f64) -> Result<Vec<NflScanRow>, String> {
-    scan_sports(Sport::Nfl, limit, min_top_depth).await
-}
-
-async fn scan_sports(
-    sport: Sport,
-    limit: usize,
-    min_top_depth: f64,
-) -> Result<Vec<NflScanRow>, String> {
-    scan_sports_in_window(sport, limit, min_top_depth, None).await
-}
-
-async fn scan_sports_in_window(
-    sport: Sport,
-    limit: usize,
-    min_top_depth: f64,
-    window: Option<std::ops::RangeInclusive<i64>>,
-) -> Result<Vec<NflScanRow>, String> {
-    if !(1..=50).contains(&limit) {
-        return Err("--limit must be between 1 and 50".into());
-    }
-    if !min_top_depth.is_finite() || min_top_depth <= 0.0 {
-        return Err("--min-top-depth must be positive".into());
-    }
-    let kalshi = KalshiClient::new().map_err(|e| e.to_string())?;
-    let poly = PolymarketClient::new().map_err(|e| e.to_string())?;
-    let (ks, ps) = tokio::try_join!(
-        kalshi.list_series_markets(sport.kalshi_game_series(), Some("open"), 1_000),
-        poly.list_sports_game_markets(sport, limit),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut pairs = if let Some(rules) = strathub_feeds::college::market_rules(sport) {
-        let mut dates: BTreeSet<_> = ps
-            .iter()
-            .filter_map(|market| market.game_start_ms)
-            .filter(|kickoff| window.as_ref().is_none_or(|range| range.contains(kickoff)))
-            .filter_map(chrono::DateTime::from_timestamp_millis)
-            .flat_map(|start| {
-                [4, 5].map(|hours| (start - chrono::TimeDelta::hours(hours)).date_naive())
-            })
-            .collect();
-        if rules.allow_kalshi_only && !ks.is_empty() {
-            let now = chrono::Utc::now().timestamp_millis();
-            let endpoints = window
-                .as_ref()
-                .map_or([now, now], |window| [*window.start(), *window.end()]);
-            dates.extend(
-                endpoints
-                    .into_iter()
-                    .filter_map(chrono::DateTime::from_timestamp_millis)
-                    .flat_map(|date| {
-                        [4, 5].map(|hours| (date - chrono::TimeDelta::hours(hours)).date_naive())
-                    }),
-            );
-        }
-        let mut games = Vec::new();
-        if !dates.is_empty() {
-            match sport {
-                Sport::NcaaSoccer => {
-                    let scoreboard = strathub_feeds::ncaa_soccer::NcaaSoccerScoreboard::new()
-                        .map_err(|error| error.to_string())?;
-                    for date in dates {
-                        games.extend(
-                            scoreboard
-                                .games(date)
-                                .await
-                                .map_err(|error| error.to_string())?,
-                        );
-                    }
-                }
-                _ => {
-                    let scoreboard =
-                        EspnScoreboard::new(sport).map_err(|error| error.to_string())?;
-                    for date in dates {
-                        games.extend(
-                            scoreboard
-                                .college_games(date)
-                                .await
-                                .map_err(|error| error.to_string())?,
-                        );
-                    }
-                }
-            }
-        }
-        strathub_feeds::college::pair_college_markets(sport, &ks, &ps, &games)
-    } else {
-        strathub_feeds::pair_sports_markets(sport, &ks, &ps)
-    };
-    pairs.retain(|pair| {
-        window
-            .as_ref()
-            .is_none_or(|range| range.contains(&pair.kickoff_ms))
-    });
-    pairs.sort_by_key(|pair| pair.kickoff_ms);
-    let mut rows = Vec::new();
-    for pair in pairs {
-        let kalshi_book = kalshi.fetch_orderbook(
-            &pair.kalshi_market_id,
-            chrono::Utc::now().timestamp_millis(),
-        );
-        let poly_books = async {
-            let market = pair.polymarket.as_ref()?;
-            let (yes, no) = tokio::join!(
-                poly.fetch_orderbook(
-                    &market.polymarket_market_id,
-                    &market.polymarket_yes_token_id,
-                    Outcome::Yes
-                ),
-                poly.fetch_orderbook(
-                    &market.polymarket_market_id,
-                    &market.polymarket_no_token_id,
-                    Outcome::No
-                ),
-            );
-            Some((yes.ok(), no.ok()))
-        };
-        let (kalshi_book, poly_books) = tokio::join!(kalshi_book, poly_books);
-        let (y, n) = poly_books.unwrap_or((None, None));
-        let now = chrono::Utc::now().timestamp_millis();
-        let quotes = [kalshi_book.ok(), y, n].map(|book| {
-            let book = book?;
-            let ask = book.best_ask()?;
-            Some(NflQuote {
-                bid: book.best_bid()?.price.value(),
-                ask: ask.price.value(),
-                ask_depth: ask.size,
-                age_ms: now.saturating_sub(book.timestamp_ms),
-            })
-        });
-        let expected_quotes = if pair.polymarket.is_some() { 3 } else { 1 };
-        let usable = quotes[..expected_quotes].iter().all(|q| {
-            q.as_ref().is_some_and(|q| {
-                (0..=30_000).contains(&q.age_ms)
-                    && q.ask - q.bid <= 0.10
-                    && q.ask_depth >= min_top_depth
-            })
-        });
-        rows.push(NflScanRow {
-            pair,
-            quotes,
-            usable,
-        });
-    }
-    Ok(rows)
-}
-
-async fn run_nfl_scan(limit: usize, min_top_depth: f64, json: bool) -> Result<String, String> {
-    let rows = scan_nfl(limit, min_top_depth).await?;
-    if json {
-        return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
-    }
-    if rows.is_empty() {
-        return Ok("No matching open NFL game markets found.".into());
-    }
-    let mut output = String::from("KALSHI MARKET                      POLY ID   ASK/DEPTH (Kalshi YES | Poly YES | Poly NO)    STATUS\n");
-    for row in rows {
-        let quotes = row
-            .quotes
-            .map(|q| match q {
-                Some(q) => format!("{:.3}/{:.1}", q.ask, q.ask_depth),
-                None => "unavailable".into(),
-            })
-            .join(" | ");
-        output.push_str(&format!(
-            "{:<34} {:<9} {:<42} {}\n",
-            row.pair.kalshi_market_id,
-            row.pair
-                .market_id(strathub_core::Venue::Polymarket)
-                .unwrap_or("—"),
-            quotes,
-            if row.usable {
-                "eligible"
-            } else {
-                "thin, stale, or unavailable"
-            }
-        ));
-    }
-    Ok(output)
-}
-
 fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let mut command = {
@@ -2257,11 +2064,12 @@ async fn run_cli(cli: Cli) -> Result<String, String> {
             )
             .await
         }
+        Some(Command::SportsScan(options)) => options.run().await,
         Some(Command::NflScan {
             limit,
             min_top_depth,
             json,
-        }) => run_nfl_scan(limit, min_top_depth, json).await,
+        }) => sports_scan::run_nfl_scan(limit, min_top_depth, json).await,
         Some(Command::AuditNcaaCohort {
             bundle,
             check_results,

@@ -1,4 +1,7 @@
-use crate::{scan_sports_in_window, select_shadow_games};
+use crate::{
+    select_shadow_games,
+    sports_scan::{self, scan_sports_in_window},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use strathub_core::Position;
@@ -46,9 +49,10 @@ impl CollegeScan {
 }
 
 const MINUTE_MS: i64 = 60_000;
+pub(crate) const SUBSCRIBE_EARLY_MS: i64 = 45 * MINUTE_MS;
 
 pub(crate) fn subscription_window(now_ms: i64) -> std::ops::RangeInclusive<i64> {
-    now_ms.saturating_sub(240 * MINUTE_MS)..=now_ms.saturating_add(45 * MINUTE_MS)
+    now_ms.saturating_sub(240 * MINUTE_MS)..=now_ms.saturating_add(SUBSCRIBE_EARLY_MS)
 }
 
 pub(crate) async fn poll(config: RollingDiscovery, sender: mpsc::Sender<DiscoveryUpdate>) {
@@ -62,12 +66,18 @@ pub(crate) async fn poll(config: RollingDiscovery, sender: mpsc::Sender<Discover
             college_scans: Vec::new(),
         };
         let mut discovery = tokio::task::JoinSet::new();
-        for &sport in &config.sports {
+        for (index, &sport) in config.sports.iter().enumerate() {
             discovery.spawn(async move {
+                sports_scan::stagger(index).await;
                 let window = subscription_window(chrono::Utc::now().timestamp_millis());
                 let result = tokio::time::timeout(
-                    Duration::from_secs(45),
-                    scan_sports_in_window(sport, 50, 1.0, Some(window)),
+                    sports_scan::SCAN_TIMEOUT,
+                    scan_sports_in_window(
+                        sport,
+                        sports_scan::LISTING_PAGE,
+                        sports_scan::MIN_DEPTH,
+                        Some(window),
+                    ),
                 )
                 .await;
                 (sport, result)

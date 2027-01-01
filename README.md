@@ -353,6 +353,30 @@ cd ui && npm test && npm run build
 
 Issue branches also use the repository’s Nightwatch workflow: start a run with the issue number, scan changes, probe configured tests, and review the Nightwatch briefing before opening a pull request.
 
+### Preview sports paper subscriptions
+
+Use the public preview to pick a league and start time before a paper run.
+It uses no keys, spends no sportsbook credits and sends no orders.
+
+```bash
+cargo run -p strathub-cli -- sports-scan --sports football,basketball --max-games 4
+cargo run -p strathub-cli -- sports-scan --leagues ncaa-hockey,ncaa-womens-basketball --lookahead-hours 24 --json
+```
+
+With no filters, the preview covers the same leagues as `shadow --mode all-paper`.
+It previews a fresh session with no held positions. The shared game cap applies
+once per fixture, even if both teams have a winner contract. Selection is a
+subscription decision. Each strategy still checks its own entry and risk rules.
+
+The default horizon extends 12 hours ahead (1–24 with `--lookahead-hours`).
+Upcoming contracts show when the 45-minute subscription window opens in UTC.
+Only games within that window or up to four hours past kickoff get a quote
+check. The JSON includes market identifiers, checked books, per-leg rejection
+reasons, and any scheduled or in-progress NCAA games without a verified match.
+Listing counts are league-wide. A null Polymarket count means that league only
+checks Kalshi. Check `complete` before using the result. Failed requests mark the
+scan incomplete and other leagues still report their results.
+
 ### NFL shadow sessions
 
 ```bash
@@ -403,6 +427,7 @@ NFL Fair Value and NFL In-Game keep their NFL eligibility filters.
 
 The basketball selector includes NCAA Division I men's basketball. Use
 `--leagues ncaa-basketball` to select it separately.
+Use `--leagues ncaa-womens-basketball` for Division I women's basketball on Kalshi.
 Verified Kalshi winner markets can run paper on their own when the companion
 Polymarket listing has incompatible settlement rules or is unavailable.
 
