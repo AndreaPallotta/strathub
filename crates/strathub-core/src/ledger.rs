@@ -373,3 +373,48 @@ impl AccountLedger {
         Ok(records)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Fill, OrderSide, Price};
+
+    #[test]
+    fn cloned_settlement_recovery_does_not_credit_twice() {
+        let mut ledger = AccountLedger::new(100.0, 50.0).unwrap();
+        ledger
+            .apply_fill(&Fill {
+                strategy_id: "fixture".into(),
+                venue: Venue::Kalshi,
+                market_id: "market".into(),
+                outcome: Outcome::Yes,
+                side: OrderSide::Buy,
+                requested_quantity: 4.0,
+                filled_quantity: 4.0,
+                vwap_price: Price::new(0.4).unwrap(),
+                fee_usd: 0.1,
+                slices: Vec::new(),
+                timestamp_ms: 1,
+            })
+            .unwrap();
+        let settlement = SettlementEvent {
+            venue: Venue::Kalshi,
+            market_id: "market".into(),
+            winning_outcome: Outcome::Yes,
+            timestamp_ms: 2,
+        };
+        let settled = ledger.settle_market(&settlement).unwrap();
+        assert_eq!(settled.len(), 1);
+        let credited_cash = ledger.cash_usd();
+        assert_eq!(ledger.total_exposure_usd(), 0.0);
+
+        let mut recovered = ledger.clone();
+        assert_eq!(recovered.cash_usd(), credited_cash);
+        assert!(matches!(
+            recovered.settle_market(&settlement),
+            Err(CoreError::MarketAlreadySettled { .. })
+        ));
+        assert_eq!(recovered.cash_usd(), credited_cash);
+        assert_eq!(recovered.total_exposure_usd(), 0.0);
+    }
+}

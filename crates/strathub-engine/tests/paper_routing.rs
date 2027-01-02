@@ -137,6 +137,50 @@ fn shadow_routes_against_remaining_depth_and_reports_stale_quotes() {
 }
 
 #[test]
+fn shared_exposure_serializes_competing_strategy_fills_under_the_cap() {
+    let engine = EngineHandle::new(EngineConfig {
+        max_exposure_usd: 2.5,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    engine.register_strategy(Box::new(Buyer("first", StrategyParams::new())), true);
+    engine.register_strategy(Box::new(Buyer("second", StrategyParams::new())), true);
+
+    let fills = engine
+        .process_feed_event_at(book("game", 1_000), 1_001)
+        .unwrap();
+
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].strategy_id, "first");
+    assert!(engine.snapshot().total_exposure_usd <= 2.5);
+}
+
+#[test]
+fn duplicate_settlement_fails_closed_and_latches_entry_hold() {
+    let engine = EngineHandle::new(EngineConfig::default()).unwrap();
+    engine.register_strategy(Box::new(Buyer("first", StrategyParams::new())), true);
+    engine
+        .process_feed_event_at(book("game", 1_000), 1_001)
+        .unwrap();
+    let settlement = || {
+        FeedEvent::Settlement(strathub_core::SettlementEvent {
+            venue: Venue::Kalshi,
+            market_id: "game".into(),
+            winning_outcome: Outcome::Yes,
+            timestamp_ms: 2_000,
+        })
+    };
+    engine.process_feed_event_at(settlement(), 2_000).unwrap();
+
+    assert!(engine.process_feed_event_at(settlement(), 2_001).is_err());
+    let (fills, reports) = engine
+        .process_feed_event_with_reports_at(book("other", 3_000), 3_001)
+        .unwrap();
+    assert!(fills.is_empty());
+    assert!(reports.iter().any(|report| report.status == "observe_only"));
+}
+
+#[test]
 fn stale_feed_holds_routing_until_both_venues_recover_and_preserves_manual_hold() {
     let engine = EngineHandle::new(EngineConfig::default()).unwrap();
     for id in ["automatic", "manual"] {

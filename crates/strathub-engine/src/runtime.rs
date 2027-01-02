@@ -331,6 +331,8 @@ pub struct EngineHandle {
     inner: Arc<Mutex<EngineInner>>,
     events_tx: broadcast::Sender<EngineEvent>,
     notifier: WebhookNotifier,
+    #[cfg(test)]
+    contention_lock_wait_us: Arc<Mutex<Vec<u64>>>,
     pub(crate) shadow_controls:
         Option<tokio::sync::mpsc::Sender<crate::shadow_control::ShadowControlRequest>>,
 }
@@ -389,6 +391,8 @@ impl EngineHandle {
             })),
             events_tx,
             notifier: WebhookNotifier::new(),
+            #[cfg(test)]
+            contention_lock_wait_us: Arc::new(Mutex::new(Vec::new())),
             shadow_controls: None,
         })
     }
@@ -1341,7 +1345,14 @@ impl EngineHandle {
             kill_alert,
             pnl_event,
         ) = {
+            #[cfg(test)]
+            let lock_wait_started = std::time::Instant::now();
             let mut inner = self.inner.lock().expect("engine mutex poisoned");
+            #[cfg(test)]
+            self.contention_lock_wait_us
+                .lock()
+                .expect("contention sample mutex poisoned")
+                .push(lock_wait_started.elapsed().as_micros() as u64);
             if !inner.running {
                 return Ok((Vec::new(), Vec::new()));
             }
@@ -1853,6 +1864,202 @@ impl EngineHandle {
 #[cfg(test)]
 mod routing_gate_tests {
     use super::*;
+
+    /// Compare equal event batches under dashboard, blocking-job, and offline-report load.
+    /// Requires local CLI/bundle paths so the test never contacts public services.
+    #[test]
+    #[ignore = "local contention comparison; set CLI and bundle paths"]
+    fn contention_probe_workload_comparison() {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        use strathub_core::{ParamGridAxis, Price, PriceLevel};
+
+        let cli = std::env::var("STRATHUB_CONTENTION_CLI").expect("local CLI path required");
+        let bundle =
+            std::env::var("STRATHUB_CONTENTION_BUNDLE").expect("local bundle path required");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        let modes = [
+            "baseline",
+            "snapshots",
+            "backtest",
+            "optimizer",
+            "offline_report",
+        ];
+        for mode in modes {
+            let mut ingestion = Vec::new();
+            let mut lock_wait = Vec::new();
+            let mut worker_queue = Vec::new();
+            let mut worker_duration = Vec::new();
+            let mut total_lagged = 0u64;
+            let mut total_snapshots = 0u64;
+            for _ in 0..3 {
+                let engine = EngineHandle::new(EngineConfig {
+                    dataset_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../data/samples"),
+                    ..EngineConfig::default()
+                })
+                .unwrap();
+                let mut slow = (mode == "snapshots").then(|| engine.subscribe());
+                let stop = Arc::new(AtomicBool::new(false));
+                let snapshot_thread = if mode == "snapshots" {
+                    let snapshot_engine = engine.clone();
+                    let snapshot_stop = Arc::clone(&stop);
+                    Some(std::thread::spawn(move || {
+                        let mut count = 0u64;
+                        while !snapshot_stop.load(Ordering::Relaxed) {
+                            let _ = snapshot_engine.snapshot();
+                            count += 1;
+                        }
+                        count
+                    }))
+                } else {
+                    None
+                };
+
+                let mut blocking_jobs = Vec::new();
+                let mut report_jobs = Vec::new();
+                if mode == "backtest" || mode == "optimizer" {
+                    for _ in 0..4 {
+                        let job_engine = engine.clone();
+                        let submitted = Instant::now();
+                        let is_optimize = mode == "optimizer";
+                        blocking_jobs.push(runtime.spawn_blocking(move || {
+                            let started = Instant::now();
+                            let request = if is_optimize {
+                                let request = crate::types::OptimizeJobRequest {
+                                    dataset: "fed_decision_dec_2026.ndjson.gz".into(),
+                                    strategy_id: "mm".into(),
+                                    kalshi_market: None,
+                                    poly_market: None,
+                                    grids: vec![ParamGridAxis {
+                                        name: "min_edge".into(),
+                                        values: vec![0.01, 0.03, 0.05, 0.07, 0.09, 0.11],
+                                    }],
+                                    train_ratio: Some(0.7),
+                                };
+                                job_engine.run_optimize_job(request).map(|_| ())
+                            } else {
+                                let request = crate::types::BacktestJobRequest {
+                                    dataset: "fed_decision_dec_2026.ndjson.gz".into(),
+                                    strategy_id: "mm".into(),
+                                    kalshi_market: None,
+                                    poly_market: None,
+                                    params: None,
+                                };
+                                job_engine.run_backtest_job(request).map(|_| ())
+                            };
+                            (
+                                started.duration_since(submitted).as_micros() as u64,
+                                started.elapsed().as_micros() as u64,
+                                request.map_err(|error| error.to_string()),
+                            )
+                        }));
+                    }
+                } else if mode == "offline_report" {
+                    for _ in 0..3 {
+                        let cli = cli.clone();
+                        let bundle = bundle.clone();
+                        report_jobs.push(std::thread::spawn(move || {
+                            let submitted = Instant::now();
+                            let output = Command::new(cli)
+                                .args(["audit-run", &bundle])
+                                .env_clear()
+                                .env("PATH", "/usr/bin:/bin")
+                                .env("LANG", "C.UTF-8")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .output()
+                                .unwrap();
+                            (
+                                0,
+                                submitted.elapsed().as_micros() as u64,
+                                output.status.success(),
+                            )
+                        }));
+                    }
+                }
+
+                let level = |price| PriceLevel::new(Price::new(price).unwrap(), 100.0).unwrap();
+                let mut samples = Vec::with_capacity(20_000);
+                for i in 0..20_000i64 {
+                    let book = OrderBook::new(
+                        Venue::Kalshi,
+                        "comparison-fixture",
+                        Outcome::Yes,
+                        1_000 + i,
+                        vec![level(0.45)],
+                        vec![level(0.55)],
+                    )
+                    .unwrap();
+                    let started = Instant::now();
+                    engine
+                        .process_feed_event_at(FeedEvent::OrderBookSnapshot(book), 1_000 + i)
+                        .unwrap();
+                    samples.push(started.elapsed().as_micros() as u64);
+                }
+                stop.store(true, Ordering::Relaxed);
+                if let Some(snapshot_thread) = snapshot_thread {
+                    total_snapshots += snapshot_thread.join().unwrap();
+                }
+                if let Some(slow) = slow.as_mut() {
+                    loop {
+                        match slow.try_recv() {
+                            Ok(_) => {}
+                            Err(broadcast::error::TryRecvError::Lagged(n)) => total_lagged += n,
+                            Err(broadcast::error::TryRecvError::Empty)
+                            | Err(broadcast::error::TryRecvError::Closed) => break,
+                        }
+                    }
+                }
+                samples.sort_unstable();
+                ingestion.extend(samples);
+                lock_wait.extend(
+                    engine
+                        .contention_lock_wait_us
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .copied(),
+                );
+                for job in blocking_jobs {
+                    let (queue_us, duration_us, result) = runtime.block_on(job).unwrap();
+                    assert!(result.is_ok(), "{mode} blocking job failed: {result:?}");
+                    worker_queue.push(queue_us);
+                    worker_duration.push(duration_us);
+                }
+                for job in report_jobs {
+                    let (queue_us, duration_us, succeeded) = job.join().unwrap();
+                    assert!(succeeded, "offline report failed");
+                    worker_queue.push(queue_us);
+                    worker_duration.push(duration_us);
+                }
+                assert_eq!(engine.snapshot().events_processed, 20_000);
+            }
+            ingestion.sort_unstable();
+            lock_wait.sort_unstable();
+            worker_queue.sort_unstable();
+            worker_duration.sort_unstable();
+            let pct = |values: &[u64], p: usize| {
+                if values.is_empty() {
+                    0
+                } else {
+                    values[(values.len() - 1) * p / 100]
+                }
+            };
+            eprintln!(
+                "contention_compare mode={mode} events=60000 ingest_us={}/{}/{} lock_wait_us={}/{}/{} worker_start_wait_us_p95={} worker_duration_us_p95={} snapshots={} slow_receiver_lagged={}",
+                pct(&ingestion, 50), pct(&ingestion, 95), pct(&ingestion, 99),
+                pct(&lock_wait, 50), pct(&lock_wait, 95), pct(&lock_wait, 99),
+                pct(&worker_queue, 95), pct(&worker_duration, 95), total_snapshots, total_lagged
+            );
+        }
+    }
 
     #[test]
     fn losing_a_stream_removes_only_its_executable_depth_and_holds_new_entries() {
