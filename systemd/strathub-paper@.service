@@ -1,0 +1,36 @@
+[Unit]
+Description=StratHub unattended paper trial %i
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=strathub-paper
+Group=strathub-paper
+StateDirectory=strathub-paper
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/lib/strathub-paper LANG=C.UTF-8 /usr/bin/python3 /opt/strathub/service/start-paper-service.py --trial %i
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

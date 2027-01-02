@@ -34,12 +34,17 @@ class PaperArtifactTests(unittest.TestCase):
         self.supervisor.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         self.launcher = self.root / "start-paper-trial.sh"
         self.launcher.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        self.service_launcher = self.root / "start-paper-service.py"
+        self.service_launcher.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        self.systemd_unit = self.root / "strathub-paper@.service"
+        self.systemd_unit.write_text("[Service]\n", encoding="utf-8")
         self.dashboard = self.root / "dashboard"
         (self.dashboard / "assets").mkdir(parents=True)
         (self.dashboard / "index.html").write_text("<html>same origin</html>\n", encoding="utf-8")
         (self.dashboard / "assets" / "app.js").write_text("export {};\n", encoding="utf-8")
         self.archive = self.root / "strathub-paper-linux-x86_64.tar.gz"
-        artifact["assemble"](self.binary, self.supervisor, self.launcher, self.dashboard,
+        artifact["assemble"](self.binary, self.supervisor, self.launcher,
+                             self.service_launcher, self.systemd_unit, self.dashboard,
                              REVISION, self.archive)
         self.bundle = self.root / "attestation.jsonl"
         self.write_bundle(self.archive)
@@ -91,13 +96,16 @@ class PaperArtifactTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "strathub 3.0.0-test")
         self.assertIn("ui/dist/index.html", manifest["files"])
         self.assertIn("strathub", manifest["files"])
+        self.assertIn("start-paper-service.py", manifest["files"])
+        self.assertIn("systemd/strathub-paper@.service", manifest["files"])
         self.assertFalse(any("capture" in name or "recording" in name or name.startswith("run/")
                              for name in manifest["files"]))
 
     def test_prepare_directory_uses_the_same_revision_and_checksum_layout(self):
         destination = self.root / "prepared-trial"
         manifest = artifact["assemble_directory"](
-            self.binary, self.supervisor, self.launcher, self.dashboard, REVISION, destination)
+            self.binary, self.supervisor, self.launcher, self.service_launcher,
+            self.systemd_unit, self.dashboard, REVISION, destination)
         self.assertEqual(manifest["revision"], REVISION)
         self.assertTrue((destination / "ui/dist/index.html").is_file())
         result = subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"],

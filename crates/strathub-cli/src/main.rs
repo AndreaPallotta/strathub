@@ -1117,6 +1117,8 @@ struct ShadowView {
     dashboard_dir: Option<PathBuf>,
     #[arg(long)]
     no_open: bool,
+    #[arg(long, hide = true)]
+    service_supervised: bool,
 }
 
 fn prebuilt_dashboard(path: &str) -> Result<PathBuf, String> {
@@ -1152,6 +1154,31 @@ async fn resume_shadow(path: PathBuf, view: ShadowView) -> Result<String, String
 struct ShadowDeadline {
     wall_ms: i64,
     monotonic: tokio::time::Instant,
+}
+
+type ServiceCheckpointFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+fn register_service_checkpoint(enabled: bool) -> Result<ServiceCheckpointFuture, String> {
+    if !enabled {
+        return Ok(Box::pin(std::future::pending()));
+    }
+    #[cfg(unix)]
+    {
+        let mut checkpoint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                .map_err(|error| format!("could not register paper checkpoint signal: {error}"))?;
+        Ok(Box::pin(async move {
+            checkpoint
+                .recv()
+                .await
+                .ok_or_else(|| "paper checkpoint signal stream closed".into())
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Box::pin(std::future::pending()))
+    }
 }
 
 impl ShadowDeadline {
@@ -1193,6 +1220,7 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
         headless,
         dashboard_dir,
         no_open,
+        service_supervised,
     } = view;
     let deadline_ms = manifest
         .started_at_ms
@@ -1286,6 +1314,11 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
     }
     let mut stop_reason = "completed";
     let mut simulated_fills = fills;
+    let checkpoint_signal = register_service_checkpoint(service_supervised)?;
+    tokio::pin!(checkpoint_signal);
+    if service_supervised {
+        println!("Paper service checkpoint ready.");
+    }
     while !deadline.elapsed() {
         stop_exhausted_sportsbook(
             &mut sportsbook,
@@ -1300,6 +1333,20 @@ async fn drive_shadow(capture: ShadowCapture, view: ShadowView) -> Result<String
                     stop_reason = "interrupted";
                     break;
                 }
+            }
+            result = &mut checkpoint_signal => {
+                result?;
+                bundle.flush().map_err(|e| e.to_string())?;
+                writer.finish().map_err(|e| e.to_string())?;
+                server_task.abort();
+                drop(controls);
+                engine.set_running(false);
+                drop(inputs);
+                background_tasks.shutdown().await;
+                if let Some(sampler) = sampler {
+                    sampler.finish().await;
+                }
+                return Ok("Paper checkpoint saved. Continue with resume-shadow.".into());
             }
             Some(request) = controls.recv() => {
                 if deadline.elapsed() { break; }

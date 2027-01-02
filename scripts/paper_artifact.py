@@ -19,6 +19,7 @@ MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_FILES = 10_000
 REQUIRED_FILES = {"strathub", "supervise-paper.py", "start", "REVISION", "VERSION",
+                  "start-paper-service.py", "systemd/strathub-paper@.service",
                   "SHA256SUMS", "ui/dist/index.html"}
 
 
@@ -69,7 +70,8 @@ def _dashboard_files(source):
     return files
 
 
-def _populate(root, binary, supervisor, launcher, dashboard, revision):
+def _populate(root, binary, supervisor, launcher, service_launcher, systemd_unit,
+              dashboard, revision):
     if not isinstance(revision, str) or not REVISION.fullmatch(revision):
         raise ValueError("Revision must be a full lowercase Git commit SHA")
     version = _version(Path(binary).absolute())
@@ -77,6 +79,8 @@ def _populate(root, binary, supervisor, launcher, dashboard, revision):
     _copy_input(binary, root / "strathub", executable=True)
     _copy_input(supervisor, root / "supervise-paper.py", executable=True)
     _copy_input(launcher, root / "start", executable=True)
+    _copy_input(service_launcher, root / "start-paper-service.py", executable=True)
+    _copy_input(systemd_unit, root / "systemd" / "strathub-paper@.service")
     (root / "REVISION").write_text(revision + "\n", encoding="ascii")
     (root / "REVISION").chmod(0o444)
     (root / "VERSION").write_text(version + "\n", encoding="utf-8")
@@ -105,14 +109,16 @@ def _populate(root, binary, supervisor, launcher, dashboard, revision):
     return manifest
 
 
-def assemble_directory(binary, supervisor, launcher, dashboard, revision, destination):
+def assemble_directory(binary, supervisor, launcher, service_launcher, systemd_unit,
+                       dashboard, revision, destination):
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError("Refusing to overwrite an existing paper directory")
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.mkdir(mode=0o700)
     try:
-        _populate(destination, binary, supervisor, launcher, dashboard, revision)
+        _populate(destination, binary, supervisor, launcher, service_launcher, systemd_unit,
+                  dashboard, revision)
         _validate_directory(destination, revision)
         manifest = json.loads((destination / "MANIFEST.json").read_text(encoding="utf-8"),
                               object_pairs_hook=_unique_object)
@@ -122,7 +128,8 @@ def assemble_directory(binary, supervisor, launcher, dashboard, revision, destin
         raise
 
 
-def assemble(binary, supervisor, launcher, dashboard, revision, output):
+def assemble(binary, supervisor, launcher, service_launcher, systemd_unit,
+             dashboard, revision, output):
     if not isinstance(revision, str) or not REVISION.fullmatch(revision):
         raise ValueError("Revision must be a full lowercase Git commit SHA")
     output = Path(output).absolute()
@@ -131,7 +138,8 @@ def assemble(binary, supervisor, launcher, dashboard, revision, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="paper-artifact-", dir=output.parent) as temporary:
         root = Path(temporary)
-        _populate(root, binary, supervisor, launcher, dashboard, revision)
+        _populate(root, binary, supervisor, launcher, service_launcher, systemd_unit,
+                  dashboard, revision)
         with tarfile.open(output, "w:gz", compresslevel=9) as archive:
             for path in sorted(root.rglob("*")):
                 if not path.is_file():
@@ -141,7 +149,8 @@ def assemble(binary, supervisor, launcher, dashboard, revision, output):
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
                 info.mtime = 0
-                info.mode = 0o500 if name in {"strathub", "supervise-paper.py", "start"} else 0o444
+                info.mode = 0o500 if name in {"strathub", "supervise-paper.py", "start",
+                                               "start-paper-service.py"} else 0o444
                 with path.open("rb") as stream:
                     archive.addfile(info, stream)
     _validate_archive(output, revision)
@@ -200,7 +209,7 @@ def _validate_directory(root, expected_revision=None):
     expected_sums = {**actual, "MANIFEST.json": file_digest(files["MANIFEST.json"])}
     if sums != expected_sums:
         raise ValueError("Paper runner checksum list differs from its files")
-    for name in ("strathub", "supervise-paper.py", "start"):
+    for name in ("strathub", "supervise-paper.py", "start", "start-paper-service.py"):
         if not files[name].stat().st_mode & 0o111:
             raise ValueError(f"Paper runner executable lacks its executable bit: {name}")
     return manifest
@@ -305,7 +314,7 @@ def _validate_archive(path, expected_revision=None):
         expected_checksums = {**actual, "MANIFEST.json": manifest_hash}
         if checksums != expected_checksums:
             raise ValueError("Archive checksum list differs from its files")
-        for name in ("strathub", "supervise-paper.py", "start"):
+        for name in ("strathub", "supervise-paper.py", "start", "start-paper-service.py"):
             if not by_name[name].mode & 0o111:
                 raise ValueError(f"Archive executable lacks its executable bit: {name}")
         return manifest
@@ -371,7 +380,8 @@ def install(archive, bundle, repository, revision, destination, run=subprocess.r
                     descriptor = os.open(target, flags, 0o600)
                     with source, os.fdopen(descriptor, "wb") as output:
                         shutil.copyfileobj(source, output, length=1024 * 1024)
-                    os.chmod(target, 0o500 if member.name in {"strathub", "supervise-paper.py", "start"} else 0o444)
+                    os.chmod(target, 0o500 if member.name in {"strathub", "supervise-paper.py", "start",
+                                                                "start-paper-service.py"} else 0o444)
         except Exception:
             shutil.rmtree(destination)
             raise
@@ -385,6 +395,8 @@ def main():
     build.add_argument("--binary", type=Path, required=True)
     build.add_argument("--supervisor", type=Path, required=True)
     build.add_argument("--launcher", type=Path, required=True)
+    build.add_argument("--service-launcher", type=Path, required=True)
+    build.add_argument("--systemd-unit", type=Path, required=True)
     build.add_argument("--dashboard", type=Path, required=True)
     build.add_argument("--revision", required=True)
     build.add_argument("--output", type=Path, required=True)
@@ -392,6 +404,8 @@ def main():
     local.add_argument("--binary", type=Path, required=True)
     local.add_argument("--supervisor", type=Path, required=True)
     local.add_argument("--launcher", type=Path, required=True)
+    local.add_argument("--service-launcher", type=Path, required=True)
+    local.add_argument("--systemd-unit", type=Path, required=True)
     local.add_argument("--dashboard", type=Path, required=True)
     local.add_argument("--revision", required=True)
     local.add_argument("--destination", type=Path, required=True)
@@ -404,11 +418,13 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode == "assemble":
-            result = assemble(args.binary, args.supervisor, args.launcher, args.dashboard,
+            result = assemble(args.binary, args.supervisor, args.launcher,
+                              args.service_launcher, args.systemd_unit, args.dashboard,
                               args.revision, args.output)
             print(f"Assembled {result}")
         elif args.mode == "assemble-directory":
             manifest = assemble_directory(args.binary, args.supervisor, args.launcher,
+                                          args.service_launcher, args.systemd_unit,
                                           args.dashboard, args.revision, args.destination)
             print(f"Prepared {manifest['version']} at revision {manifest['revision']}")
         else:

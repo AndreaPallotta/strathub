@@ -10,7 +10,7 @@ destination=$(realpath -m -- "$1")
 cd "$(dirname -- "$0")/.."
 revision=$(git rev-parse HEAD)
 check_source() {
-    if [[ $(git rev-parse HEAD) != "$revision" || -n $(git status --porcelain -- crates ui scripts Cargo.toml Cargo.lock) ]]; then
+    if [[ $(git rev-parse HEAD) != "$revision" || -n $(git status --porcelain -- crates ui scripts systemd Cargo.toml Cargo.lock) ]]; then
         echo "Prepare from a clean revision. Source changes would make the recording ambiguous." >&2
         exit 1
     fi
@@ -27,6 +27,8 @@ python3 scripts/paper_artifact.py assemble-directory \
     --binary target/release/strathub \
     --supervisor scripts/supervise-paper.py \
     --launcher scripts/start-paper-trial.sh \
+    --service-launcher scripts/start-paper-service.py \
+    --systemd-unit systemd/strathub-paper@.service \
     --dashboard ui/dist \
     --revision "$revision" \
     --destination "$destination"
