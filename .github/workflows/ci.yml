@@ -90,10 +90,26 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  paper-host:
+    name: Ubuntu 24.04 paper host preparation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the bootstrap and smoke test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare twice and check existing data
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE/scripts/bootstrap-paper-host.sh:/bootstrap-paper-host.sh:ro" \
+            --volume "$GITHUB_WORKSPACE/.github/paper-host-smoke/smoke.sh:/smoke.sh:ro" \
+            ubuntu:24.04 bash /smoke.sh
+
   paper-runner-artifact:
     name: Attested Linux paper runner
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [ rust-workspace, frontend-ui ]
+    needs: [ rust-workspace, frontend-ui, paper-host ]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

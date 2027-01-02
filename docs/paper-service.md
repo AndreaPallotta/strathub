@@ -1,9 +1,11 @@
 # Unattended Linux paper service
 
-This unit runs one all-paper session under the dedicated `strathub-paper`
-account. It has no credential environment, serves its dashboard on loopback,
-and writes each trial below `/var/lib/strathub-paper/trials/<trial-id>`. The
-release directory stays read-only and separate from the trial directory.
+Prepare the host with [Paper host preparation](paper-host.md) first. That
+bootstrap creates the locked `strathub-paper` runtime account and durable
+directories. This unit runs one all-paper session under that account. It has no
+credential environment, serves its dashboard on loopback, and writes each
+trial below `/var/lib/strathub-paper/trials/<trial-id>`. The release directory
+stays read-only and separate from the trial directory.
 
 Use an attested Linux runner release from the same commit as this service
 launcher and unit. Keep each release in its own directory and do not replace
@@ -13,17 +15,23 @@ and resume attempt count. It refuses to resume if any of those checks fail.
 
 ## Install the service files
 
-Set `revision` to the full lowercase commit SHA and `staging` to the verified
-archive directory. The commands stop if the release path, service launcher,
-unit, or service account already exists. Use a new revision directory for an
-updated release.
+Set `revision` to the full lowercase commit SHA. Manually install the verified
+archive as root under `/root/strathub-verified/$revision`, owned by root with
+mode `0700`, and with no symlinks anywhere in the extracted tree. Never install
+a systemd unit or scripts directly from the writable deploy staging area. If
+an archive came through deploy staging, verify its provenance and digest again
+before copying it into the root-private directory. These commands verify the
+runtime account and its existing trial directory, then stop if the release
+path, service launcher, or unit already exists. Use a new revision directory
+for an updated release. Never remove or recreate the trial directory.
 
 ```sh
 set -eu
 revision=FULL_COMMIT_SHA
 trial=trial-2027-01
-staging="$HOME/strathub/releases/$revision"
+staging="/root/strathub-verified/$revision"
 release="/opt/strathub/releases/$revision"
+verified_root=/root/strathub-verified
 launcher=/opt/strathub/service/start-paper-service.py
 unit=/etc/systemd/system/strathub-paper@.service
 
@@ -31,19 +39,22 @@ case "$revision" in
   *[!0-9a-f]*) echo "revision must be a lowercase full commit SHA" >&2; exit 1 ;;
 esac
 test "${#revision}" -eq 40
-test -d "$staging"
+sudo test -d "$verified_root"
+sudo test ! -L "$verified_root"
+sudo test "$(sudo stat -c '%U:%G:%a' "$verified_root")" = root:root:700
+sudo test -d "$staging"
+sudo test ! -L "$staging"
+sudo test "$(sudo stat -c '%U:%G:%a' "$staging")" = root:root:700
+sudo test -z "$(sudo find "$staging" -type l -print -quit)"
 sudo test ! -e "$release"
 sudo test ! -L "$release"
 sudo test ! -e "$launcher"
 sudo test ! -L "$launcher"
 sudo test ! -e "$unit"
 sudo test ! -L "$unit"
-sudo test ! -e /var/lib/strathub-paper
-sudo test ! -L /var/lib/strathub-paper
-if getent passwd strathub-paper >/dev/null; then
-  echo "strathub-paper account already exists" >&2
-  exit 1
-fi
+getent passwd strathub-paper >/dev/null
+test "$(getent passwd strathub-paper | cut -d: -f7)" = /usr/sbin/nologin
+test "$(stat -c '%U:%G' /var/lib/strathub-paper/trials)" = strathub-paper:strathub-paper
 
 sudo install -d -o root -g root -m 0755 /opt/strathub/releases
 sudo install -d -o root -g root -m 0755 /opt/strathub/service
@@ -55,8 +66,6 @@ sudo find "$release" -type f -exec chmod go-w {} +
 sudo chmod 0555 "$release/strathub" "$release/supervise-paper.py"
 sudo install -m 0555 "$release/start-paper-service.py" "$launcher"
 sudo install -m 0644 "$release/systemd/strathub-paper@.service" "$unit"
-sudo useradd --system --home-dir /var/lib/strathub-paper \
-  --create-home --shell /usr/sbin/nologin strathub-paper
 ```
 
 The release tree remains owned by root and is not writable by

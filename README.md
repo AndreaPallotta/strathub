@@ -30,6 +30,8 @@ The Vite dashboard runs at `http://127.0.0.1:5173` and proxies `/api` and `/ws` 
 
 ## Operator guides
 
+- [Paper host preparation](docs/paper-host.md) for Ubuntu VPS bootstrap,
+  access hardening, recovery planning, and outbound feed checks
 - [Unattended Linux paper service](docs/paper-service.md) for a dedicated
   headless trial with systemd restart and recovery handling
 - [Paper health checks](docs/paper-health.md) for local status checks and a
