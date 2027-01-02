@@ -23,12 +23,16 @@ with socket.socket() as check:
         sys.exit(f"Dashboard port {sys.argv[1]} unavailable: {error}")
 PY
 unit="strathub-paper-$port"
+dashboard_dir="$PWD/dashboard"
+if [[ ! -d $dashboard_dir ]]; then
+    dashboard_dir="$PWD/ui/dist"
+fi
 systemd-run --user --collect --unit="$unit" --service-type=exec --working-directory="$PWD" \
     --property=KillSignal=SIGINT --property=TimeoutStopSec=120 --property=UMask=0077 \
     systemd-inhibit --what=idle:sleep --mode=block --why="StratHub supervised paper session" \
     /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" LANG=C.UTF-8 \
     /usr/bin/python3 ./supervise-paper.py --binary ./strathub --run-dir ./run \
-    --dashboard-dir ./dashboard --duration-minutes "$minutes" --port "$port" \
+    --dashboard-dir "$dashboard_dir" --duration-minutes "$minutes" --port "$port" \
     --require-complete-coverage --rehearse-restart
 echo "Dashboard http://127.0.0.1:$port"
 echo "Status    $PWD/run/status.json"

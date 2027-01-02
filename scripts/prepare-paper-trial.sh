@@ -23,12 +23,12 @@ fi
 STRATHUB_GIT_REVISION="$revision" cargo build --locked --release --target-dir target -p strathub-cli
 VITE_ENGINE_API_URL='' VITE_API_BASE_URL='' VITE_WS_BASE_URL='' VITE_ENGINE_WS_URL='' npm --prefix ui run build
 check_source
-mkdir -p -- "$(dirname -- "$destination")"
-mkdir -- "$destination"
-install -m 500 target/release/strathub scripts/supervise-paper.py "$destination/"
-install -m 500 scripts/start-paper-trial.sh "$destination/start"
-cp -R ui/dist "$destination/dashboard"
-cd "$destination"
-printf '%s\n' "$revision" > REVISION
-find REVISION strathub supervise-paper.py start dashboard -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+python3 scripts/paper_artifact.py assemble-directory \
+    --binary target/release/strathub \
+    --supervisor scripts/supervise-paper.py \
+    --launcher scripts/start-paper-trial.sh \
+    --dashboard ui/dist \
+    --revision "$revision" \
+    --destination "$destination"
+check_source
 echo "Prepared $revision. Start with $destination/start"

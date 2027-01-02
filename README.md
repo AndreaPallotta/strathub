@@ -720,6 +720,47 @@ For a separate one-minute smoke test, prepare a different directory and call
 its launcher with `start 1 18767` (minutes and port). Use a fresh directory
 for each new run.
 
+#### Attested Linux paper runner
+
+A push to `main` publishes `paper-runner-linux-x86_64-<commit>` only after the
+Rust, Python and UI CI jobs pass. The archive contains the revision-stamped
+release CLI, supervisor, launcher and same-origin dashboard, with a manifest
+and per-file SHA-256 checksums. Its separate GitHub provenance bundle covers
+the archive digest. It contains no recording, environment file or key. The
+immutable Actions artifact is retained for 30 days, subject to the repository
+retention limit. Download both files before it expires.
+
+Use `paper_artifact.py` from a checkout at the artifact's exact main revision.
+Download the artifact from the corresponding CI run with the authenticated
+GitHub CLI. Verification uses the included provenance bundle and does not need
+a GitHub CLI login. The GitHub CLI may need network access to refresh its
+Sigstore trusted-root data. Once that data is available locally, bundle
+verification can run offline. Extract it into a new version directory with
+these commands:
+
+```sh
+read -r -p 'Full 40-character commit SHA: ' revision
+read -r -p 'Successful CI run ID: ' run_id
+artifact="paper-runner-linux-x86_64-$revision"
+gh run download "$run_id" --repo AndreaPallotta/strathub --name "$artifact" \
+  --dir "$HOME/Downloads/$artifact"
+mkdir -p "$HOME/strathub/releases"
+python3 scripts/paper_artifact.py install \
+  --archive "$HOME/Downloads/$artifact/strathub-paper-linux-x86_64-$revision.tar.gz" \
+  --attestation "$HOME/Downloads/$artifact/strathub-paper-linux-x86_64-$revision.tar.gz.attestation.jsonl" \
+  --repository AndreaPallotta/strathub --revision "$revision" \
+  --destination "$HOME/strathub/releases/$revision"
+```
+
+The installer checks the attestation repository, CI workflow, `main` ref,
+source SHA and archive digest before validating file hashes and extracting
+regular files into a new directory. It rejects missing, changed or unsafe
+entries and never overwrites an existing version. Start a trial from that
+version directory with its `start` launcher. Keep the directory and its
+recording in place until the trial finishes. For rollback, select a previous
+version for a future trial. Do not replace or restart a running trial's pinned
+binary.
+
 #### Standalone supervisor
 
 Build `strathub` first, then use an exclusive local run directory. The
