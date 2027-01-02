@@ -163,6 +163,8 @@ jobs:
             bash -euo pipefail -c '
               ./strathub --version
               ./supervise-paper.py --help >/dev/null
+              python3 ./paper-health.py --help >/dev/null
+              python3 ./paper_archive.py --help >/dev/null
               mkdir -p /tmp/paper-samples
               ./strathub serve --host 127.0.0.1 --port 18765 --dataset-dir /tmp/paper-samples >/tmp/strathub.log 2>&1 &
               server=$!

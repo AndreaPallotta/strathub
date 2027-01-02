@@ -16,6 +16,10 @@ strathub up
 
 `strathub up` builds `ui/dist` when it is missing or older than the UI sources, starts the engine and dashboard on `http://127.0.0.1:8765`, and opens the browser. Use `strathub up --no-open` to suppress browser launch, `--port 9000` to select a port, or `--dataset path/to/data.ndjson.gz` to replay a dataset at startup.
 
+`strathub up` is the interactive local server. It does not supervise an unattended
+trial across process or host restarts. Use the Linux service guide for a durable
+headless paper run.
+
 For dashboard hot reload, run:
 
 ```sh
@@ -23,6 +27,25 @@ strathub up --dev
 ```
 
 The Vite dashboard runs at `http://127.0.0.1:5173` and proxies `/api` and `/ws` to the paper engine on port 8765. Ctrl-C stops both processes.
+
+## Operator guides
+
+- [Unattended Linux paper service](docs/paper-service.md) for a dedicated
+  headless trial with systemd restart and recovery handling
+- [Paper health checks](docs/paper-health.md) for local status checks and a
+  restricted SSH monitor on a separate host
+- [Paper archive and retention](docs/paper-archive.md) for offline evidence
+  packaging and retention controls
+- [Engine contention decision](docs/engine-contention.md) for local performance
+  evidence and the position-ownership boundary
+
+Signed Linux runner releases include `paper-health.py` and `paper_archive.py`
+at their root for status checks and offline paper archiving.
+
+The desktop app is an interactive local engine and stops when the app closes.
+The standalone `scripts/supervise-paper.py` instructions later in this README
+remain for manually started Linux sessions. Use the service guide instead when
+the host must supervise the trial unattended.
 
 ## Release downloads
 
@@ -761,11 +784,13 @@ recording in place until the trial finishes. For rollback, select a previous
 version for a future trial. Do not replace or restart a running trial's pinned
 binary.
 
-#### Standalone supervisor
+#### Standalone supervisor for manually started Linux runs
 
 Build `strathub` first, then use an exclusive local run directory. The
 supervisor starts a headless all-paper session, resumes the same bundle after
-an unexpected child exit, and runs the audit and replay once it finalizes.
+an unexpected child exit, and runs the audit and replay once it finalizes. This
+is a manually started process, separate from the dedicated system service in
+the [unattended service guide](docs/paper-service.md).
 
 ```sh
 python3 scripts/supervise-paper.py --binary ./target/debug/strathub \

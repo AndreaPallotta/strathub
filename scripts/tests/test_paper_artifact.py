@@ -32,6 +32,12 @@ class PaperArtifactTests(unittest.TestCase):
         self.binary.chmod(0o755)
         self.supervisor = self.root / "supervise-paper.py"
         self.supervisor.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        self.paper_health = self.root / "paper-health.py"
+        self.paper_health.write_text(
+            "import argparse\nargparse.ArgumentParser().parse_args()\n", encoding="utf-8")
+        self.paper_archive = self.root / "paper_archive.py"
+        self.paper_archive.write_text(
+            "import argparse\nargparse.ArgumentParser().parse_args()\n", encoding="utf-8")
         self.launcher = self.root / "start-paper-trial.sh"
         self.launcher.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         self.service_launcher = self.root / "start-paper-service.py"
@@ -96,6 +102,8 @@ class PaperArtifactTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "strathub 3.0.0-test")
         self.assertIn("ui/dist/index.html", manifest["files"])
         self.assertIn("strathub", manifest["files"])
+        self.assertIn("paper-health.py", manifest["files"])
+        self.assertIn("paper_archive.py", manifest["files"])
         self.assertIn("start-paper-service.py", manifest["files"])
         self.assertIn("systemd/strathub-paper@.service", manifest["files"])
         self.assertFalse(any("capture" in name or "recording" in name or name.startswith("run/")
@@ -108,9 +116,22 @@ class PaperArtifactTests(unittest.TestCase):
             self.systemd_unit, self.dashboard, REVISION, destination)
         self.assertEqual(manifest["revision"], REVISION)
         self.assertTrue((destination / "ui/dist/index.html").is_file())
+        self.assertTrue((destination / "paper-health.py").is_file())
+        self.assertTrue((destination / "paper_archive.py").is_file())
         result = subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"],
                                 cwd=destination, check=False)
         self.assertEqual(result.returncode, 0)
+
+    def test_prepare_directory_copies_real_sibling_operator_tools(self):
+        destination = self.root / "prepared-with-tools"
+        artifact["assemble_directory"](
+            self.binary, SCRIPTS / "supervise-paper.py", self.launcher,
+            self.service_launcher, self.systemd_unit, self.dashboard, REVISION, destination)
+        for name in ("paper-health.py", "paper_archive.py"):
+            self.assertEqual((destination / name).read_bytes(), (SCRIPTS / name).read_bytes())
+            result = subprocess.run([sys.executable, str(destination / name), "--help"],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_install_verifies_attestation_and_extracts_new_directory(self):
         destination = self.root / "release" / REVISION
@@ -121,6 +142,10 @@ class PaperArtifactTests(unittest.TestCase):
         self.assertEqual((destination / "VERSION").read_text().strip(), "strathub 3.0.0-test")
         self.assertTrue(os.access(destination / "strathub", os.X_OK))
         self.assertEqual((destination / "ui/dist/index.html").read_text(), "<html>same origin</html>\n")
+        for tool in ("paper-health.py", "paper_archive.py"):
+            result = subprocess.run([sys.executable, str(destination / tool), "--help"],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_or_tampered_file_is_rejected_even_with_matching_archive_attestation(self):
         for label, change, message in (

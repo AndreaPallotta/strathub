@@ -20,6 +20,7 @@ MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_FILES = 10_000
 REQUIRED_FILES = {"strathub", "supervise-paper.py", "start", "REVISION", "VERSION",
                   "start-paper-service.py", "systemd/strathub-paper@.service",
+                  "paper-health.py", "paper_archive.py",
                   "SHA256SUMS", "ui/dist/index.html"}
 
 
@@ -78,6 +79,9 @@ def _populate(root, binary, supervisor, launcher, service_launcher, systemd_unit
     dashboard_files = _dashboard_files(dashboard)
     _copy_input(binary, root / "strathub", executable=True)
     _copy_input(supervisor, root / "supervise-paper.py", executable=True)
+    supervisor_dir = Path(supervisor).absolute().parent
+    _copy_input(supervisor_dir / "paper-health.py", root / "paper-health.py")
+    _copy_input(supervisor_dir / "paper_archive.py", root / "paper_archive.py")
     _copy_input(launcher, root / "start", executable=True)
     _copy_input(service_launcher, root / "start-paper-service.py", executable=True)
     _copy_input(systemd_unit, root / "systemd" / "strathub-paper@.service")

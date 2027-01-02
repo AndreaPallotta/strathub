@@ -32,10 +32,14 @@ case "$revision" in
 esac
 test "${#revision}" -eq 40
 test -d "$staging"
-sudo test ! -e "$release" && sudo test ! -L "$release"
-sudo test ! -e "$launcher" && sudo test ! -L "$launcher"
-sudo test ! -e "$unit" && sudo test ! -L "$unit"
+sudo test ! -e "$release"
+sudo test ! -L "$release"
+sudo test ! -e "$launcher"
+sudo test ! -L "$launcher"
+sudo test ! -e "$unit"
+sudo test ! -L "$unit"
 sudo test ! -e /var/lib/strathub-paper
+sudo test ! -L /var/lib/strathub-paper
 if getent passwd strathub-paper >/dev/null; then
   echo "strathub-paper account already exists" >&2
   exit 1
@@ -43,8 +47,7 @@ fi
 
 sudo install -d -o root -g root -m 0755 /opt/strathub/releases
 sudo install -d -o root -g root -m 0755 /opt/strathub/service
-sudo install -d -o root -g root -m 0755 "$(dirname "$release")"
-sudo install -d -o root -g root -m 0755 "$release"
+sudo mkdir "$release"
 sudo cp -a "$staging/." "$release/"
 sudo chown -R root:root "$release"
 sudo find "$release" -type d -exec chmod 0555 {} +
@@ -56,7 +59,7 @@ sudo useradd --system --home-dir /var/lib/strathub-paper \
   --create-home --shell /usr/sbin/nologin strathub-paper
 ```
 
-The release tree remains owned by root and unreadable for writes by
+The release tree remains owned by root and is not writable by
 `strathub-paper`. Create one root-owned config for each new recording. The
 following command refuses to replace an existing config file.
 
@@ -66,7 +69,8 @@ revision=FULL_COMMIT_SHA
 trial=trial-2027-01
 release="/opt/strathub/releases/$revision"
 config="/etc/strathub-paper/trials/$trial.json"
-sudo test ! -e "$config" && sudo test ! -L "$config"
+sudo test ! -e "$config"
+sudo test ! -L "$config"
 sudo install -d -o root -g strathub-paper -m 0750 /etc/strathub-paper/trials
 printf '{\n  "schema_version": 1,\n  "release_dir": "%s",\n  "revision": "%s",\n  "duration_minutes": 2880,\n  "port": 18766,\n  "min_free_bytes": 24349400832\n}\n' \
   "$release" "$revision" | sudo sh -c 'umask 027; set -C; cat > "$1"' sh "$config"
@@ -127,3 +131,8 @@ files in place. Inspect `status.json`, `shadow.log`, the bundle manifest, and
 the last complete timeline entry. Do not point a different release or changed
 settings at that directory. Stage a newer release in a different immutable
 directory and use it for a future trial.
+
+Each release includes the standalone health and archive tools. They run
+without a source checkout. Read their options with
+`python3 /opt/strathub/releases/$revision/paper-health.py --help` and
+`python3 /opt/strathub/releases/$revision/paper_archive.py --help`.

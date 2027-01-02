@@ -49,7 +49,13 @@ scratch example assumes `/srv/strathub-paper/archive-scratch` is an existing
 private directory on a separate local filesystem.
 
 ```sh
-python3 scripts/paper_archive.py budget \
+if [ -f "$PWD/scripts/paper_archive.py" ]; then
+  ARCHIVE_TOOL="$PWD/scripts/paper_archive.py"
+else
+  read -r -p 'Verified full release SHA: ' RELEASE_SHA
+  ARCHIVE_TOOL="/opt/strathub/releases/$RELEASE_SHA/paper_archive.py"
+fi
+python3 "$ARCHIVE_TOOL" budget \
   --path /var/lib/strathub-paper/trials \
   --trial-bytes 12349400832 \
   --reports-bytes 1000000000 \
@@ -57,7 +63,7 @@ python3 scripts/paper_archive.py budget \
   --rollback-bytes 6000000000 \
   --reserve-bytes 4000000000
 
-python3 scripts/paper_archive.py budget \
+python3 "$ARCHIVE_TOOL" budget \
   --path /srv/strathub-paper/archive-scratch \
   --required-bytes 25772543488
 ```
@@ -71,19 +77,28 @@ cleans files or changes a capture.
 Two local recordings showed sharply different rates. The busy 120-minute
 afternoon bundle was 483,279,249 bytes, plus 30,900,480 bytes of raw input and
 378,639 bytes of exits. The quieter 200-minute hockey bundle was 36,734,317
-bytes, plus 653,115 bytes of raw input and 508,231 bytes of exits. Linear
-48-hour projections including those inputs are 12,349,400,832
-bytes busy and 545,697,547 bytes quiet, before reports, logs, rollback builds,
-and headroom. Both example runs had coverage gaps, so these are observed sizing
-samples, not capacity guarantees. Budget the busy rate unless the expected
-trial workload has better evidence.
+bytes, plus 653,115 bytes of raw input and 508,231 bytes of exits.
+Linear 48-hour projections from the recorded bytes are 12,349,400,832
+bytes for the busy afternoon run and 545,697,547 bytes for the quieter hockey
+run, before reports, logs, rollback builds, and headroom. The calculation uses
+each recording's observed bundle, raw input, and exits sizes directly, with no
+synthetic data adjustment. The afternoon run had complete coverage. The hockey
+run had coverage gaps. These are observed sizing samples, not capacity
+guarantees. Budget the busy rate unless the expected trial workload has better
+evidence.
 
 For example, reserve the measured busy projection, 1 GB for final reports, 1 GB
 for logs, 6 GB for rollback builds, and 4 GB of free-space headroom. Use the
 resulting `required_bytes` value for the service preflight.
 
 ```sh
-python3 scripts/paper_archive.py budget \
+if [ -f "$PWD/scripts/paper_archive.py" ]; then
+  ARCHIVE_TOOL="$PWD/scripts/paper_archive.py"
+else
+  read -r -p 'Verified full release SHA: ' RELEASE_SHA
+  ARCHIVE_TOOL="/opt/strathub/releases/$RELEASE_SHA/paper_archive.py"
+fi
+python3 "$ARCHIVE_TOOL" budget \
   --path /var/lib/strathub-paper/trials \
   --trial-bytes 12349400832 \
   --reports-bytes 1000000000 \
@@ -91,10 +106,9 @@ python3 scripts/paper_archive.py budget \
   --rollback-bytes 6000000000 \
   --reserve-bytes 4000000000
 
-RELEASE_SHA=06f933b0c736c668cc2fb7067150e5740f685769
+read -r -p 'Verified full release SHA: ' RELEASE_SHA
 TRIAL=/var/lib/strathub-paper/trials/slate-2027-01-01
 RUNNER=/opt/strathub/releases/$RELEASE_SHA/strathub
-mkdir -p "$TRIAL"
 
 python3 scripts/supervise-paper.py \
   --binary "$RUNNER" \
@@ -126,16 +140,21 @@ automatically. A truncated gzip input causes a fail-closed archive error. The
 original file stays untouched for recovery or forensic review.
 
 ```sh
-RELEASE_SHA=06f933b0c736c668cc2fb7067150e5740f685769
+read -r -p 'Verified full release SHA: ' RELEASE_SHA
 TRIAL=/var/lib/strathub-paper/trials/slate-2027-01-01
 RUNNER=/opt/strathub/releases/$RELEASE_SHA/strathub
+if [ -f "$PWD/scripts/paper_archive.py" ]; then
+  ARCHIVE_TOOL="$PWD/scripts/paper_archive.py"
+else
+  ARCHIVE_TOOL="/opt/strathub/releases/$RELEASE_SHA/paper_archive.py"
+fi
 
-python3 scripts/paper_archive.py archive \
+python3 "$ARCHIVE_TOOL" archive \
   --bundle "$TRIAL/capture.ndjson.gz.bundle" \
   --runner "$RUNNER" \
   --output /var/lib/strathub-paper/archives/slate.tar.gz
 
-python3 scripts/paper_archive.py restore \
+python3 "$ARCHIVE_TOOL" restore \
   --archive /var/lib/strathub-paper/archives/slate.tar.gz \
   --runner "$RUNNER" \
   --destination /var/lib/strathub-paper/restored/slate
@@ -155,17 +174,22 @@ filesystem. Restore scratch must share a local filesystem with the restore
 destination so the verified directory can be published atomically.
 
 ```sh
-RELEASE_SHA=06f933b0c736c668cc2fb7067150e5740f685769
+read -r -p 'Verified full release SHA: ' RELEASE_SHA
 TRIAL=/var/lib/strathub-paper/trials/slate-2027-01-01
 RUNNER=/opt/strathub/releases/$RELEASE_SHA/strathub
-mkdir -p "$TRIAL" /var/lib/strathub-paper/archive-scratch \
+if [ -f "$PWD/scripts/paper_archive.py" ]; then
+  ARCHIVE_TOOL="$PWD/scripts/paper_archive.py"
+else
+  ARCHIVE_TOOL="/opt/strathub/releases/$RELEASE_SHA/paper_archive.py"
+fi
+mkdir -p /var/lib/strathub-paper/archive-scratch \
   /var/lib/strathub-paper/restore-scratch
 mkdir -p /srv/strathub-paper/archive-scratch
 chmod 700 /var/lib/strathub-paper/archive-scratch \
   /var/lib/strathub-paper/restore-scratch
 chmod 700 /srv/strathub-paper/archive-scratch
 
-python3 scripts/paper_archive.py archive \
+python3 "$ARCHIVE_TOOL" archive \
   --bundle "$TRIAL/capture.ndjson.gz.bundle" \
   --runner "$RUNNER" \
   --scratch-dir /srv/strathub-paper/archive-scratch \
@@ -173,7 +197,7 @@ python3 scripts/paper_archive.py archive \
   --require-mount \
   --output /mnt/operator-backup/strathub/slate.tar.gz.gpg
 
-python3 scripts/paper_archive.py restore \
+python3 "$ARCHIVE_TOOL" restore \
   --archive /mnt/operator-backup/strathub/slate.tar.gz.gpg \
   --runner "$RUNNER" \
   --scratch-dir /var/lib/strathub-paper/restore-scratch \
