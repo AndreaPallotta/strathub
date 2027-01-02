@@ -234,6 +234,8 @@ impl KalshiDemoClient {
             .ok_or_else(|| FeedError::InvalidPayload("invalid Kalshi demo key ID".into()))?;
         key_id.set_sensitive(true);
         let http = reqwest::Client::builder()
+            // Keep Nagle's algorithm disabled for order, reduction and cancel requests.
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(10))
